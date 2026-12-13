@@ -36,8 +36,9 @@ fi
 
 # ---- timezone -------------------------------------------------------------
 if [[ -n "${TZ:-}" ]]; then
-    if [[ -e "/usr/share/zoneinfo/${TZ}" ]]; then
-        ln -snf "/usr/share/zoneinfo/${TZ}" /etc/localtime
+    zone="$(realpath -e -- "/usr/share/zoneinfo/${TZ}" 2>/dev/null || true)"
+    if [[ "$zone" == /usr/share/zoneinfo/* && -f "$zone" ]]; then
+        ln -snf "$zone" /etc/localtime
         printf '%s\n' "$TZ" > /etc/timezone
     else
         log "TZ '${TZ}' is not in the image timezone database; keeping UTC"
@@ -53,45 +54,30 @@ if [[ "$(id -g conan)" != "$PGID" ]]; then
     groupmod --non-unique --gid "$PGID" conan
 fi
 if [[ "$(id -u conan)" != "$PUID" ]]; then
+    # usermod otherwise walks the old home as root when changing the UID.
+    usermod --home /var/empty/conand conan
     usermod --non-unique --uid "$PUID" --gid "$PGID" conan
+    usermod --home /home/conan conan
 fi
 
-mkdir -p /conanexiles /wine /backups /run/conand /home/conan
-chown "$PUID:$PGID" /run/conand || fail "cannot prepare /run/conand"
-chown "$PUID:$PGID" /home/conan || fail "cannot prepare /home/conan"
+for path in /conanexiles /wine /backups /opt/steamcmd /run/conand /home/conan; do
+    [[ ! -L "$path" ]] || fail "$path must not be a symbolic link"
+    mkdir -p -- "$path" || fail "cannot prepare $path"
+done
 
-# Container-managed runtime state lives in a visible directory. A volume created
-# by an older image still has it under the hidden dot-name; move it here, as
-# root, before anything starts. Same filesystem, so this is one atomic rename
-# and it preserves every file, owner and timestamp inside.
-STATE_DIR="/conanexiles/conand"
-LEGACY_STATE_DIR="/conanexiles/.conand"
-if [[ -d "$LEGACY_STATE_DIR" && ! -e "$STATE_DIR" ]]; then
-    mv "$LEGACY_STATE_DIR" "$STATE_DIR" || fail "cannot migrate $LEGACY_STATE_DIR to $STATE_DIR"
-    echo "entrypoint: runtime state moved to $STATE_DIR" >&2
+# Keep root control data on the container filesystem. The service account
+# owns the game volume and adopts the legacy runtime layout after privilege drop.
+owner_dir=/var/lib/conand-ownership
+if [[ -L "$owner_dir" || ( -e "$owner_dir" && ! -d "$owner_dir" ) ]]; then
+    fail "invalid ownership bookkeeping directory"
 fi
-mkdir -p "$STATE_DIR" || fail "cannot create $STATE_DIR (is the volume writable?)"
-OWNERSHIP_FILE="$STATE_DIR/ownership.txt"
+if [[ ! -d "$owner_dir" ]]; then
+    mkdir -m 0700 -- "$owner_dir" || fail "cannot create ownership bookkeeping"
+fi
+[[ "$(stat -c '%u:%a' -- "$owner_dir")" == 0:700 ]] || fail "ownership bookkeeping must be root-owned and private"
 
-record_owner() {
-    local path="$1"
-    if [[ -f "$OWNERSHIP_FILE" ]]; then
-        local temporary="$OWNERSHIP_FILE.tmp"
-        awk -v p="$path" '$1 != p' "$OWNERSHIP_FILE" > "$temporary" 2>/dev/null || true
-        [[ -f "$temporary" ]] && mv -f "$temporary" "$OWNERSHIP_FILE"
-    fi
-    printf '%s %s\n' "$path" "$PUID:$PGID" >> "$OWNERSHIP_FILE"
-}
-
-recorded_owner() {
-    local path="$1"
-    [[ -f "$OWNERSHIP_FILE" ]] || return 0
-    awk -v p="$path" '$1 == p {value = $2} END {print value}' "$OWNERSHIP_FILE"
-}
-
-# Adopt ownership of one mount point at most once, and never blindly: the
-# top-level directory is always checked, and the deep scan only runs when the
-# marker does not prove that this exact path was already adopted.
+# Adopt a mount once per container and UID/GID mapping. A recreated container
+# scans its mounts again before trusting a marker from its own filesystem.
 #
 # Note: Docker re-populates an *empty* named volume from the image on every
 # container start, which resets the directory's owner to the image uid. An empty
@@ -102,7 +88,11 @@ adopt_ownership() {
     local want="$PUID:$PGID"
     local actual recorded
     actual="$(stat -c '%u:%g' "$path" 2>/dev/null || echo unknown)"
-    recorded="$(recorded_owner "$path")"
+    local marker="$owner_dir/${path##*/}"
+    recorded=""
+    if [[ -f "$marker" ]]; then
+        read -r recorded < "$marker" || true
+    fi
 
     if [[ "$actual" == "$want" ]]; then
         if [[ "$path" == "/opt/steamcmd" ]]; then
@@ -117,10 +107,16 @@ adopt_ownership() {
     fi
 
     log "adopting ownership of $path -> $want"
-    if ! chown -R "$want" "$path" 2>/dev/null; then
+    # Do not cross into nested mounts, follow links, or change an inode shared
+    # by hard links. execdir anchors each ownership change in its directory.
+    if ! find -P "$path" -xdev \( -type d -o \( -type f -links 1 \) \) \
+        \( ! -uid "$PUID" -o ! -gid "$PGID" \) -execdir chown -h -- "$want" '{}' +; then
         fail "cannot change ownership of $path; for externally managed network volumes set SKIP_OWNERSHIP_FIX=true"
     fi
-    record_owner "$path"
+    local temporary
+    temporary="$(mktemp "$owner_dir/.ownership.XXXXXXXX")"
+    printf '%s\n' "$want" > "$temporary"
+    mv -fT -- "$temporary" "$marker"
 }
 
 ensure_writable() {
@@ -128,28 +124,26 @@ ensure_writable() {
     if setpriv --reuid="$PUID" --regid="$PGID" --init-groups -- test -w "$path"; then
         return 0
     fi
-    # The marker can be stale (a replaced volume, a restored /conanexiles, an
-    # image cache entry). Fix it here instead of telling the operator to chmod.
-    log "WARN: $path was not writable by $PUID:$PGID; re-applying ownership"
-    if chown -R "$PUID:$PGID" "$path" 2>/dev/null \
-        && setpriv --reuid="$PUID" --regid="$PGID" --init-groups -- test -w "$path"; then
-        record_owner "$path"
-        log "$path is writable again"
-        return 0
-    fi
-    fail "$path is not writable by $PUID:$PGID — check the mount and its ownership (see docs/migration.md)"
+    fail "$path is not writable by $PUID:$PGID — check mount permissions and SKIP_OWNERSHIP_FIX (see docs/migration.md)"
 }
 
-if [[ "${SKIP_OWNERSHIP_FIX:-false}" =~ ^(1|true|yes|on)$ ]]; then
+# Validate every top-level path before privileged setup.
+for path in /conanexiles /wine /backups /opt/steamcmd /run/conand /home/conan; do
+    [[ -d "$path" && ! -L "$path" ]] || fail "$path must be a directory and must not be a symbolic link"
+done
+chown -h -- "$PUID:$PGID" /run/conand /home/conan || fail "cannot prepare the container-local runtime or home directory"
+adopt_ownership /opt/steamcmd
+
+skip_ownership_fix="${SKIP_OWNERSHIP_FIX:-false}"
+if [[ "${skip_ownership_fix,,}" =~ ^(1|true|yes|on)$ ]]; then
     log "SKIP_OWNERSHIP_FIX is set; leaving volume ownership untouched"
 else
-    for path in /conanexiles /wine /backups /opt/steamcmd; do
+    for path in /conanexiles /wine /backups; do
         adopt_ownership "$path"
     done
 fi
 
-# ---- prove the unprivileged user can work ---------------------------------
-for path in /conanexiles /wine /backups /opt/steamcmd /home/conan; do
+for path in /conanexiles /wine /backups /opt/steamcmd /home/conan /run/conand; do
     ensure_writable "$path"
 done
 
