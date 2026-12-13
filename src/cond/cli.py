@@ -28,7 +28,7 @@ from .encryption import AgeCipher
 from .envcfg import Settings, apply_timezone, load_settings
 from .errors import ConanError, ConfigError, ModsError
 from .events import Event, NotificationService, NotifyConfig
-from .fsutil import lock_is_held
+from .fsutil import file_lock, lock_is_held
 from .ini import write_text_atomic
 from .log import Logger
 from .metrics import collect, render
@@ -174,6 +174,8 @@ def build_parser() -> argparse.ArgumentParser:
     mods_status.add_argument("--json", action="store_true")
     mods_status.add_argument("--verify", action="store_true", help="re-hash every active .pak")
     mods_status.add_argument("--online", action="store_true", help="look up mod titles on Steam")
+    mods_cache = mods_sub.add_parser("cache", help="report durable Workshop storage and cleanup candidates")
+    mods_cache.add_argument("--prune", action="store_true", help="remove superseded objects while the daemon is stopped")
     mods_plan = mods_sub.add_parser("plan", help="stage the selection and show the change plan")
     mods_plan.add_argument("--json", action="store_true")
     mods_collection = mods_sub.add_parser("collection", help="resolve a public Workshop collection")
@@ -926,6 +928,21 @@ def cmd_mods(args: argparse.Namespace) -> int:
         return cmd_mods_apply(args)
     if command == "status":
         return cmd_mods_status(args)
+    if command == "cache":
+        _settings, paths, log = _settings_and_paths(args)
+        from .modcache import WorkshopStore
+
+        store = WorkshopStore(paths, log)
+        if args.prune:
+            try:
+                with file_lock(paths.locks_dir / "lifecycle.lock", timeout=1.0):
+                    payload = store.report(prune=True)
+            except TimeoutError as error:
+                raise ModsError("stop the server before pruning the Workshop cache") from error
+        else:
+            payload = store.report()
+        print(json.dumps(payload, indent=2))
+        return 0
     if command == "plan":
         return cmd_mods_plan(args)
     if command == "collection":
@@ -949,18 +966,24 @@ def cmd_mods_apply(args: argparse.Namespace) -> int:
     paths.ensure()
     selection = settings.mods
     try:
-        if getattr(args, "force", False):
-            if not selection.managed:
-                raise ModsError(
-                    "no managed mod selection to refresh",
-                    hint="set MOD_IDS or MOD_COLLECTION_ID first",
-                )
-            log.warn("mods: forcing a full re-fetch of the selected items")
-            result = daemon.mod_manager.sync_with_plan(selection, force=True)
-            daemon._mods_applied(result)
-            generation = result.generation
-        else:
-            generation = daemon._prepare_mods()
+        with file_lock(paths.locks_dir / "lifecycle.lock", timeout=1.0):
+            if getattr(args, "force", False):
+                if not selection.managed:
+                    raise ModsError(
+                        "no managed mod selection to refresh",
+                        hint="set MOD_IDS or MOD_COLLECTION_ID first",
+                    )
+                if selection.source == "collection":
+                    selection, _ = daemon.resolve_collection_selection()
+                log.warn("mods: forcing a full re-fetch of the selected items")
+                result = daemon.mod_manager.sync_with_plan(selection, force=True)
+                daemon._mods_applied(result)
+                generation = result.generation
+            else:
+                generation = daemon._prepare_mods()
+    except TimeoutError:
+        log.error("mods apply requires the server to be stopped")
+        return 1
     except ConanError as error:
         log.error("mods failed", reason=error.message)
         return error.exit_code

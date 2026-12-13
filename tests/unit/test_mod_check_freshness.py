@@ -81,10 +81,10 @@ class _Bare:
         self.paths = manager.paths
         self.steam = manager.steam
 
-    def _stale_items(self, ids, index, cache):
+    def _stale_items(self, ids, index, cache, **kwargs):
         from cond.daemon import Daemon
 
-        return Daemon._stale_items(self, ids, index, cache)  # type: ignore[arg-type]
+        return Daemon._stale_items(self, ids, index, cache, **kwargs)  # type: ignore[arg-type]
 
 
 def _prepare(paths: Paths, fake_steam: FakeSteam, log: Logger) -> ModManager:
@@ -156,3 +156,21 @@ def test_the_check_job_transfers_nothing_when_steam_agrees(
         assert result.changed is False
         assert result.freshness == "metadata"
     assert fake_steam.workshop_calls == [], "no SteamCMD download for an unchanged set"
+
+
+def test_delta_prepares_complete_candidate_and_commits_hint_at_activation(paths, fake_steam, log):
+    from cond.daemon import Daemon
+
+    manager = _prepare(paths, fake_steam, log)
+    _stale(paths, manager, StubWorkshop(stamps={111: 1000, 222: 2000}), log)
+    bare = _Bare(manager, StubWorkshop(stamps={111: 1000, 222: 2999}), log)
+    fake_steam.workshop_files[222] = ["b-new.pak"]
+    result = Daemon._mods_check_job(bare)
+    assert fake_steam.workshop_calls == [(111, 222), (222,)]
+    assert result.changed and result.prepared is not None
+    assert ModCache(paths, log).load().items[222].time_updated == 2000
+    assert manager.active_generation().items()[222].names == ("b.pak",)
+    applied = manager.sync_prepared(manager.settings.mods, result.prepared)
+    assert (applied.reused, applied.fetched) == (1, 1)
+    assert applied.generation.items()[222].names == ("b-new.pak",)
+    assert ModCache(paths, log).load().items[222].time_updated == 2999

@@ -259,7 +259,7 @@ def test_second_launch_is_refused(prepared, make_settings, log, fake_steam):
     daemon._stop_game("test")
 
 
-def test_mods_failure_keeps_the_previous_modlist_and_still_runs(prepared, make_settings, log, fake_steam):
+def test_failed_explicit_mod_selection_preserves_previous_data_and_blocks_launch(prepared, make_settings, log, fake_steam):
     prepared.mods_dir.mkdir(parents=True, exist_ok=True)
     prepared.modlist.write_text("Z:/previous.pak\n", encoding="utf-8")
 
@@ -269,11 +269,14 @@ def test_mods_failure_keeps_the_previous_modlist_and_still_runs(prepared, make_s
     fake_steam.workshop_download = failing  # type: ignore[method-assign]
     settings = make_settings(mods=ModSelection(managed=True, ids=(111,)))
     daemon = build_daemon(prepared, settings, log, fake_steam)
-    thread = start(daemon)
-    wait_for(prepared, lambda value: value.state == State.READY.value)
+    assert daemon.serve() != 0
+    state = read_state(prepared)
+    assert state.state == State.FAILED.value
+    assert state.mods_state["requested_ids"] == [111]
+    assert state.mods_state["result"] == "failed"
+    assert daemon.child is None
     assert prepared.modlist.read_text() == "Z:/previous.pak\n"
-    assert "keeping the previous modlist" in read_log(log)
-    stop(daemon, thread)
+    assert "previous modlist preserved" in read_log(log)
 
 
 def test_explicit_empty_selection_clears_active_modlist_on_startup(

@@ -1366,6 +1366,7 @@ class Daemon:
             self._enter(State.DEGRADED, f"maintenance failed: {error.message}")
             if (
                 not self.stop_requested
+                and (not isinstance(error, ModsError) or self._can_keep_mod_selection())
                 and (self.child is None or not self.child.alive())
                 and self._can_launch_existing()
             ):
@@ -1696,10 +1697,8 @@ class Daemon:
                 try:
                     result = self.mod_manager.sync_prepared(selection, prepared)
                 except (ModsError, SteamError) as error:
-                    self.log.warn(
-                        "prepared mod candidate could not be activated; downloading again",
-                        reason=error.message,
-                    )
+                    self._report_mod_failure(error, selection)
+                    raise ModsError(error.message, hint=error.hint) from error
                 else:
                     self._mods_applied(result)
                     return result.generation
@@ -1718,15 +1717,15 @@ class Daemon:
         work that runs. Nothing is activated until every requested item is
         verified, and a failure leaves the previous generation untouched.
         """
-        plan = self.mod_manager.stage(selection)
-        self._workshop_stage(plan)
-        self._enter(State.PREPARING_MODS, f"{plan.requested} workshop item(s)")
         try:
+            plan = self.mod_manager.stage(selection)
+            self._workshop_stage(plan)
+            self._enter(State.PREPARING_MODS, f"{plan.requested} workshop item(s)")
             result = self.mod_manager.finish_plan(plan)
-        except (ModsError, SteamError) as error:
-            if self._mods_failure_keeps_previous(error):
-                return None
-            raise ModsError(error.message, hint=error.hint) from error
+        except (ModsError, SteamError, OSError) as error:
+            failure = error if isinstance(error, ConanError) else ModsError(str(error))
+            self._report_mod_failure(failure, selection)
+            raise ModsError(failure.message, hint=failure.hint) from error
         self._mods_applied(result)
         return result.generation
 
@@ -1763,9 +1762,7 @@ class Daemon:
 
     def mod_freshness_label(self) -> str:
         """How current the local bytes are *believed* to be — never a promise."""
-        if self.settings.mods_update_check or self.settings.mods_check_interval:
-            return "checked"
-        return "assumed-current"
+        return "local-only"
 
 
     def _prepared_rejection(self, prepared: PreparedMods, selection: ModSelection, build: str | None) -> str | None:
@@ -1821,38 +1818,45 @@ class Daemon:
         try:
             chosen, resolved = self.resolve_collection_selection()
         except WorkshopError as error:
-            record_mods_failure(
-                self.paths,
-                error.message,
-                source="collection",
-                collection_id=collection_id,
-            )
-            self._notify(
-                "mod-update-failed",
-                "mods",
-                "Workshop collection unavailable",
-                error.message,
-                severity="error",
-                fields=self._common_fields(Collection=str(collection_id)),
-                dedupe_key=f"collection-resolve:{collection_id}",
-            )
-            if self._mods_failure_keeps_previous(error):
-                return None
+            self._report_mod_failure(error, selection, resolved=False)
             raise ModsError(
                 f"cannot resolve Workshop collection {collection_id}: {error.message}",
                 hint=error.hint,
             ) from error
         self.last_collection = resolved
-        try:
-            return self._sync_selection(chosen)
-        except (ModsError, SteamError) as error:
-            if self._mods_failure_keeps_previous(error):
-                return None
-            raise ModsError(error.message, hint=error.hint) from error
+        return self._sync_selection(chosen)
 
-    def _mods_failure_keeps_previous(self, error: ConanError) -> bool:
-        """Report a mod failure. Returns True when the previous set can keep running."""
-        self._publish(mods_state=read_mods_state(self.paths))
+    def _can_keep_mod_selection(self) -> bool:
+        """A failed automatic refresh may relaunch the exact verified manual set."""
+        selection = self.settings.mods
+        if not selection.managed:
+            return True
+        if selection.source != "manual":
+            return False
+        active = self.mod_manager.active_generation()
+        if (active is None or active.ids != selection.ids
+                or self.mod_manager._verify_generation(active) is not None):
+            return False
+        try:
+            self.mod_manager._verify_pin(active.items_in_order())
+        except ConanError:
+            return False
+        self.log.warn("relaunching the verified active selection after failed automatic refresh",
+                      generation=active.generation_id)
+        return True
+
+    def _report_mod_failure(
+        self, error: ConanError, selection: ModSelection, *, resolved: bool = True
+    ) -> None:
+        record_mods_failure(
+            self.paths, error.message, source=selection.source,
+            collection_id=selection.collection_id, requested_ids=selection.ids if resolved else None,
+        )
+        active = self.mod_manager.active_generation()
+        self._publish(
+            generation=active.generation_id if active else None,
+            mods_state=read_mods_state(self.paths),
+        )
         self._notify(
             "mod-update-failed",
             "mods",
@@ -1862,19 +1866,7 @@ class Daemon:
             fields=self._common_fields(),
             dedupe_key=f"mod-failure:{error.message[:80]}",
         )
-        if self.paths.modlist.is_file():
-            self.log.error(
-                "mod preparation failed; keeping the previous modlist",
-                reason=error.message,
-            )
-            self._enter(State.DEGRADED, "mod preparation failed; previous mods still active")
-            return True
-        self.log.error(
-            "mod preparation failed and no previous modlist exists",
-            reason=error.message,
-        )
-        self._enter(State.DEGRADED, "mod preparation failed")
-        return False
+        self.log.error("mod preparation failed; previous modlist preserved", reason=error.message)
 
     def _mods_applied(self, result: Any) -> None:
         if result.generation is None:
@@ -2629,7 +2621,8 @@ class Daemon:
                     "mods: a local copy no longer verifies; it will be re-fetched",
                     items=", ".join(map(str, plan.rejected)),
                 )
-            stale, freshness = self._stale_items(selection.ids, index, cache)
+            stamps: dict[int, int] = {}
+            stale, freshness = self._stale_items(selection.ids, index, cache, changed_stamps=stamps)
             if not stale and not plan.needs_download:
                 self.log.info(
                     "mods: no upstream change detected",
@@ -2646,12 +2639,14 @@ class Daemon:
             )
             self.mod_manager.download_only(targets, plan.staging)
             prepared = self.mod_manager.prepare(
-                selection, plan.staging, build=self.steam.installed_build()
+                selection, plan.staging, build=self.steam.installed_build(),
+                reuse=plan, targets=targets, freshness_stamps=stamps,
             )
-        except (SteamError, ModsError):
+        except (ConanError, OSError):
             shutil.rmtree(plan.staging, ignore_errors=True)
             raise
-        if prepared.fingerprint == active.generation_id:
+        if prepared.fingerprint == active.generation_id and not plan.needs_download:
+            cache.record_freshness(stamps, checked_at=self.timing.wall())
             shutil.rmtree(plan.staging, ignore_errors=True)
             self.log.info(
                 "mods: refreshed bytes match the active generation",
@@ -2668,7 +2663,8 @@ class Daemon:
         )
 
     def _stale_items(
-        self, ids: tuple[int, ...], index: Any, cache: Any
+        self, ids: tuple[int, ...], index: Any, cache: Any,
+        *, changed_stamps: dict[int, int] | None = None,
     ) -> tuple[list[int], str]:
         """Items Steam says changed since we last looked, plus the freshness label.
 
@@ -2692,12 +2688,14 @@ class Daemon:
         for item_id, entry in metadata.items():
             if entry.time_updated is None:
                 continue
-            observed[item_id] = int(entry.time_updated)
+            stamp = int(entry.time_updated)
             known = index.get(item_id)
-            if known is None or known.time_updated is None:
-                continue
-            if known.time_updated != entry.time_updated:
+            if known is not None and known.time_updated is not None and known.time_updated != stamp:
                 stale.append(item_id)
+                if changed_stamps is not None:
+                    changed_stamps[item_id] = stamp
+                continue
+            observed[item_id] = stamp
         cache.record_freshness(observed, checked_at=self.timing.wall())
         return stale, "metadata"
 

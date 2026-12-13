@@ -395,10 +395,12 @@ def run(harness: Harness) -> list[Evidence]:
 
     # -- G6: cache isolation and atomicity -------------------------------
     has_links = any(path.is_symlink() for path in harness.paths.gens_dir.rglob("*"))
-    cache_only = json.loads(harness.paths.mod_cache_index.read_text(encoding="utf-8"))
-    indexed_generations = {line["generation"] for line in cache_only["items"]}
-    live_ids = {path.name for path in harness.paths.gens_dir.iterdir() if path.is_dir()}
-    cache_points_at_live = indexed_generations <= live_ids
+    # Active generations and durable cache objects must never alias inodes.
+    store = harness.paths.mod_cache_index.parent / "content"
+    cache_inodes = {pak.stat().st_ino for pak in store.rglob("*.pak") if pak.is_file()}
+    cache_isolated = not cache_inodes.intersection(
+        pak.stat().st_ino for pak in harness.paths.gens_dir.rglob("*.pak")
+    )
     # An item with no local copy that upstream does not have either: the delta
     # download fails and nothing may be activated.
     harness.set_env(FAKE_WORKSHOP_ITEMS="200001")
@@ -418,25 +420,44 @@ def run(harness: Harness) -> list[Evidence]:
             "PASS"
             if (
                 not has_links
-                and cache_points_at_live
+                and cache_isolated
                 and atomic_ok
                 and after_failure is not None
                 and after_failure.generation_id == live.generation_id
                 and not list(harness.paths.gens_dir.rglob("*.tmp"))
             )
             else "FAIL",
-            "no symlink or hardlink in the generation tree, the index only points "
-            "at retained generations, and a failed delta left the live generation "
+            "cache files and generation PAKs have separate inodes, and a failed delta left the live generation "
             "and modlist untouched with no partial files",
             {
                 "symlinks": has_links,
-                "cache_points_at_live_generations": cache_points_at_live,
+                "cache_isolated": cache_isolated,
                 "failed_sync_kept_previous": atomic_ok,
                 "error": atomic_error,
                 "generation": after_failure.generation_id if after_failure else None,
             },
         )
     )
+    # Workload is identical on baseline and candidate. Only the cache policy changes.
+    harness.reset_ledger()
+    before = harness.manager().sync(selection)
+    began = time.monotonic()
+    orders = [(), (BASE_IDS[0],), (BASE_IDS[1],), (BASE_IDS[2],)]
+    orders.extend((item, BASE_IDS[0]) for item in BASE_IDS[3:17])
+    for ids in orders:
+        harness.manager().sync(ModSelection(managed=True, ids=ids))
+    churn = harness.measured()
+    harness.reset_ledger()
+    restored_at = time.monotonic()
+    restored = harness.manager().sync(selection)
+    transfer = harness.measured()
+    results.append(Evidence(
+        "G9 49-item recovery after 18 selection changes",
+        "PASS" if not churn["requests"] and not transfer["requests"] and restored.files == before.files else "FAIL",
+        "Recreated the manager over the same volume for each change and restored the original hashes.",
+        {"churn": churn, "restore": transfer, "restore_seconds": time.monotonic() - restored_at,
+         "cycle_seconds": time.monotonic() - began, **harness.prune_state()},
+    ))
     return results
 
 

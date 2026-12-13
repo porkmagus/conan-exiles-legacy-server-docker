@@ -556,8 +556,8 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
             assert counted == {"hash": 0, "copy": 0, "write": 2}, counted
             return
 
-        mods.sync_with_plan(selection)  # cold: one scan hash and one verified copy per pak
-        assert counted == {"hash": count, "copy": count, "write": 3}, counted
+        mods.sync_with_plan(selection)  # cold: one scan, one generation copy and one durable copy
+        assert counted == {"hash": count, "copy": 2 * count, "write": 3}, counted
 
         counted.update(hash=0, copy=0, write=0)
         mods.sync_with_plan(selection)  # warm: one verification pass, no copies
@@ -573,9 +573,9 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
         # planning and is read from the retained generation, never re-copied.
         # The extra three hashes are the aborted identity check that found the
         # damage, the staging scan of the one downloaded pak and its target
-        # verification - bounded, not proportional to a rescan of the pack.
+        # verification, plus the durable copy check. Work stays bounded per repair.
         mods.sync_with_plan(selection)
-        assert counted == {"hash": count + 3, "copy": 1, "write": 1}, counted
+        assert counted == {"hash": count + 4, "copy": 1, "write": 1}, counted
         assert victim.read_bytes() == original
     finally:
         mods_module._hash_stable = real_hash

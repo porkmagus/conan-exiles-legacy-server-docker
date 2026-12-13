@@ -143,3 +143,97 @@ def test_no_hardlink_or_symlink_ever_appears_in_a_generation(
     }
     assert len(inodes) == len(list(paths.gens_dir.rglob("*.pak"))), "each pak is its own file"
     assert not [path for path in paths.gens_dir.rglob("*") if path.is_symlink()]
+
+
+def test_cache_survives_selection_churn_and_manager_recreation(paths, fake_steam, log):
+    ids = tuple(range(100, 145))
+    fake_steam.workshop_files = {mod_id: ["root.pak", "nested/second.pak"] for mod_id in ids}
+    selection = ModSelection(managed=True, ids=ids, source="manual")
+    initial = _manager(paths, fake_steam, log).sync(selection)
+    assert initial is not None
+    for order in [(), (100,), (101,), (102,), *[(mod_id, 100) for mod_id in ids[3:17]]]:
+        result = _manager(paths, fake_steam, log).sync(ModSelection(managed=True, ids=order, source="manual"))
+        assert result is not None and result.ids == order
+        assert paths.modlist.read_text().splitlines() == result.modlist_lines()
+    assert not initial.directory.exists()
+    restored = _manager(paths, fake_steam, log).sync(selection)
+    assert restored is not None and restored.files == initial.files
+    assert fake_steam.workshop_calls == [ids]
+
+
+def test_migration_retries_before_pruning_any_legacy_source(paths, fake_steam, log, monkeypatch):
+    import pytest
+
+    from cond import modcache
+    from cond.errors import ModsError
+
+    fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
+    manager = _manager(paths, fake_steam, log)
+    full = ModSelection(managed=True, ids=(111, 222))
+    legacy = manager.sync(full)
+    assert legacy is not None
+    store = modcache.WorkshopStore(paths, log)
+    # Emulate a pre-upgrade volume. The retained generation remains intact.
+    import shutil
+
+    shutil.rmtree(store.root)
+    original_write = modcache.write_text_atomic
+
+    def fail_second_record(path, *args, **kwargs):
+        if path == store._record(222):
+            raise OSError("simulated full disk writing second item record")
+        return original_write(path, *args, **kwargs)
+
+    monkeypatch.setattr(modcache, "write_text_atomic", fail_second_record)
+    empty = ModSelection(managed=True, ids=())
+    with pytest.raises(ModsError, match="cannot retain legacy Workshop content"):
+        manager.sync(empty)
+    assert paths.modlist.read_text().splitlines() == legacy.modlist_lines()
+    assert legacy.directory.is_dir()
+    assert store.lookup(111) is not None and not store.migrated
+    monkeypatch.setattr(modcache, "write_text_atomic", original_write)
+    manager.sync(empty)
+    assert store.migrated and store.lookup(222) is not None
+    assert paths.modlist.read_text() == ""
+    assert manager.sync(full).files == legacy.files
+    assert fake_steam.workshop_calls == [(111, 222)]
+
+
+def test_durable_item_corruption_fetches_only_that_item(paths, fake_steam, log):
+    from cond.modcache import WorkshopStore
+
+    fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
+    manager = _manager(paths, fake_steam, log, _settings(keep_generations=1))
+    selection = ModSelection(managed=True, ids=(111, 222))
+    older = manager.sync(selection)
+    manager.sync(ModSelection(managed=True, ids=(111,)))
+    assert not older.directory.exists()
+    store = WorkshopStore(paths, log)
+    directory, cached = store.lookup(222)
+    pak = directory.directory / "222" / "b.pak"
+    initial = pak.read_bytes()
+    pak.write_bytes(b"x" * len(initial))
+    paths.mod_cache_index.write_text("{broken json", encoding="utf-8")
+    restored = manager.sync(selection)
+    assert restored.files == older.files == (*restored.items()[111].files, *cached.files)
+    assert fake_steam.workshop_calls == [(111, 222), (222,)]
+    assert pak.read_bytes() == initial
+
+
+def test_prune_reports_superseded_versions_and_preserves_current(paths, fake_steam, log):
+    from cond.modcache import WorkshopStore
+
+    manager = _manager(paths, fake_steam, log)
+    selection = ModSelection(managed=True, ids=(111,))
+    fake_steam.workshop_files = {111: ["v1.pak"]}
+    first = manager.sync(selection)
+    fake_steam.workshop_files = {111: ["v2.pak"]}
+    second = manager.sync_with_plan(selection, force=True).generation
+    store = WorkshopStore(paths, log)
+    report = store.report()
+    assert report["items"] == report["cleanup_candidates"] == 1
+    assert report["removed"] == 0
+    assert store.report(prune=True)["removed"] == 1
+    assert store.report()["cleanup_candidates"] == 0
+    assert store.lookup(111)[1] == second.items()[111]
+    assert first.directory.is_dir() and second.directory.is_dir()

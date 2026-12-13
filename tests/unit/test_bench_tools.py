@@ -343,7 +343,7 @@ def test_noop_mod_sync_hashes_once_per_pak_and_copies_nothing(paths, log, make_s
     assert first.state == "activated"
     assert first.plan is not None and first.plan.has_changes
     assert len(hashes) == 3  # scan hashes each staged pak exactly once
-    assert len(copies) == 3  # one digest-computed staging copy per pak
+    assert len(copies) == 6  # one generation placement and one durable placement per pak
     assert links == []  # no hardlink and no unproven copy, ever
 
     hashes.clear()
