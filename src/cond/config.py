@@ -125,6 +125,7 @@ class ConfigResult:
     changes: list[str] = field(default_factory=list)
     game_port: int = 7777
     query_port: int = 27015
+    expected_server_name: str | None = None
     first_install: bool = False
     warnings: list[str] = field(default_factory=list)
     profile: str | None = None
@@ -298,8 +299,9 @@ class Configurator:
         """Resolve ports, preferring an existing INI when its variable is unset."""
         game_port = self.settings.game_port
         query_port = self.settings.query_port
-        engine = self._doc("Engine") if self._path("Engine").exists() else None
-        if engine is not None:
+        engine = self._doc("Engine")
+        self.result.expected_server_name = engine.get("OnlineSubsystemSteam", "ServerName") or None
+        if self._path("Engine").exists():
             if not self.settings.is_set("GAME_PORT"):
                 configured = engine.get("URL", "Port")
                 if configured and configured.isdigit():

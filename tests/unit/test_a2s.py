@@ -48,6 +48,7 @@ class UdpServer(threading.Thread):
         self.responder = responder
         self._stop = threading.Event()
         self.requests: list[bytes] = []
+        self.senders: list[tuple[str, int]] = []
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -58,6 +59,7 @@ class UdpServer(threading.Thread):
             except OSError:
                 return
             self.requests.append(payload)
+            self.senders.append(address)
             reply = self.responder(payload)
             if reply:
                 self.sock.sendto(reply, address)
@@ -102,6 +104,7 @@ def test_challenge_is_answered_and_retried():
         info = query("127.0.0.1", server.port, timeout=1.0)
         assert info.name == "After Challenge"
         assert len(server.requests) == 2
+        assert server.senders[0] == server.senders[1]
     finally:
         server.stop()
 

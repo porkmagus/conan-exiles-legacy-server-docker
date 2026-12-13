@@ -184,6 +184,8 @@ class RuntimeState:
     max_players: int | None = None
     server_name: str | None = None
     health_ok: bool = False
+    query_reachable: bool | None = None
+    query_identity_matches: bool | None = None
     health_checked_at: float | None = None
     health_error: str | None = None
     generation: str | None = None
@@ -2234,6 +2236,8 @@ class Daemon:
         self._publish(
             health_ok=False,
             health_error=f"process exited with {exit_code}",
+            query_reachable=None,
+            query_identity_matches=None,
             game_pid=None,
         )
 
@@ -2490,6 +2494,8 @@ class Daemon:
             # it is never treated as zero anywhere downstream.
             self._publish(
                 health_ok=False,
+                query_reachable=False,
+                query_identity_matches=None,
                 health_checked_at=self.timing.wall(),
                 health_error=error.message,
                 players=None,
@@ -2507,8 +2513,23 @@ class Daemon:
                 )
             return
 
+        expected_name = self.config_result.expected_server_name
+        identity = info.name == expected_name if expected_name is not None else None
+        if identity is False:
+            self._publish(
+                health_ok=False, query_reachable=True, query_identity_matches=False,
+                health_checked_at=self.timing.wall(),
+                health_error="query response server name does not match effective configuration",
+                players=None, max_players=None, server_name=info.name,
+            )
+            if self.state.state != State.DEGRADED:
+                self._enter(State.DEGRADED, "query answered with a different server name")
+            return
+
         self._publish(
             health_ok=True,
+            query_reachable=True,
+            query_identity_matches=identity,
             health_checked_at=self.timing.wall(),
             health_latency=round(time.monotonic() - started, 4),
             health_error=None,

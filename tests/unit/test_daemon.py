@@ -715,3 +715,18 @@ class _StubChild:
 
     def signal_group(self, sig: int) -> None:
         return None
+
+
+def test_wrong_query_identity_is_reachable_but_not_ready(prepared, make_settings, log, fake_steam):
+    daemon = build_daemon(prepared, make_settings(server_name="Expected Legacy"), log, fake_steam)
+    daemon.settings.present = frozenset({"SERVER_NAME"})
+    thread = start(daemon)
+    try:
+        state = wait_for(prepared, lambda value: value.query_identity_matches is False)
+        assert state.query_reachable is True
+        assert state.health_ok is False
+        assert state.state != State.READY.value
+        assert state.server_name == "Legacy Test"
+        assert state.players is None
+    finally:
+        stop(daemon, thread, paths=prepared)
