@@ -1,8 +1,14 @@
 name: CI
 
 on:
+  # A branch that has a pull request is already covered by `pull_request`; the
+  # `push` trigger here exists for the post-merge guarantee on `main` and for a
+  # branch pushed with no PR yet. Keeping both unrestricted ran every job twice
+  # for the same tree -- 14 runners for one commit -- and the two runs could not
+  # even cancel each other, because the concurrency group is per-ref
+  # (`refs/heads/x` vs `refs/pull/N/merge`).
   push:
-    branches: [main, "feat/**", "fix/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
