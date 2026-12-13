@@ -427,3 +427,34 @@ def test_first_unchanged_migration_is_retryable_at_commit_boundaries(
     assert restored.files == fresh.files
     assert fake_steam.workshop_calls == [(111,)]
     assert store.migrated and store.lookup(111)[1] == fresh.items()[111]
+
+
+def test_interrupted_cache_prune_cannot_remove_current_content(paths, fake_steam, log, monkeypatch):
+    selection = ModSelection(managed=True, ids=(111,))
+    manager = _manager(paths, fake_steam, log)
+    fake_steam.workshop_files = {111: ["old.pak", "nested/other.pak"]}
+    old = manager.sync(selection)
+    fake_steam.workshop_files = {111: ["current.pak"]}
+    current = manager.sync_with_plan(selection, force=True).generation
+    store = WorkshopStore(paths, log)
+    superseded = store.object_for(old.items()[111]).directory
+    current_object, item = store.lookup(111)
+    current_pak = current_object.directory / "111" / item.names[0]
+
+    def interrupt_prune(directory):
+        assert directory == superseded
+        (directory / "111" / "old.pak").unlink()
+        raise OSError("simulated interruption during prune")
+
+    assert store.report()["cleanup_candidates"] == 1
+    assert (superseded / "111" / "old.pak").is_file()
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupt_prune)
+        with pytest.raises(OSError, match="simulated interruption"):
+            store.report(prune=True)
+    assert store.report()["cleanup_candidates"] == 1
+    assert sha256_file(current_pak) == item.files[0].sha256
+    assert store.report(prune=True)["removed"] == 1
+    assert not superseded.exists()
+    assert manager.sync(selection).files == current.files
+    assert sha256_file(current_pak) == item.files[0].sha256
