@@ -101,6 +101,19 @@ def test_workshop_resolution_never_renders_unknown_transfer_as_zero(progress):
     assert "0 needs download" not in out[0]
 
 
+def test_empty_workshop_has_known_zero_totals(progress):
+    reporter, _stream, _clock = progress
+    reporter.workshop_resolution(requested=0, local_verified=0, transfer_needed=0)
+    reporter.workshop_summary(verified=0, total=0, newly_fetched=0, reused=0, failed=0)
+
+    keys = (
+        "requested", "local_verified", "transfer_needed", "items_total", "items_done",
+        "resolved", "cached", "downloaded", "failed",
+    )
+    snapshot = reporter.snapshot()
+    assert {key: snapshot[key] for key in keys} == dict.fromkeys(keys, 0)
+
+
 def test_progress_without_a_denominator_reports_no_percentage(progress):
     reporter, stream, _clock = progress
     reporter.steam(SteamEvent("app-progress", bytes_done=1024))
@@ -165,6 +178,9 @@ def test_snapshot_after_ready_is_machine_readable(progress):
     assert snapshot["stage_index"] == 2
     assert snapshot["stage_total"] == 6
     assert snapshot["elapsed"] == pytest.approx(12.0)
+    clock.now += 100
+    reporter.finish("Ready", "A2S answered again")
+    assert reporter.snapshot() == snapshot
 
 
 def test_sanitize_strips_control_characters_and_bounds_length():

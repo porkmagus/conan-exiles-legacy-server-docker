@@ -27,6 +27,7 @@ module never decides that a stage verified something.
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -141,8 +142,8 @@ class StartupProgress:
     transfer_needed: int | None = None
     freshness: str | None = None
     active_generation: str | None = None
-    resolved: int = 0
-    cached: int = 0
+    resolved: int | None = None
+    cached: int | None = None
     downloaded: int = 0
     failed: int = 0
     bytes_done: int | None = None
@@ -153,6 +154,12 @@ class StartupProgress:
     _progress_mono: float = 0.0
     _heartbeats: int = 0
     _batch_note: str = ""
+    _finished_mono: float | None = None
+    _owner: int | None = None
+    _revision: int = 0
+    _transfer_ids: set[int] = field(default_factory=set)
+    _started_items: set[int] = field(default_factory=set)
+    _item_outcomes: dict[int, str] = field(default_factory=dict)
 
     # ------------------------------------------------------------------
     # construction helpers
@@ -167,11 +174,13 @@ class StartupProgress:
 
     @property
     def elapsed(self) -> float:
-        return max(0.0, self.clock() - self.started_mono)
+        now = self.clock() if self._finished_mono is None else self._finished_mono
+        return max(0.0, now - self.started_mono)
 
     @property
     def stage_elapsed(self) -> float:
-        return max(0.0, self.clock() - self.stage_started_mono)
+        now = self.clock() if self._finished_mono is None else self._finished_mono
+        return max(0.0, now - self.stage_started_mono)
 
     # ------------------------------------------------------------------
     # stages
@@ -180,24 +189,45 @@ class StartupProgress:
         """Declare how many stages will run. Call before the first stage."""
         self.stage_total = max(0, int(total))
         self.stage_index = 0
+        self.stage_name = ""
         self.started_mono = self.clock()
         self.started_wall = self.wall()
+        self.stage_started_mono = self.started_mono
         self.last_emit_mono = self.started_mono
+        self.last_activity = ""
+        self.last_activity_mono = 0.0
+        self.previous_elapsed = None
         self.finished = False
+        self.ready = False
+        self.error = None
+        self.retry_at = None
+        self._finished_mono = None
+        self._owner = threading.get_ident()
+        self._heartbeats = 0
+        self.expect_items(None)
+        self._clear_transfer()
 
-    def stage(self, name: str, detail: str = "") -> None:
+    def stage(
+        self, name: str, detail: str = "", *, index: int | None = None, ready: bool = False
+    ) -> None:
         """Enter the next stage and print its line.
 
         The line carries how long the *previous* stage took, because that is
         the number an operator wants while waiting for the next one.
         """
         self.previous_elapsed = self.stage_elapsed if self.stage_index else None
-        self.stage_index += 1
-        self.stage_name = sanitize(name, MAX_LABEL)
+        name = sanitize(name, MAX_LABEL)
+        if index is not None:
+            self.stage_index = index
+        elif ready or self.stage_name != name or not self.stage_index:
+            self.stage_index += 1
+        self.stage_name = name
         self.stage_started_mono = self.clock()
-        # A new stage re-arms heartbeats: after a relaunch the log must come
-        # alive again rather than stay quiet because the server was once ready.
-        self.finished = False
+        self.last_activity = ""
+        self.last_activity_mono = 0.0
+        self._clear_transfer()
+        if ready:
+            self._end(ready=True)
         parts = [self.stage_name]
         if detail:
             parts.append(sanitize(detail))
@@ -216,30 +246,35 @@ class StartupProgress:
 
     def expect_items(
         self,
-        total: int,
+        total: int | None,
         *,
         requested: int | None = None,
         order: list[int] | None = None,
         cached: int | None = None,
     ) -> None:
-        """Declare the size (and identity order) of the item batch about to run."""
-        self.items_total = total or None
+        """Declare the size and order of a new Workshop selection."""
+        self.items_total = total
         self.items_done = 0
+        self.resolved = None
+        self.cached = cached
         self.downloaded = 0
         self.failed = 0
-        if order:
-            self.item_order = list(order)
-        if requested is not None:
-            self.requested = requested
-        if cached is not None:
-            self.cached = cached
+        self.item_order = list(order or ())
+        self.requested = requested
+        self.local_verified = None
+        self.transfer_needed = None
+        self.freshness = None
+        self.active_generation = None
+        self._transfer_ids = set(self.item_order)
+        self._started_items.clear()
+        self._item_outcomes.clear()
 
     def workshop_resolution(
         self,
         *,
         requested: int,
         local_verified: int,
-        transfer_needed: int,
+        transfer_needed: int | None,
         order: list[int] | None = None,
         rejected: dict[int, str] | None = None,
         freshness: str | None = None,
@@ -252,8 +287,8 @@ class StartupProgress:
         different decisions and must never look the same.
         """
         self.expect_items(requested, requested=requested, order=order, cached=local_verified)
-        self.requested = requested
         self.local_verified = local_verified
+        self.items_done = local_verified
         self.transfer_needed = transfer_needed
         self.freshness = freshness
         parts = [f"{requested} requested", f"{local_verified} locally verified"]
@@ -276,10 +311,9 @@ class StartupProgress:
 
     def item(self, index: int, total: int, label: str, detail: str = "") -> None:
         """One per-item line: ``[WORKSHOP 12/49] <label> | downloading``."""
-        self.items_total = total if total else self.items_total
         suffix = f" | {sanitize(detail)}" if detail else ""
-        self._emit(f"[WORKSHOP {index}/{total}] {sanitize(label, MAX_LABEL)}{suffix}")
         self.activity(f"{label} {detail}".strip())
+        self._emit(f"[WORKSHOP {index}/{total}] {sanitize(label, MAX_LABEL)}{suffix}")
 
     def workshop_summary(
         self,
@@ -309,10 +343,15 @@ class StartupProgress:
             parts.append(f"generation {generation} activated")
         if detail:
             parts.append(detail)
+        self.requested = total
+        self.items_total = total
+        self.items_done = verified + failed
         self.resolved = verified
+        self.cached = reused
         self.downloaded = newly_fetched
         self.failed = failed
         self.active_generation = generation
+        self._clear_transfer()
         self.note("WORKSHOP", " | ".join(parts))
 
     def activity(self, text: str) -> None:
@@ -322,15 +361,54 @@ class StartupProgress:
 
     def fail(self, message: str) -> None:
         self.error = sanitize(message, 300)
+        self.stop()
+
+    def stop(self) -> None:
+        self._end()
+        self._publish()
+
+    def retry(self, at: float) -> None:
+        self.retry_at = at
+        self._publish()
 
     def finish(self, name: str = "Ready", detail: str = "") -> None:
-        self.stage(name, detail)
-        self.ready = True
+        if not self.ready:
+            self.stage(name, detail, ready=True)
+
+    def _end(self, *, ready: bool = False) -> None:
+        if ready:
+            self.error = None
+        if ready or self._finished_mono is None:
+            self._finished_mono = self.clock()
+        self.ready = ready
         self.finished = True
+        self.retry_at = None
+        self._clear_transfer()
+
+    def _clear_transfer(self) -> None:
+        self.bytes_done = None
+        self.bytes_total = None
+        self._progress_bucket = -1
+        self._progress_mono = 0.0
+        self._batch_note = ""
+        self._revision += 1
 
     # ------------------------------------------------------------------
     # SteamCMD observations
     # ------------------------------------------------------------------
+    def steam_scope(self) -> int | None:
+        """Identify this foreground phase for a SteamCMD invocation."""
+        if self.finished or (self._owner is not None and self._owner != threading.get_ident()):
+            return None
+        return self._revision
+
+    def workshop_batch(self, ids: tuple[int, ...]) -> None:
+        """Start a transfer batch within a selection, or declare a standalone batch."""
+        if self.local_verified is None:
+            self.expect_items(len(ids), requested=len(ids), order=list(ids))
+        self._transfer_ids = set(ids)
+        self.steam(SteamEvent("batch", detail=f"batch running | {len(ids)} item(s) requested"))
+
     def steam(self, event: SteamEvent) -> None:
         """Apply one parsed SteamCMD event, honouring the output throttles."""
         now = self.clock()
@@ -346,50 +424,59 @@ class StartupProgress:
                     return
                 self._progress_bucket = bucket
                 self._progress_mono = now
-            self._emit(f"[STEAM] {self._describe_app(event)}")
-            self.activity(self._describe_app(event))
+            detail = self._describe_app(event)
+            self.activity(detail)
+            self._emit(f"[STEAM] {detail}")
             return
         if event.kind == "app-done":
-            self._emit(f"[STEAM] {sanitize(event.detail) or 'install complete'}")
             self.activity("steam: install complete")
+            self._emit(f"[STEAM] {sanitize(event.detail) or 'install complete'}")
             return
         if event.kind == "batch":
             self._batch_note = sanitize(event.detail) or "batch running"
-            self._emit(f"[STEAM] {self._batch_note}")
             self.activity(f"steam: {self._batch_note}")
+            self._emit(f"[STEAM] {self._batch_note}")
             return
         if event.kind == "message":
-            self._emit(f"[STEAM] {sanitize(event.detail)}")
             self.activity(f"steam: {sanitize(event.detail, 80)}")
+            self._emit(f"[STEAM] {sanitize(event.detail)}")
             return
         if event.kind in ("item-start", "item-done", "item-error"):
-            self.bytes_done = None
-            self.bytes_total = None
-            self._progress_bucket = -1
-            label = f"Mod {event.item_id}" if event.item_id is not None else "item"
-            total = self.items_total or 0
-            if event.kind == "item-start":
-                detail = "downloading"
-            elif event.kind == "item-done":
-                self.downloaded += 1
+            self._steam_item(event)
+
+    def _steam_item(self, event: SteamEvent) -> None:
+        mod_id = event.item_id
+        if mod_id is None or (self._transfer_ids and mod_id not in self._transfer_ids):
+            return
+        previous = self._item_outcomes.get(mod_id)
+        if event.kind == "item-start":
+            if mod_id in self._started_items:
+                return
+            self._started_items.add(mod_id)
+            detail = "downloading"
+        else:
+            if previous in (event.kind, "item-done"):
+                return
+            self._item_outcomes[mod_id] = event.kind
+            if previous is None:
                 self.items_done += 1
+            if event.kind == "item-done":
+                self.downloaded += 1
+                if previous == "item-error":
+                    self.failed -= 1
                 detail = "downloaded"
             else:
                 self.failed += 1
-                self.items_done += 1
                 detail = sanitize(event.detail) or "failed"
-            # The index in the requested order is exact; the completed count is
-            # only a fallback for an id that was not in the declared batch.
-            index = self.items_done
-            if event.item_id is not None and event.item_id in self.item_order:
-                index = self.item_order.index(event.item_id) + 1
-            elif event.kind == "item-start":
-                index = min(self.items_done + 1, total or self.items_done + 1)
-            if total:
-                self.item(index, total, label, detail)
-            else:
-                self._emit(f"[WORKSHOP] {label} | {detail}")
-            return
+        self.bytes_done = None
+        self.bytes_total = None
+        self._progress_bucket = -1
+        label = f"Mod {mod_id}"
+        if self.items_total and mod_id in self.item_order:
+            self.item(self.item_order.index(mod_id) + 1, self.items_total, label, detail)
+        else:
+            self.activity(f"{label} {detail}")
+            self._emit(f"[WORKSHOP] {label} | {detail}")
 
     def _describe_app(self, event: SteamEvent) -> str:
         parts: list[str] = []
@@ -408,7 +495,7 @@ class StartupProgress:
     # ------------------------------------------------------------------
     def tick(self, *, force: bool = False) -> bool:
         """Print a heartbeat when output has been quiet. Returns True if printed."""
-        if self.finished and not force:
+        if self.finished and self.retry_at is None:
             return False
         if not self.stage_name and not force:
             return False
@@ -421,7 +508,7 @@ class StartupProgress:
             f"elapsed={format_duration(self.elapsed)}",
             f"stage_elapsed={format_duration(self.stage_elapsed)}",
         ]
-        if self.items_total:
+        if self.items_total is not None:
             parts.append(f"items={self.items_done}/{self.items_total}")
         if self.last_activity:
             parts.append(f"last_activity={sanitize(self.last_activity, 80)!r}")
@@ -447,7 +534,10 @@ class StartupProgress:
             "stage_index": self.stage_index or None,
             "stage_total": self.stage_total or None,
             "started_at": self.started_wall or None,
-            "phase_started_at": (self.started_wall + self.stage_elapsed) if self.stage_name else None,
+            "phase_started_at": (
+                self.started_wall + self.stage_started_mono - self.started_mono
+                if self.stage_name else None
+            ),
             "elapsed": round(self.elapsed, 1),
             "phase_elapsed": round(self.stage_elapsed, 1) if self.stage_name else None,
             "requested": self.requested,
@@ -455,21 +545,22 @@ class StartupProgress:
             "transfer_needed": self.transfer_needed,
             "freshness": self.freshness,
             "active_generation": self.active_generation,
-            "resolved": self.resolved or None,
-            "cached": self.cached or None,
-            "downloaded": self.downloaded or None,
-            "failed": self.failed or None,
+            "resolved": self.resolved,
+            "cached": self.cached,
+            "downloaded": self.downloaded if self.items_total is not None else self.downloaded or None,
+            "failed": self.failed if self.items_total is not None else self.failed or None,
             "items_total": self.items_total,
-            "items_done": self.items_done or None,
+            "items_done": self.items_done if self.items_total is not None else self.items_done or None,
             "bytes_done": self.bytes_done,
             "bytes_total": self.bytes_total,
             "last_activity": self.last_activity or None,
-            "last_activity_at": (self.started_wall + (self.clock() - self.last_activity_mono))
-            if self.last_activity_mono
+            "last_activity_at": (self.started_wall + self.last_activity_mono - self.started_mono)
+            if self.last_activity
             else None,
             "retry_at": self.retry_at,
             "error": self.error,
             "ready": self.ready,
+            "finished": self.finished,
             "heartbeats": self._heartbeats or None,
             "batch": self._batch_note or None,
         }
@@ -478,6 +569,9 @@ class StartupProgress:
     def _emit(self, line: str) -> None:
         self.last_emit_mono = self.clock()
         self.log.info(line)
+        self._publish()
+
+    def _publish(self) -> None:
         if self.on_update is not None:
             # A state write must never break a stage.
             with contextlib.suppress(Exception):

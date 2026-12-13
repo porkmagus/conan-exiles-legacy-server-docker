@@ -69,6 +69,7 @@ _FAILURE_MARKERS = (
 _PROGRESS_RE = re.compile(r"progress:\s*([0-9]+(?:\.[0-9]+)?)\s*\(\s*([0-9,]+)\s*/\s*([0-9,]+)\s*\)")
 _ITEM_START_RE = re.compile(r"Downloading item (\d{1,20})")
 _ITEM_DONE_RE = re.compile(r"Success\.\s*Downloaded item (\d{1,20})")
+_ITEM_ERROR_RE = re.compile(r"ERROR!\s*Download item (\d{1,20}) failed\b[.:]?\s*(.*)")
 _APP_DONE_RE = re.compile(r"fully installed", re.IGNORECASE)
 
 
@@ -114,6 +115,9 @@ def parse_event(line: str) -> SteamEvent | None:
     match = _ITEM_DONE_RE.search(line)
     if match:
         return SteamEvent("item-done", item_id=int(match.group(1)))
+    match = _ITEM_ERROR_RE.search(line)
+    if match:
+        return SteamEvent("item-error", item_id=int(match.group(1)), detail=match.group(2))
     if _APP_DONE_RE.search(line):
         return SteamEvent("app-done", detail=line.strip())
     return None
@@ -166,16 +170,26 @@ class SteamClient:
                 hint="the image installs it at /opt/steamcmd; set CONAND_STEAMCMD_BIN for tests",
             )
         first_failure: list[str] = []
+        reporter = self.reporter
+        scope = reporter.steam_scope() if reporter is not None else None
+        stream_active = True
 
         def on_line(line: str) -> None:
-            event = parse_event(line)
-            if event is not None:
-                self._report(event)
+            if not stream_active:
+                return
             if not first_failure:
                 for marker in _FAILURE_MARKERS:
                     if marker in line:
                         first_failure.append(line.strip())
                         break
+            if reporter is not None and scope is not None and reporter.steam_scope() == scope:
+                event = parse_event(line)
+                if event is not None:
+                    reporter.steam(event)
+
+        def on_idle() -> None:
+            if stream_active and reporter is not None and scope is not None and reporter.steam_scope() == scope:
+                reporter.tick()
 
         try:
             with file_lock(self.lock_path, timeout=max(60.0, timeout)):
@@ -184,13 +198,15 @@ class SteamClient:
                     [self.binary, *args],
                     timeout=timeout,
                     on_line=on_line,
-                    on_idle=self._idle,
+                    on_idle=on_idle,
                     should_stop=self.should_stop,
                     capture=capture,
                     stop_grace=15.0,
                 )
         except TimeoutError as error:
             raise SteamError(f"SteamCMD lock timeout: {error}") from None
+        finally:
+            stream_active = False
         if stream.cancelled:
             raise Interrupted(
                 f"SteamCMD {purpose} was interrupted by a shutdown request",
@@ -221,15 +237,6 @@ class SteamClient:
                 f"SteamCMD {purpose} exited with {stream.returncode}: {_tail(tail)}"
             )
         return text
-
-    def _report(self, event: SteamEvent) -> None:
-        if self.reporter is None:
-            return
-        self.reporter.steam(event)
-
-    def _idle(self) -> None:
-        if self.reporter is not None:
-            self.reporter.tick()
 
     # ---- app metadata ---------------------------------------------------
     def app_info(self) -> AppInfo:
@@ -330,7 +337,7 @@ class SteamClient:
                 attempt=f"{attempt}/{attempts}",
                 branch=BRANCH,
             )
-            if self.reporter is not None:
+            if self.reporter is not None and self.reporter.steam_scope() is not None:
                 self.reporter.activity(f"steam: app_update build {expected} (attempt {attempt})")
             try:
                 self._invoke(
@@ -391,12 +398,8 @@ class SteamClient:
         if not ids:
             return
         suffix = " validate" if verify else ""
-        if self.reporter is not None:
-            self.reporter.expect_items(len(ids), requested=len(ids), order=list(ids))
-            # The batch prints one line per item when it starts one; until then
-            # nothing in the output identifies the transfer, so say so instead
-            # of attaching a percentage to an item that may not be running.
-            self.reporter.steam(SteamEvent("batch", detail=f"batch running | {len(ids)} item(s) requested"))
+        if self.reporter is not None and self.reporter.steam_scope() is not None:
+            self.reporter.workshop_batch(ids)
         lines = "\n".join(
             f"workshop_download_item {WORKSHOP_APP_ID} {item}{suffix}" for item in ids
         )

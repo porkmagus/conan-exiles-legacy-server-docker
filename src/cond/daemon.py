@@ -97,6 +97,7 @@ from .mods import (
     Generation,
     ModManager,
     ModPlan,
+    ModSyncResult,
     PreparedMods,
     StagedPlan,
     read_mods_state,
@@ -131,6 +132,7 @@ MAX_CRASHES = 5
 CRASH_REPORT_LINES = 40
 CRASH_REPORT_LIMIT = 10
 STARTUP_STAGES = 6
+LAUNCH_STAGES = 2
 BACKOFF_BASE = 15.0
 BACKOFF_MAX = 300.0
 SLOT_GRACE_SECONDS = 120.0
@@ -251,6 +253,8 @@ class Child:
         # original stream is never suppressed or rewritten; this is a copy.
         self.recent: deque[str] = deque(maxlen=CRASH_REPORT_LINES)
         self._since_report = 0
+        self._output_thread: threading.Thread | None = None
+        self._output_complete = False
 
     def start(self) -> None:
         self.process = subprocess.Popen(
@@ -261,26 +265,37 @@ class Child:
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
             text=True,
+            errors="replace",
             bufsize=1,
             start_new_session=True,
         )
-        threading.Thread(target=self._pump, name="game-log", daemon=True).start()
+        self._output_thread = threading.Thread(target=self._pump, name="game-log", daemon=True)
+        self._output_thread.start()
+
+    def drain_output(self) -> bool:
+        # After exit, let the reader collect the final fatal block. A helper
+        # may still hold the stdout pipe, so keep this wait bounded.
+        if self._output_thread is not None:
+            self._output_thread.join(timeout=1.0)
+        return self._output_complete
 
     def _pump(self) -> None:
         assert self.process is not None and self.process.stdout is not None
-        for line in self.process.stdout:
-            text = line.rstrip("\n")
-            self.last_line = text
-            self.recent.append(text)
-            if self.classifier is not None:
-                self.classifier.feed(text)
-                self._since_report += 1
-                if self._since_report >= 200:
-                    self._since_report = 0
-                    self.classifier.report()
-            self.log.child("game", line)
-            if any(marker in line for marker in SAVE_MARKERS):
-                self.marker_seen = True
+        with self.process.stdout as stdout:
+            for line in stdout:
+                text = line.rstrip("\n")
+                self.last_line = text
+                self.recent.append(text)
+                if self.classifier is not None:
+                    self.classifier.feed(text)
+                    self._since_report += 1
+                    if self._since_report >= 200:
+                        self._since_report = 0
+                        self.classifier.report()
+                self.log.child("game", line)
+                if any(marker in line for marker in SAVE_MARKERS):
+                    self.marker_seen = True
+        self._output_complete = True
 
     def poll(self) -> int | None:
         return self.process.poll() if self.process is not None else None
@@ -327,15 +342,17 @@ class Daemon:
         self.settings = settings
         self.paths = paths
         self.log = log
+        self.timing = timing or Timing()
         # Live progress. Created before anything that can emit, so the Steam
         # client and the mod manager can report through it.
-        self.progress = progress or StartupProgress(log)
+        self.progress = progress or StartupProgress(
+            log, clock=self.timing.now_delay, wall=self.timing.wall
+        )
         self.progress.on_update = self._publish_startup
         self.game_log = GameLogClassifier(log)
         # Shared with ModManager: SteamCMD calls (metadata, Workshop, install)
         # share state, so a background check can never overlap an update.
         self._steam_lock = threading.Lock()
-        self.timing = timing or Timing()
         self.steam = steam or SteamClient(
             settings,
             paths,
@@ -682,10 +699,13 @@ class Daemon:
 
     def _run_locked(self) -> int:
         self.progress.begin(STARTUP_STAGES)
+        self._publish_startup()
         try:
             if not self._startup_preflight():
                 return self._paused_until_reset()
             if not self._prepare_install():
+                self.progress.fail(self.state.message)
+                self._write_state(force=True)
                 return 1
             if self.stop_requested:
                 return self._finish_stop()
@@ -697,6 +717,7 @@ class Daemon:
                 return self._finish_stop()
             if not self._can_launch_existing():
                 self.log.error("refusing to launch: the install is not verified")
+                self.progress.fail("install is not verified")
                 self._enter(State.DEGRADED, "install is not verified")
                 return 1
             self._launch()
@@ -709,7 +730,7 @@ class Daemon:
             # failure: the next start resumes, and no world or game process was
             # touched, so nothing is claimed about a save.
             self.log.info("startup interrupted", reason=error.message)
-            self.progress.fail(error.message)
+            self.progress.stop()
             self._enter(State.STOPPED, "startup interrupted by a stop request")
             return 0
         except (ConfigError, SteamError, VerificationError, ModsError, UpdateError, ProcessError) as error:
@@ -738,6 +759,7 @@ class Daemon:
                 f"crash brake engaged | {len(brake.crashes)} crash(es) in "
                 f"{int(self.brake.window / 60)} min | refusing to launch",
             )
+            self.progress.fail("crash loop; automation stopped")
             self.log.error(
                 "crash-loop brake is engaged; refusing to launch",
                 crashes=len(brake.crashes),
@@ -807,6 +829,7 @@ class Daemon:
             self.game_log.report()
             self._write_state()
             self.timing.sleep(self.tick_seconds)
+        self.progress.stop()
         self.log.info("stopped while waiting for an operator reset")
         return 0
 
@@ -1316,7 +1339,16 @@ class Daemon:
                             ),
                             dedupe_key=f"backup:{info.sha256[:12]}",
                         )
-            if REASON_GAME_UPDATE in reasons:
+            wants_game_update = REASON_GAME_UPDATE in reasons
+            wants_mods = (
+                REASON_MODS in reasons
+                or bool(self.settings.mods_check_interval)
+                or (self.settings.mods_update_check and self.settings.mods.managed)
+            )
+            stages = LAUNCH_STAGES + int(wants_game_update) + (2 if wants_mods else 0)
+            self.progress.begin(stages)
+            if wants_game_update:
+                self.progress.stage("Game files", "checking for a Legacy update")
                 if self._check_for_update():
                     self._notify(
                         "game-update-applied",
@@ -1331,12 +1363,6 @@ class Daemon:
                         "the update failed and the install is no longer verified",
                         hint="check the container log; do not delete the volume",
                     )
-            reasons_now = list(plan.reasons)
-            wants_mods = (
-                REASON_MODS in reasons_now
-                or bool(self.settings.mods_check_interval)
-                or (self.settings.mods_update_check and self.settings.mods.managed)
-            )
             if wants_mods:
                 self._prepare_mods()
             if self.stop_requested:
@@ -1355,6 +1381,7 @@ class Daemon:
             )
         except ConanError as error:
             plan.mark_failed(error.message)
+            self.progress.fail(error.message)
             self.log.error("maintenance failed", reason=error.message)
             self._notify(
                 "maintenance-failed",
@@ -1742,8 +1769,7 @@ class Daemon:
         re-download.
         """
         if not plan.requested:
-            self.progress.expect_items(0, requested=0, order=[])
-            self.progress.stage("Workshop", "no managed Workshop items")
+            self.progress.workshop_resolution(requested=0, local_verified=0, transfer_needed=0)
             return
         freshness = self.mod_freshness_label()
         self.progress.workshop_resolution(
@@ -1870,7 +1896,7 @@ class Daemon:
         )
         self.log.error("mod preparation failed; previous modlist preserved", reason=error.message)
 
-    def _mods_applied(self, result: Any) -> None:
+    def _mods_applied(self, result: ModSyncResult) -> None:
         if result.generation is None:
             return
         self.generation = result.generation
@@ -1880,17 +1906,17 @@ class Daemon:
             generation=result.generation.generation_id,
             mods_state=read_mods_state(self.paths),
         )
-        requested = self.progress.requested or len(self.progress.item_order)
-        if requested:
-            verified = len(result.generation.ids)
-            self.progress.workshop_summary(
-                verified=verified,
-                total=requested,
-                newly_fetched=result.fetched,
-                reused=result.reused,
-                failed=len(result.skipped),
-                generation=result.generation.generation_id,
-            )
+        verified = len(result.generation.ids)
+        failed = len(result.skipped)
+        requested = len(result.selection.ids) if result.selection is not None else verified + failed
+        self.progress.workshop_summary(
+            verified=verified,
+            total=requested,
+            newly_fetched=result.fetched,
+            reused=result.reused,
+            failed=failed,
+            generation=result.generation.generation_id,
+        )
         self.progress.stage(
             "Mod generation",
             f"verified | activated | {len(result.generation.files)} pak(s) | generation "
@@ -2016,9 +2042,12 @@ class Daemon:
         if self.child is not None and self.child.alive():
             self.log.warn("refusing to launch a second game process")
             return
-        self._enter(State.STARTING, "launching game server")
-        self.progress.stage("Wine / UE4", "preparing display")
-        self.game_log.reset()
+        if self.progress.finished or not self.progress.stage_total:
+            self.progress.begin(LAUNCH_STAGES)
+        self.backoff_until = 0.0
+        self.progress.stage("Wine / UE4", "preparing display", index=self.progress.stage_total - 1)
+        self.game_log = GameLogClassifier(self.log)
+        self._enter(State.STARTING, "launching game server", brake=self._brake_snapshot(), game_log=None)
         self._ensure_display()
         self.paths.wine.mkdir(parents=True, exist_ok=True)
         self.paths.exe.parent.mkdir(parents=True, exist_ok=True)
@@ -2233,9 +2262,10 @@ class Daemon:
         dropped its ``Child`` handle, so nothing here can report a stale pid as
         the live server.
         """
+        reason = f"process exited with {exit_code}"
         self._publish(
             health_ok=False,
-            health_error=f"process exited with {exit_code}",
+            health_error=reason,
             query_reachable=None,
             query_identity_matches=None,
             game_pid=None,
@@ -2252,6 +2282,7 @@ class Daemon:
         else:
             self.log.error("game process exited", code=exit_code, signal=signal_name or "none")
         now = self.timing.now_delay()
+        self.progress.fail(reason)
         report = self._write_crash_report(exit_code, signal_name, game_pid=game_pid)
 
         count, locked = self.brake.record(
@@ -2292,7 +2323,8 @@ class Daemon:
 
         delay = min(BACKOFF_MAX, BACKOFF_BASE * (2 ** max(0, count - 1)))
         self.backoff_until = self.timing.wall() + delay
-        self.progress.retry_at = self.backoff_until
+        self.progress.retry(self.backoff_until)
+        self._publish_brake()
         self.log.info(
             "restarting after backoff",
             seconds=int(delay),
@@ -2301,20 +2333,25 @@ class Daemon:
             next_attempt_at=format_duration(delay),
         )
         self._enter(State.DEGRADED, f"waiting {int(delay)}s before restart")
-        deadline = now + delay
+        crashed_child = self.child
+        deadline = self.timing.now_delay() + delay
         while self.timing.now_delay() < deadline and not self.stop_requested:
             # A reset request during the wait must be honoured here too, or the
             # operator waits out the backoff they just cancelled.
             self._consume_request(self.timing.wall())
+            if self.child is not None and self.child is not crashed_child:
+                break
             self.progress.tick()
             self.timing.sleep(1.0)
-        if self.stop_requested:
-            return False
         self.backoff_until = 0.0
-        self.progress.retry_at = None
-        if self.child is not None and self.child.alive():
+        if self.progress.retry_at is not None:
+            self.progress.stop()
+        self._publish_brake()
+        if self.child is not None and self.child is not crashed_child:
             # An operator reset already relaunched the server during the wait.
             return True
+        if self.stop_requested:
+            return False
         if not self._can_launch_existing():
             # The journal says files were being written: running the install now
             # could execute a half-updated depot. Refuse loudly and wait for an
@@ -2323,6 +2360,7 @@ class Daemon:
                 "refusing to relaunch after the crash: the install is not verified",
                 hint="check the update journal; run `conand update --force` or restore a backup",
             )
+            self.progress.fail("install is not verified; not restarting")
             self._enter(State.DEGRADED, "install is not verified; not restarting")
             return False
         try:
@@ -2330,6 +2368,7 @@ class Daemon:
             return True
         except ProcessError as error:
             self.log.error("relaunch failed", reason=error.message)
+            self.progress.fail(error.message)
             self._enter(State.DEGRADED, "relaunch failed")
             return False
 
@@ -2353,18 +2392,19 @@ class Daemon:
         except OSError as error:  # pragma: no cover - disk full / permissions
             self.log.warn("cannot create the crash-report directory", reason=str(error))
             return "no-report"
-        stamp = int(self.timing.wall())
-        name = f"crash-{stamp}-{exit_code}.json"
+        at = self.timing.wall()
+        uptime = self.timing.now_delay() - self.started_at if self.started_at else None
+        name = f"crash-{int(at)}-{exit_code}.json"
         child = self.child
-        recent = list(child.recent) if child is not None else []
+        drain_output = getattr(child, "drain_output", None)
+        stdout_complete = drain_output() if drain_output is not None else None
+        recent = list(child.recent.copy()) if child is not None else []
         report = {
             "schema": 1,
-            "at": self.timing.wall(),
+            "at": at,
             "state": self.state.state,
             "message": self.state.message,
-            "uptime_seconds": round(self.timing.now_delay() - self.started_at, 1)
-            if self.started_at
-            else None,
+            "uptime_seconds": round(uptime, 1) if uptime is not None else None,
             "exit_code": exit_code,
             "exit_signal": signal_name,
             "build": self.state.build,
@@ -2385,7 +2425,8 @@ class Daemon:
                 "players": self.state.players,
             },
             "startup": self.progress.snapshot(),
-            "game_log": self.game_log.summary(),
+            "game_log": self.game_log.summary() if stdout_complete is not False else self.state.game_log or {},
+            "stdout_complete": stdout_complete,
             "cgroup": _cgroup_memory(),
             "measurements": {
                 "taken_at": self.timing.wall(),
@@ -2479,6 +2520,7 @@ class Daemon:
         try:
             self._launch()
         except ProcessError as error:
+            self.progress.fail(error.message)
             return f"not resumed: launch failed ({error.message})"
         return "accepted: the game is starting"
 
@@ -2552,7 +2594,6 @@ class Daemon:
                 f"A2S answered | {info.players}/{info.max_players} players | total elapsed "
                 f"{format_duration(self.progress.elapsed)}",
             )
-            self._publish(startup=self.progress.snapshot())
             self._enter(State.READY, "query port answered")
             self._notify(
                 "server-ready",
@@ -2781,6 +2822,7 @@ class Daemon:
             self._launch()
         except ProcessError as error:
             self.log.error("could not relaunch after the update check", reason=error.message)
+            self.progress.fail(error.message)
 
     def _apply_steam_check(self, result: JobResult) -> None:
         if not result.ok:
@@ -2925,6 +2967,9 @@ class Daemon:
     # shutdown
     # ------------------------------------------------------------------
     def _finish_stop(self) -> int:
+        self.backoff_until = 0.0
+        self.progress.stop()
+        self._publish_brake()
         if self.plan is not None and self.plan.active and self.plan.state != PLAN_EXECUTING:
             self.plan.mark_cancelled("container shutdown")
             self._finish_plan(self.plan, self.timing.wall(), "cancelled-by-container-stop")
