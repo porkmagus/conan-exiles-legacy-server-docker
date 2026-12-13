@@ -192,5 +192,38 @@ check "entrypoint adopts root-owned volumes and keeps file modes" bash -c '
 '
 
 # ---------------------------------------------------------------------------
+# runtime state directory: a legacy .conand volume is migrated, never abandoned
+# ---------------------------------------------------------------------------
+check "legacy .conand volume migrates to conand with nothing lost" bash -c '
+    set -euo pipefail
+    work="$(mktemp -d)"
+    root="$work/conanexiles"
+    mkdir -p "$root/.conand/mods/gens/abc123def456/111" \
+             "$root/.conand/crash-reports" \
+             "$root/.conand/locks" \
+             "$root/ConanSandbox/Mods"
+    printf "pak" > "$root/.conand/mods/gens/abc123def456/111/mod.pak"
+    printf "{\"exit_code\": 3}" > "$root/.conand/crash-reports/crash-1-3.json"
+    printf "Z:%s/.conand/mods/gens/abc123def456/111/mod.pak\n" "$root" \
+        > "$root/ConanSandbox/Mods/modlist.txt"
+    export CONAND_ROOT="$root" CONAND_WINE="$work/wine" CONAND_BACKUPS="$work/backups" CONAND_RUN="$work/run"
+    mkdir -p "$CONAND_WINE" "$CONAND_BACKUPS" "$CONAND_RUN"
+
+    # A read-only command must not move a volume: only the write paths migrate.
+    /usr/local/bin/conand mods status --json >/dev/null
+    [[ -d "$root/.conand" ]] || { echo "read-only command migrated the volume"; exit 1; }
+
+    /usr/local/bin/conand config >/dev/null
+    [[ -d "$root/conand" ]] || { echo "conand/ was not created"; exit 1; }
+    [[ ! -e "$root/.conand" ]] || { echo ".conand was left behind"; exit 1; }
+    [[ -f "$root/conand/mods/gens/abc123def456/111/mod.pak" ]] || { echo "pak lost"; exit 1; }
+    [[ -f "$root/conand/crash-reports/crash-1-3.json" ]] || { echo "crash report lost"; exit 1; }
+    grep -q "/.conand/mods/gens/" "$root/ConanSandbox/Mods/modlist.txt" && { echo "modlist not rewritten"; exit 1; }
+    grep -q "$root/conand/mods/gens/abc123def456/111/mod.pak" "$root/ConanSandbox/Mods/modlist.txt" \
+        || { echo "modlist does not resolve after migration"; exit 1; }
+    unset CONAND_ROOT CONAND_WINE CONAND_BACKUPS CONAND_RUN
+'
+
+# ---------------------------------------------------------------------------
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 [[ "$fail" -eq 0 ]]
