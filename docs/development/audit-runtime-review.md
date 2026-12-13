@@ -48,6 +48,7 @@ Creation appends a counter to a same-second filename collision, then retention s
 
 - Evidence. `src/cond/backup.py:163–177,219–238,306–329,431–436`, `src/cond/portable.py:977–987`, `src/cond/daemon.py:523–547`, `src/cond/cli.py:1463–1486`.
 - Coverage. Retention uses distinguishable timestamps, the same-second test checks distinct IDs, and pending-upload protection covers paths already known to the queue. Add a same-second retention-one case that checks the returned archive and sidecar. `tests/unit/test_backup.py:135–147,270–302,529`.
+- **Resolved.** Publication reserves the first retention slot for the new archive. Other same-second archives are ordered by file modification time with a deterministic filename tie-break. New backup IDs include a per-creation nonce so a pruned filename can be reused safely. The regressions `test_same_second_backup_survives_retention_at_publication` and `test_prune_orders_same_second_backups_by_write_time` cover timestamp ties, checksum sidecars, ID uniqueness after filename reuse, and ordering across reasons.
 
 #### DATA-05 · Resume encrypted uploads after a partial remote commit
 

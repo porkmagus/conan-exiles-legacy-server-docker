@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tarfile
 import threading
 import time
@@ -145,7 +146,8 @@ class BackupManager:
                 hint="prune old archives or grow the /backups volume",
             )
 
-        work = self.paths.backups / f".work-{uuid.uuid4().hex}"
+        nonce = uuid.uuid4().hex
+        work = self.paths.backups / f".work-{nonce}"
         payload = work / "payload"
         payload.mkdir(parents=True, exist_ok=True)
         try:
@@ -166,13 +168,10 @@ class BackupManager:
             while final.exists():
                 final = self.paths.backups / f"conanexiles-{stamp}-{reason}-{counter}.tar.gz"
                 counter += 1
-            # The identity is derived from the payload entries and the chosen
-            # file name, both known before the archive is written. Identical
-            # content in the same second normally yields the same id, but a
-            # second backup of that second gets a distinct name and therefore a
-            # distinct id - two real backups can never share a remote prefix.
+            # Retention can free a filename in the same second. Include the
+            # work nonce so reusing that name does not reuse its remote ID.
             identity = hashlib.sha256(
-                (json.dumps(entries, sort_keys=True, separators=(",", ":")) + final.name).encode("utf-8")
+                (json.dumps(entries, sort_keys=True, separators=(",", ":")) + final.name + nonce).encode("utf-8")
             ).hexdigest()
             backup_id = backup_id_for(stamp, identity)
             manifest = {
@@ -234,7 +233,7 @@ class BackupManager:
                 files=info.files,
                 reason=reason,
             )
-            self.prune(protected=protected)
+            self.prune(protected=protected, newest=final)
             return info
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -306,10 +305,20 @@ class BackupManager:
     def archives(self) -> list[Path]:
         if not self.paths.backups.is_dir():
             return []
-        found = [path for path in self.paths.backups.iterdir() if path.is_file() and ARCHIVE_RE.match(path.name)]
-        return sorted(found, key=lambda path: path.name, reverse=True)
+        found: list[tuple[str, int, Path]] = []
+        for path in self.paths.backups.iterdir():
+            match = ARCHIVE_RE.match(path.name)
+            if match is None:
+                continue
+            try:
+                metadata = path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(metadata.st_mode):
+                found.append((match["stamp"], metadata.st_mtime_ns, path))
+        return [path for _, _, path in sorted(found, reverse=True)]
 
-    def prune(self, *, protected: set[Path] | None = None) -> None:
+    def prune(self, *, protected: set[Path] | None = None, newest: Path | None = None) -> None:
         keep = max(1, self.settings.backup_retention)
         keep_paths = {path.resolve() for path in (protected or set())}
         if self.protect_provider is not None:
@@ -318,6 +327,10 @@ class BackupManager:
             except OSError:  # pragma: no cover - a broken provider must not stop a backup
                 self.log.warn("cannot read the pending-upload set; pruning with local rules only")
         archives = self.archives()
+        if newest is not None:
+            # The archive just published takes the first retention slot even
+            # when filesystem timestamps tie or the wall clock moved back.
+            archives.sort(key=lambda path: path == newest, reverse=True)
         for path in archives[keep:]:
             if path.resolve() in keep_paths:
                 continue

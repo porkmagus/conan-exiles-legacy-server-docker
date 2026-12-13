@@ -297,6 +297,53 @@ def test_two_backups_in_the_same_second_get_distinct_ids(paths, make_settings, l
     assert first.backup_id.startswith("20260101T120000Z-")
 
 
+def test_same_second_backup_survives_retention_at_publication(paths, make_settings, log, monkeypatch):
+    from datetime import datetime
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, 12, tzinfo=tz)
+
+    monkeypatch.setattr(backup_module, "datetime", FrozenDatetime)
+    make_db(paths.saved_dir / "game.db")
+    mgr = manager(paths, make_settings(backup_retention=1), log)
+    write_archive = mgr._write_archive
+
+    def write_with_tied_mtime(payload: Path, target: Path) -> None:
+        write_archive(payload, target)
+        os.utime(target, (1, 1))
+
+    monkeypatch.setattr(mgr, "_write_archive", write_with_tied_mtime)
+    ids = set()
+    previous = None
+    for _ in range(3):
+        info = mgr.create(reason="manual")
+        assert info is not None
+        assert mgr.archives() == [info.path]
+        assert mgr.verify(info.path).backup_id == info.backup_id
+        if previous is not None:
+            assert not previous.exists()
+            assert not previous.with_suffix(previous.suffix + ".sha256").exists()
+        ids.add(info.backup_id)
+        previous = info.path
+    assert len(ids) == 3
+
+
+def test_prune_orders_same_second_backups_by_write_time(paths, make_settings, log):
+    older = paths.backups / "conanexiles-20260101T120000Z-shutdown.tar.gz"
+    newer = paths.backups / "conanexiles-20260101T120000Z-manual-1.tar.gz"
+    older.write_bytes(b"older")
+    newer.write_bytes(b"newer")
+    os.utime(older, (1, 1))
+    os.utime(newer, (3, 3))
+
+    mgr = manager(paths, make_settings(backup_retention=1), log)
+    assert mgr.archives() == [newer, older]
+    mgr.prune()
+    assert mgr.archives() == [newer]
+
+
 # --------------------------------------------------------------------------
 # Agent D: fault injection at the atomic transitions
 # --------------------------------------------------------------------------
