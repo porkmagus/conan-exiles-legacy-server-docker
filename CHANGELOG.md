@@ -5,6 +5,41 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### WineHQ stable runtime
+
+- **Wine is WineHQ stable 11.0** (`wine-stable`/`winehq-stable`
+  `11.0.0.0~resolute-1`, amd64, WoW64) from the signed WineHQ repository,
+  replacing distro Wine 10 and the i386 Wine stack. The archive key's
+  fingerprint is pinned and checked at build time; the package version is
+  pinned and never changes at container start. A missing package fails the
+  build; there is no distro fallback.
+- The runtime image has **no i386 dpkg architecture**. SteamCMD keeps its
+  32-bit loader through the amd64 multilib packages `lib32gcc-s1`,
+  `lib32stdc++6` and `libc6-i386`.
+- The game is launched with `wine` (WineHQ has no `wine64` command).
+- **Upgrading converts the Wine prefix** (`./wine`). Keep a copy of it before
+  the first start if you may roll back; see [migration](docs/migration.md).
+- Removed the experimental `WINE32` and `WINE_FLAVOR` build arguments, the
+  Wine variants workflow and the 24.04 control build. Rollback is the previous
+  published image digest.
+
+### Compose reference and mod settings
+
+- `docker-compose.yml` is now the complete configuration reference: every
+  supported setting appears once, with its default, range and effect, and
+  `tools/check_compose_settings.py` keeps it in step with the code. The
+  service reads an optional project `.env` (`required: false`).
+- Retired `MOD_SKIP_UNAVAILABLE`, `MOD_ALLOW_EMPTY`, `MOD_UPDATE_CHECK`,
+  `MOD_CHECK_INTERVAL` and `MOD_KEEP_GENERATIONS`. They are ignored with a
+  warning, except that a `MOD_KEEP_GENERATIONS` above 2 is still honoured
+  (deprecated) so an upgrade never prunes rollback history. Unavailable items
+  and empty collections or lockfiles always fail closed; `MOD_IDS: ""` is the
+  only way to run vanilla.
+- **Behaviour change:** with `AUTO_UPDATE` on (the default), managed `MOD_IDS`
+  and collection items are checked every `UPDATE_INTERVAL` and a changed item
+  restarts the server immediately, as a game update does. Pin mods with
+  `MOD_LOCK_FILE` or set `AUTO_UPDATE: "false"` to keep them frozen.
+
 ### Deployment and runtime simplification
 
 - Put the common server, mod and backup settings first in the root Compose

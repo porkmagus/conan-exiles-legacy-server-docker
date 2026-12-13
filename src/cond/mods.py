@@ -896,7 +896,12 @@ class ModManager:
         return self.finish_plan(self.stage(selection, force=force))
 
     def _allows_empty(self, selection: ModSelection) -> bool:
-        return selection.empty and (selection.source == "manual" or self.settings.mod_allow_empty)
+        """Only an explicit ``MOD_IDS=""`` clears the managed set.
+
+        A collection or lockfile that resolves to nothing is treated as a fault,
+        not as a request to remove every mod.
+        """
+        return selection.empty and selection.source == "manual"
 
     def _activate_empty(self, selection: ModSelection) -> ModSyncResult:
         self._verify_pin(())
@@ -914,7 +919,7 @@ class ModManager:
                           reused=len(plan.items), requested=plan.requested)
             failure = self._fetch(plan.needs_download, plan.staging, verify=plan.force)
         staged, missing = self._scan_final(plan.selection.ids, plan.staging, plan.items)
-        if failure is not None and not (missing and self.settings.mod_skip_unavailable and staged):
+        if failure is not None:
             raise failure
         self._apply_stage_policy(missing, staged)
         return staged, missing
@@ -1217,22 +1222,17 @@ class ModManager:
     def _apply_stage_policy(self, missing: tuple[int, ...], staged: tuple[StagedItem, ...]) -> None:
         """Shared by the download path and a pre-downloaded candidate."""
         if missing:
-            if not (self.settings.mod_skip_unavailable and staged):
-                raise ModsError(
-                    "Workshop items did not produce any .pak files: " + ", ".join(map(str, missing)),
-                    hint=(
-                        "private or removed items cannot be downloaded anonymously; remove the "
-                        "ids, or set MOD_SKIP_UNAVAILABLE=true to run the remaining items"
-                    ),
-                )
-            self.log.warn(
-                "mods: skipping unavailable Workshop items",
-                items=", ".join(map(str, missing)),
+            raise ModsError(
+                "Workshop items did not produce any .pak files: " + ", ".join(map(str, missing)),
+                hint=(
+                    "the active mods are unchanged; private or removed items cannot be "
+                    "downloaded anonymously, so remove the ids from the selection"
+                ),
             )
-        if not staged and not self.settings.mod_allow_empty:
+        if not staged:
             raise ModsError(
                 "no usable Workshop items were staged",
-                hint="refusing to clear the active set; fix the ids or set MOD_ALLOW_EMPTY=true",
+                hint='refusing to clear the active set; fix the selection, or set MOD_IDS: "" to run vanilla',
             )
 
     def _finish(

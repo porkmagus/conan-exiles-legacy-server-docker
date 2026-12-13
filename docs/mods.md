@@ -74,20 +74,20 @@ active generation.
 
 ### Empty collections and unusable items
 
-A collection that resolves to nothing is not permission to wipe your mods:
+A collection that resolves to nothing is not permission to wipe your mods. The
+activation is refused and the daemon blocks launch if the collection cannot be
+resolved or applied. The same applies to a lockfile with no items. To run
+vanilla deliberately, set `MOD_IDS: ""`.
 
-* `MOD_ALLOW_EMPTY=false` (default) refuses the activation. The daemon blocks
-  launch if the collection cannot be resolved or applied.
-* `MOD_ALLOW_EMPTY=true` is the explicit opt-in to activate an empty managed set.
-
-An item that becomes unavailable is handled the same way:
-
-* `MOD_SKIP_UNAVAILABLE=false` (default) fails the activation and keeps the
-  previous generation.
-* `MOD_SKIP_UNAVAILABLE=true` activates the remaining items and reports exactly
-  which ids were skipped.
+An item that becomes unavailable (private, removed, nested or for another app)
+fails the activation and keeps the previous generation; remove the id from the
+selection. A requested item is only satisfied without a download by exact,
+locally verified bytes.
 
 A transient Steam failure never clears or replaces the active generation.
+`MOD_ALLOW_EMPTY` and `MOD_SKIP_UNAVAILABLE` were retired: they could loosen
+these rules and are now ignored with a warning (see
+[retired settings](configuration.md#retired-settings)).
 
 ## What happens in managed mode
 
@@ -102,8 +102,9 @@ A transient Steam failure never clears or replaces the active generation.
    with a `manifest.json` recording ids, paths, sizes and hashes.
 5. Only after every item succeeded is `modlist.txt` replaced — atomically, in a
    single rename, pointing at the generation.
-6. The previous generation is kept (see `MOD_KEEP_GENERATIONS`), so a bad stack
-   can be reverted by pointing the modlist back at it.
+6. The previous generation is kept (the active and one previous verified
+   generation are retained, plus any a lockfile references), so a bad stack can
+   be reverted by pointing the modlist back at it.
 
 Mod preparation failures preserve the previous `modlist.txt`. An unapplied
 selection blocks launch. During maintenance, a failed refresh may relaunch the
@@ -186,7 +187,8 @@ provenance and supplies no new upstream freshness evidence. Collection
 resolution and forced checks still use Steam, and the configured lockfile
 is checked before activation.
 
-`MOD_KEEP_GENERATIONS` controls only rollback history. The cache has no
+Generation retention (the active and one previous) controls only rollback
+history. The cache has no
 automatic age or size eviction. File placement uses a verified copy or a
 verified Linux copy-on-write reflink when the filesystem supports it. The
 cache and the game never share a writable inode. On filesystems without
@@ -216,16 +218,23 @@ and can count shared reflink extents more than once.
 
 ### Polling
 
-* `MOD_UPDATE_CHECK=false` (default): mods are prepared on start or when a game
-  update restarts the server. Local reuse is always allowed, so this costs no
-  bandwidth when nothing changed.
-* `MOD_UPDATE_CHECK=true`: every update tick asks Steam's public metadata for
-  each item's `time_updated` and compares it with the record from the last check.
-  Only items whose hint moved are fetched; everything else keeps its verified
-  local bytes. This is a change *hint*, not proof: the content hashes still
-  decide what activates.
-* `MOD_CHECK_INTERVAL=1800` (optional): the same check on an independent cadence,
-  for collections as well as manual lists.
+Workshop update checks follow the game's update policy: one switch
+(`AUTO_UPDATE`) and one cadence (`UPDATE_INTERVAL`).
+
+* Start-up reuses locally verified bytes and costs no bandwidth when nothing
+  changed. Locally verified means "these are the bytes that were verified",
+  not "these are the newest upstream bytes".
+* With `AUTO_UPDATE` true (the default), every `UPDATE_INTERVAL` seconds Steam's
+  public metadata is asked for each managed item's `time_updated` and compared
+  with the record from the last check; a collection's membership is compared
+  too. Only items whose hint moved are fetched; everything else keeps its
+  verified local bytes. This is a change *hint*, not proof: the content hashes
+  still decide what activates. A real change is applied with an immediate
+  restart, as a game update is.
+* `AUTO_UPDATE: "false"` freezes the game and the managed mods together. A
+  `MOD_LOCK_FILE` is never checked or updated: take a new lock to move it.
+* `MOD_UPDATE_CHECK` and `MOD_CHECK_INTERVAL` were retired and are ignored with
+  a warning.
 * When Steam metadata is unavailable the answer is `freshness unknown`: the last
   verified bytes are preserved and nothing is downloaded. A missing endpoint is
   not evidence that the mods changed.
@@ -324,8 +333,8 @@ world afterwards. This is a property of the game, not of the container.
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `collection ... could not be resolved` | private, deleted, or not a collection id | make it public, or use `MOD_IDS` |
-| `has N unusable entries` | private/removed/nested/wrong-app item | remove it from the collection, or set `MOD_SKIP_UNAVAILABLE=true` deliberately |
-| `resolves to no usable mods` | empty collection | fix the collection, or set `MOD_ALLOW_EMPTY=true` deliberately |
+| `has N unusable entries` | private/removed/nested/wrong-app item | remove it from the collection |
+| `resolves to no usable mods` | empty collection | fix the collection, or set `MOD_IDS: ""` to run vanilla deliberately |
 | `MOD_IDS and MOD_COLLECTION_ID are mutually exclusive` | both set | keep one source of truth |
 | `Workshop item N produced no .pak file` | private, removed, or not a mod; anonymous SteamCMD cannot fetch it | remove the id, or place the pak manually in preserve mode |
 | `mod preparation failed; previous modlist preserved` | configured set could not be applied | check requested and retained IDs, restore the previous ordered selection or resolve the failure, then recreate |

@@ -301,7 +301,7 @@ def test_explicit_empty_selection_clears_active_modlist_on_startup(
 ):
     fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
     selected = ModSelection(managed=True, ids=(111, 222))
-    settings = make_settings(mods=ModSelection(managed=True, ids=()), mod_allow_empty=False)
+    settings = make_settings(mods=ModSelection(managed=True, ids=()))
     daemon = build_daemon(prepared, settings, log, fake_steam)
     previous = daemon.mod_manager.sync(selected)
     assert previous is not None

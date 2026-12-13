@@ -1,5 +1,5 @@
 #!/bin/bash
-# Stand-in for `wine64 ConanSandboxServer-Win64-Shipping.exe`.
+# Stand-in for `wine ConanSandboxServer-Win64-Shipping.exe`.
 #
 # Behaviour is chosen with FAKE_GAME_MODE:
 #   ok      write the world database and exit 0 on SIGINT (a clean save)

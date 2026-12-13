@@ -94,6 +94,8 @@ for target, directory in (("/conanexiles", "server-files"), ("/wine", "wine"), (
     assert mount.get("bind", {}).get("create_host_path", True) is True, mount
 assert not config.get("volumes"), config.get("volumes")
 assert "MOD_IDS" not in config["services"]["conan"]["environment"]
+# The optional env_file must not make .env mandatory.
+assert all(not e.get("required", True) for e in config["services"]["conan"].get("env_file", [])), config["services"]["conan"].get("env_file")
 PY
 then
     ok "canonical Compose creates project-relative bind mount directories"
@@ -102,43 +104,163 @@ else
     cat "$scratch/mounts.err"
 fi
 
-# ---- legacy .env deployments keep working --------------------------------
-# The documented migration is to uncomment `env_file: - .env`. That path must
-# still inject presence-sensitive settings, which the canonical file leaves
-# commented out on purpose.
-legacy_overlay="$root/.envfile-legacy.test.yml"
-cat > "$legacy_overlay" <<'YAML'
-services:
-  conan:
-    env_file:
-      - .env
-YAML
-printf 'MOD_IDS=111111222,333333444\n' >> .env
-if docker compose -f docker-compose.yml -f "$legacy_overlay" config 2>"$scratch/legacy.err" \
-    | grep -q 'MOD_IDS: 111111222,333333444'; then
-    ok "the documented env_file overlay still injects presence-sensitive .env values"
+# ---- the reference file, edited the way the comments say -------------------
+# Each scenario uncomments lines of the real docker-compose.yml (and edits
+# values where the comments ask) and renders it with `docker compose config`,
+# so the annotations themselves are what is tested.
+variant() {
+    # variant OUT NAME=VALUE... : uncomment each NAME and set its value. A name
+    # starting with "-" uncomments the list entry containing that text instead.
+    local out="$1"
+    shift
+    python3 - "$source_root/docker-compose.yml" "$out" "$@" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text()
+for spec in sys.argv[3:]:
+    if spec.startswith("-"):
+        needle = spec[1:]
+        pattern = re.compile(r"^(\s+)# (- .*" + re.escape(needle) + r".*)$", re.M)
+        text, count = pattern.subn(r"\1\2", text)
+    elif spec.startswith("!"):
+        name = spec[1:]
+        pattern = re.compile(r"^(\s+)(" + re.escape(name) + r": .*)$", re.M)
+        text, count = pattern.subn(r"\1# \2", text)
+    else:
+        name, _, value = spec.partition("=")
+        pattern = re.compile(r"^(\s+)(?:# )?" + re.escape(name) + r": .*$", re.M)
+        text, count = pattern.subn(lambda m: f"{m.group(1)}{name}: {value}", text)
+    if count != 1:
+        raise SystemExit(f"{spec}: expected exactly one line in docker-compose.yml, found {count}")
+Path(sys.argv[2]).write_text(text)
+PY
+}
+
+render() {
+    # render FILE JSON_OUT [env...]: the file lives in its own directory with
+    # no .env (env_file resolves .env next to the Compose file), and no
+    # interpolation file either, so only the file and the given variables decide.
+    local file="$1" json="$2"
+    shift 2
+    (cd "$(dirname "$file")" && env -u ADMIN_PASSWORD "$@" docker compose --env-file /dev/null -p scenario \
+        -f "$file" config --format json >"$json" 2>"$scratch/render.err")
+}
+
+scenario() {
+    # scenario NAME PYTHON_ASSERTIONS FILE [env...]
+    local name="$1" check="$2" file="$3"
+    shift 3
+    if render "$file" "$scratch/scenario.json" "$@" &&
+        python3 -c "import json, sys
+svc = json.load(open(sys.argv[1]))['services']['conan']
+env = svc.get('environment', {})
+ports = svc.get('ports', [])
+vols = {v['target']: v for v in svc.get('volumes', [])}
+$check" "$scratch/scenario.json" 2>"$scratch/assert.err"; then
+        ok "$name"
+    else
+        bad "$name"
+        sed 's/^/     /' "$scratch/render.err" "$scratch/assert.err" 2>/dev/null | tail -6
+    fi
+}
+
+mkdir -p "$scratch/scenario"
+ref="$scratch/scenario/docker-compose.yml"
+pw=ADMIN_PASSWORD=compose-check-password
+
+cp "$source_root/docker-compose.yml" "$ref"
+scenario "vanilla: only the essentials reach the container" \
+    "assert set(env) == {'ADMIN_PASSWORD','SERVER_NAME','SERVER_PASSWORD','MAX_PLAYERS','TZ','GAME_PORT','PINGER_PORT','QUERY_PORT','PUID','PGID','STOP_GRACE_SECONDS'}, sorted(env)
+assert env['SERVER_PASSWORD'] == '' and env['GAME_PORT'] == '7777' and env['PINGER_PORT'] == '7778' and env['QUERY_PORT'] == '27015'
+assert [(p['published'], p['target'], p['protocol']) for p in ports] == [('7777', 7777, 'udp'), ('7778', 7778, 'udp'), ('27015', 27015, 'udp')], ports
+assert svc['platform'] == 'linux/amd64' and svc['init'] is True and 'build' not in svc
+assert svc['stop_grace_period'] == '3m0s' or svc['stop_grace_period'] in ('180s', '3m'), svc['stop_grace_period']" \
+    "$ref" "$pw"
+expect_fail "vanilla: refuses to render without ADMIN_PASSWORD" render "$ref" "$scratch/x.json"
+
+variant "$ref" "ADMIN_PASSWORD='S3cret-\$\$value'"
+# `config` prints the value re-escaped; a container created from it receives
+# 'S3cret-$value' (checked with `docker compose create` + `docker inspect`).
+scenario "literal ADMIN_PASSWORD with \$\$ needs no shell variable and keeps one literal \$" \
+    "assert env['ADMIN_PASSWORD'] == 'S3cret-\$\$value', env['ADMIN_PASSWORD']" "$ref"
+
+variant "$ref" 'MOD_IDS="880454836,3457964462"'
+scenario "modded: MOD_IDS uncommented as documented" \
+    "assert env['MOD_IDS'] == '880454836,3457964462'" "$ref" "$pw"
+variant "$ref" 'MOD_IDS=""'
+scenario "explicit empty MOD_IDS reaches the runtime as empty (vanilla, cache kept)" \
+    "assert env['MOD_IDS'] == ''" "$ref" "$pw"
+variant "$ref" 'MOD_COLLECTION_ID="3051482503"'
+scenario "collection: MOD_COLLECTION_ID alone, no MOD_IDS" \
+    "assert env['MOD_COLLECTION_ID'] == '3051482503' and 'MOD_IDS' not in env" "$ref" "$pw"
+variant "$ref" 'MOD_IDS="880454836"' 'MOD_LOCK_FILE="/conanexiles/conand/mod-locks/example.json"'
+scenario "lock: MOD_LOCK_FILE with the matching MOD_IDS" \
+    "assert env['MOD_LOCK_FILE'].startswith('/conanexiles/') and env['MOD_IDS'] == '880454836'" "$ref" "$pw"
+
+variant "$ref" 'RCON_ENABLED="true"' 'RCON_PASSWORD_FILE="/run/secrets/rcon-password"' \
+    'DISCORD_WEBHOOK_URL_FILE="/run/secrets/discord-webhook"' -./secrets:/run/secrets:ro -127.0.0.1:25575:25575/tcp
+scenario "secrets: read-only secrets mount, *_FILE inputs, loopback-only RCON" \
+    "assert vols['/run/secrets']['read_only'] is True, vols['/run/secrets']
+assert env['RCON_PASSWORD_FILE'] == '/run/secrets/rcon-password' and 'RCON_PASSWORD' not in env
+tcp = [p for p in ports if p['protocol'] == 'tcp']
+assert tcp == [dict(tcp[0], host_ip='127.0.0.1', target=25575)], tcp" "$ref" "$pw"
+
+cp "$source_root/docker-compose.yml" "$ref"
+scenario "custom ports: game, pinger = game + 1, distinct query port" \
+    "assert env['GAME_PORT'] == '7800' and env['PINGER_PORT'] == '7801' and env['QUERY_PORT'] == '27016'
+assert sorted((p['published'], p['target']) for p in ports) == [('27016', 27016), ('7800', 7800), ('7801', 7801)], ports" \
+    "$ref" "$pw" GAME_PORT=7800 PINGER_PORT=7801 QUERY_PORT=27016
+
+variant "$ref" 'BACKUP_REMOTE_ENABLED="true"' 'BACKUP_REMOTE_ENDPOINT="https://s3.example.com"' \
+    'BACKUP_REMOTE_BUCKET="conan-backups"' 'BACKUP_REMOTE_PREFIX="conan/legacy-main"' \
+    'BACKUP_REMOTE_ACCESS_KEY_FILE="/run/secrets/s3-access-key"' 'BACKUP_REMOTE_SECRET_KEY_FILE="/run/secrets/s3-secret-key"' \
+    'BACKUP_ENCRYPTION_ENABLED="true"' 'BACKUP_ENCRYPTION_RECIPIENT_FILE="/run/secrets/age-recipient.txt"' \
+    'METRICS_ENABLED="true"' 'METRICS_BIND="0.0.0.0"' -127.0.0.1:9109:9109/tcp -./secrets:/run/secrets:ro \
+    'RESOURCE_DISK_WARN_PERCENT="10"' 'LOG_LEVEL="debug"' 'DISCORD_EVENTS="ready,update,crash"'
+scenario "optional subsystems: S3 + encryption + loopback metrics + warnings" \
+    "assert env['BACKUP_REMOTE_ENABLED'] == 'true' and env['METRICS_BIND'] == '0.0.0.0'
+assert [p['host_ip'] for p in ports if p['protocol'] == 'tcp'] == ['127.0.0.1'], ports" "$ref" "$pw"
+rm -f "$ref"
+
+# The runtime itself accepts the uncommented examples: render the subsystem
+# scenario's environment and validate it with the real settings loader.
+variant "$ref" 'MOD_IDS="880454836"' 'BACKUP_REMOTE_ENABLED="true"' 'BACKUP_REMOTE_ENDPOINT="https://s3.example.com"' \
+    'BACKUP_REMOTE_BUCKET="conan-backups"' 'BACKUP_REMOTE_PREFIX="conan/legacy-main"' \
+    'METRICS_ENABLED="true"' 'METRICS_BIND="0.0.0.0"' 'RCON_ENABLED="true"' "RCON_PASSWORD='rcon-check-password'" \
+    'CONANEXILES_ServerSettings_ServerSettings_ClanMaxSize="10"'
+if render "$ref" "$scratch/runtime.json" "$pw" && PYTHONPATH="$source_root/src" python3 - "$scratch/runtime.json" <<'PY'
+import json
+import sys
+
+from cond.envcfg import load_settings
+
+env = json.load(open(sys.argv[1]))["services"]["conan"]["environment"]
+env.update(AWS_ACCESS_KEY_ID="x", AWS_SECRET_ACCESS_KEY="y")  # credentials come from secrets in real use
+settings = load_settings(env)
+assert settings.metrics.enabled and settings.rcon_enabled and settings.mods.ids == (880454836,), settings
+PY
+then
+    ok "the runtime accepts the uncommented reference examples"
 else
-    bad "the documented env_file overlay does not inject .env values"
+    bad "the runtime rejects an uncommented reference example"
+fi
+rm -f "$ref"
+
+# ---- an existing project .env keeps working --------------------------------
+# env_file is optional: present, its variables reach the container (including
+# presence-sensitive ones such as MOD_IDS); absent, nothing is required.
+printf 'MOD_IDS=111111222,333333444\n' >> .env
+if docker compose config --format json 2>"$scratch/legacy.err" | python3 -c '
+import json, sys
+env = json.load(sys.stdin)["services"]["conan"]["environment"]
+assert env["MOD_IDS"] == "111111222,333333444", env.get("MOD_IDS")'; then
+    ok "an existing project .env reaches the container through the optional env_file"
+else
+    bad "a project .env no longer reaches the container"
     sed 's/^/     /' "$scratch/legacy.err" | tail -5
 fi
-rm -f "$legacy_overlay"
-
-# Quoted empty is a deliberate vanilla selection and must survive rendering.
-cat > "$legacy_overlay" <<'YAML'
-services:
-  conan:
-    environment:
-      MOD_IDS: ""
-YAML
-if ADMIN_PASSWORD=compose-check-password docker compose --env-file /dev/null \
-    -f docker-compose.yml -f "$legacy_overlay" config --format json >"$scratch/empty.json" &&
-    python3 -c 'import json, sys; assert json.load(sys.stdin)["services"]["conan"]["environment"]["MOD_IDS"] == ""' \
-        <"$scratch/empty.json"; then
-    ok "explicit empty MOD_IDS is passed through to the runtime"
-else
-    bad "explicit empty MOD_IDS did not survive Compose rendering"
-fi
-rm -f "$legacy_overlay"
 
 # ---- Portainer files ------------------------------------------------------
 expect_ok "deploy/portainer/stack.yml (with password)" \
@@ -176,19 +298,6 @@ done
 # Overlay examples are not standalone stacks: they refine the canonical file.
 expect_ok "examples/resource-limits overlay" \
     docker compose -f docker-compose.yml -f examples/resource-limits/docker-compose.yml config --quiet
-
-# ---- interpolation: custom ports reach the published mappings -------------
-custom="$scratch/custom.yml"
-if GAME_PORT=7800 PINGER_PORT=7801 QUERY_PORT=27016 docker compose config >"$custom" 2>"$scratch/err"; then
-    if grep -q 'published: "7800"' "$custom" && grep -q 'published: "7801"' "$custom"; then
-        ok "custom GAME_PORT/PINGER_PORT interpolate into the port mappings"
-    else
-        bad "custom ports did not reach the published mappings"
-    fi
-else
-    bad "custom port interpolation failed"
-    sed 's/^/     /' "$scratch/err" | tail -5
-fi
 
 # ---- inspect the effective control-plane exposure -------------------------
 private=1

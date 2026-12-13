@@ -214,16 +214,38 @@ def test_legacy_mods_alias_is_honoured_only_without_mod_ids():
     assert any("CONANEXILES_MODS is ignored" in warning for warning in with_alias.warnings)
 
 
-def test_mod_policy_flags_and_interval():
+def test_retired_mod_settings_warn_and_change_nothing():
     settings = load_settings(
-        env(MOD_ALLOW_EMPTY="true", MOD_SKIP_UNAVAILABLE="yes", MOD_CHECK_INTERVAL="900")
+        env(
+            MOD_ALLOW_EMPTY="true",
+            MOD_SKIP_UNAVAILABLE="yes",
+            MOD_UPDATE_CHECK="false",
+            MOD_CHECK_INTERVAL="30",  # was out of range; retired keys are never validated
+            MOD_KEEP_GENERATIONS="9",
+        )
     )
-    assert settings.mod_allow_empty is True
-    assert settings.mod_skip_unavailable is True
-    assert settings.mods_check_interval == 900
-    assert load_settings(env()).mods_check_interval is None
-    with pytest.raises(ConfigError, match="MOD_CHECK_INTERVAL"):
-        load_settings(env(MOD_CHECK_INTERVAL="30"))  # below the floor
+    for name in ("MOD_ALLOW_EMPTY", "MOD_SKIP_UNAVAILABLE", "MOD_UPDATE_CHECK", "MOD_CHECK_INTERVAL"):
+        assert any(warning.startswith(f"{name} is retired") for warning in settings.warnings), name
+    for attribute in ("mod_allow_empty", "mod_skip_unavailable", "mods_update_check", "mods_check_interval"):
+        assert not hasattr(settings, attribute)
+    assert not any("retired" in warning or "deprecated" in warning for warning in load_settings(env()).warnings)
+
+
+@pytest.mark.parametrize(
+    ("legacy", "kept", "message"),
+    [
+        ("9", 9, "deprecated: still keeping 9"),  # more history than the default: never prune it on upgrade
+        ("10", 10, "deprecated: still keeping 10"),
+        ("2", 2, "is retired and ignored"),
+        ("1", 2, "is retired and ignored"),  # the fixed retention keeps more, which is safe
+        ("11", 2, "is retired and ignored"),  # was never valid
+        ("many", 2, "is retired and ignored"),
+    ],
+)
+def test_legacy_generation_retention_never_shrinks_on_upgrade(legacy, kept, message):
+    settings = load_settings(env(MOD_KEEP_GENERATIONS=legacy))
+    assert settings.keep_generations == kept
+    assert any(warning.startswith("MOD_KEEP_GENERATIONS") and message in warning for warning in settings.warnings)
 
 
 def test_restart_schedule_and_days_are_validated():

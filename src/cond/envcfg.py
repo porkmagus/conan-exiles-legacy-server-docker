@@ -169,10 +169,10 @@ class Settings:
     crafting_multiplier: float | None = None
     # mods
     mods: ModSelection = field(default_factory=lambda: ModSelection(managed=False))
-    mods_update_check: bool = False
-    mods_check_interval: int | None = None
-    mod_allow_empty: bool = False
-    mod_skip_unavailable: bool = False
+    # Fixed retention: the active generation plus one previous verified
+    # generation (lock-pinned generations are protected separately).
+    # MOD_KEEP_GENERATIONS is retired; only a larger legacy value is still
+    # honoured, so an upgrade never prunes history (see _retired_settings).
     keep_generations: int = 2
     mod_lock: ModLockSettings = field(default_factory=ModLockSettings)
     # automation
@@ -638,6 +638,70 @@ def _resource_settings(reader: _Reader) -> ResourceSettings:
 
 
 
+# Settings removed from the contract. A deployment that still sets one keeps
+# starting; every start logs what replaced it. None of them can loosen a
+# safety rule any more: unavailable or empty sources fail closed, retention is
+# fixed, and Workshop update checks follow AUTO_UPDATE and UPDATE_INTERVAL.
+RETIRED_SETTINGS: dict[str, str] = {
+    "MOD_SKIP_UNAVAILABLE": (
+        "an unavailable Workshop item now always stops the change and keeps the active "
+        "mods; remove the item from MOD_IDS or the collection"
+    ),
+    "MOD_ALLOW_EMPTY": (
+        "a collection or lockfile that resolves to no items now always stops the change; "
+        'set MOD_IDS: "" to run vanilla deliberately'
+    ),
+    "MOD_UPDATE_CHECK": (
+        "managed Workshop items are checked with the game when AUTO_UPDATE is true, "
+        "every UPDATE_INTERVAL seconds; pin a MOD_LOCK_FILE to freeze them"
+    ),
+    "MOD_CHECK_INTERVAL": (
+        "managed Workshop items are checked every UPDATE_INTERVAL seconds when "
+        "AUTO_UPDATE is true"
+    ),
+    "MOD_KEEP_GENERATIONS": (
+        "the active and one previous verified mod generation are kept; lock-pinned "
+        "generations stay protected"
+    ),
+}
+
+
+# The largest value MOD_KEEP_GENERATIONS used to accept.
+_LEGACY_KEEP_GENERATIONS_MAX = 10
+
+
+def _retired_settings(reader: _Reader, settings: Settings) -> None:
+    for name, replacement in RETIRED_SETTINGS.items():
+        if name not in reader.env:
+            continue
+        if name == "MOD_KEEP_GENERATIONS" and _honor_legacy_retention(reader, settings):
+            continue
+        reader.warnings.append(f"{name} is retired and ignored: {replacement}. Remove it.")
+
+
+def _honor_legacy_retention(reader: _Reader, settings: Settings) -> bool:
+    """Never prune more rollback history than an existing deployment asked for.
+
+    A value above the fixed retention is kept for now, so upgrading cannot
+    delete generations (and the exact bytes only they still reference) before
+    the operator has seen the warning and locked what they need. Lower or
+    invalid values fall back to the fixed retention, which keeps more.
+    """
+    try:
+        legacy = int(reader.env["MOD_KEEP_GENERATIONS"].strip())
+    except ValueError:
+        return False
+    if not settings.keep_generations < legacy <= _LEGACY_KEEP_GENERATIONS_MAX:
+        return False
+    settings.keep_generations = legacy
+    reader.warnings.append(
+        f"MOD_KEEP_GENERATIONS is deprecated: still keeping {legacy} mod generations so the "
+        "upgrade prunes no rollback history. Lock any generation you need (conand mods lock), "
+        "then remove the setting; without it the active and one previous generation are kept."
+    )
+    return True
+
+
 def _normalized_password(reader: _Reader, name: str, value: str) -> str:
     value = value.strip()
     if any(character in value for character in ("\r", "\n", "\x00")):
@@ -724,11 +788,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             reader.errors.append(error.message)
             settings.mods = parse_mod_ids("")
 
-    settings.mods_update_check = reader.flag("MOD_UPDATE_CHECK", False)
-    settings.mods_check_interval = reader.optional_integer("MOD_CHECK_INTERVAL", 60, 86400 * 7)
-    settings.mod_allow_empty = reader.flag("MOD_ALLOW_EMPTY", False)
-    settings.mod_skip_unavailable = reader.flag("MOD_SKIP_UNAVAILABLE", False)
-    settings.keep_generations = reader.integer("MOD_KEEP_GENERATIONS", 2, 1, 10)
+    _retired_settings(reader, settings)
     lock_path = reader.text("MOD_LOCK_FILE", "")
     if lock_path:
         if mods_value is not None or collection_id is not None:

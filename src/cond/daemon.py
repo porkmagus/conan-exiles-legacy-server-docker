@@ -113,7 +113,7 @@ from .remote import S3Store
 from .remotequeue import RemoteQueue, RemoteUploader
 from .schedule import RestartSchedule, ScheduleState, local_iso, slot_key
 from .steam import SteamClient
-from .workshop import CollectionCache, ResolutionPolicy, ResolvedCollection, WorkshopClient
+from .workshop import CollectionCache, ResolvedCollection, WorkshopClient, strict_collection_ids
 from .worldapply import offline, require_resolved
 
 STATE_VERSION = 2
@@ -881,6 +881,10 @@ class Daemon:
             mods="managed" if self.settings.mods.managed else "preserved",
             rcon=self.settings.rcon_enabled,
             collection=self.settings.mods.collection_id,
+            # Workshop update checks share AUTO_UPDATE and UPDATE_INTERVAL.
+            mod_update_check=(
+                f"every {self.settings.update_interval}s" if self._mods_follow_updates() else "off"
+            ),
             schedule=len(self.settings.restart_schedule),
             player_policy=self.settings.maintenance_player_policy,
             notify=self.notification is not None,
@@ -1379,11 +1383,7 @@ class Daemon:
                             dedupe_key=f"backup:{info.sha256[:12]}",
                         )
             wants_game_update = REASON_GAME_UPDATE in reasons
-            wants_mods = (
-                REASON_MODS in reasons
-                or bool(self.settings.mods_check_interval)
-                or (self.settings.mods_update_check and self.settings.mods.managed)
-            )
+            wants_mods = REASON_MODS in reasons or self._mods_follow_updates()
             stages = LAUNCH_STAGES + int(wants_game_update) + (2 if wants_mods else 0)
             self.progress.begin(stages)
             if wants_game_update:
@@ -1902,13 +1902,7 @@ class Daemon:
             CollectionCache(self.paths.collection_cache).store(resolved)
         except OSError as error:  # pragma: no cover - cache is best effort
             self.log.warn("cannot cache the Workshop resolution", reason=str(error))
-        policy = ResolutionPolicy(
-            allow_empty=self.settings.mod_allow_empty,
-            skip_unavailable=self.settings.mod_skip_unavailable,
-        )
-        ids = policy.apply(resolved)
-        for warning in policy.warnings:
-            self.log.warn(warning)
+        ids = strict_collection_ids(resolved)
         return (
             ModSelection(
                 managed=True,
@@ -2098,7 +2092,7 @@ class Daemon:
         return env
 
     def _game_command(self) -> list[str]:
-        wine = os.environ.get("CONAND_WINE_BIN") or "wine64"
+        wine = os.environ.get("CONAND_WINE_BIN") or "wine"
         argv = [
             wine,
             str(self.paths.exe),
@@ -2882,17 +2876,24 @@ class Daemon:
         self.next_update_check = now + self.settings.update_interval
         return True
 
-    def _maybe_start_mod_check(self, now: float, *, force: bool = False) -> bool:
+    def _mods_follow_updates(self) -> bool:
+        """Managed Workshop items share the game's update policy and cadence.
+
+        ``AUTO_UPDATE`` covers both. A lockfile is a pin, so it never follows
+        upstream; an unset or empty selection has nothing to check.
+        """
         selection = self.settings.mods
-        if not selection.managed:
+        return (
+            self.settings.auto_update
+            and selection.managed
+            and selection.source in ("manual", "collection")
+            and (selection.source == "collection" or bool(selection.ids))
+        )
+
+    def _maybe_start_mod_check(self, now: float, *, force: bool = False) -> bool:
+        if not self._mods_follow_updates():
             return False
-        interval = self.settings.mods_check_interval
-        if not interval:
-            # Preserve the pre-worker contract: MOD_UPDATE_CHECK polls a manual
-            # list on the update cadence; collections need an explicit interval.
-            if not (self.settings.mods_update_check and selection.source == "manual"):
-                return False
-            interval = self.settings.update_interval
+        interval = self.settings.update_interval
         if self.prepared_mods is not None:
             return False
         if not force and now < self.next_mod_check:

@@ -8,6 +8,8 @@
 #
 # Everything here is optional except ADMIN_PASSWORD. Edit values directly in
 # this file; Portainer's "Environment variables" panel also works for any name.
+# The root docker-compose.yml lists every supported setting with its default
+# and range; any of them can be added to `environment:` below unchanged.
 #
 # Do not publish port 25575 unless you have enabled RCON with a strong password
 # and restricted it to a private network.
@@ -35,8 +37,9 @@ services:
       CRASH_BRAKE_WINDOW_SECONDS: "1800"
       # Unattended hosting instead: keep retrying with a bounded backoff.
       # CRASH_BRAKE_ENABLED: "false"
-      # Commented on purpose: an absent MOD_IDS preserves the volume's modlist,
-      # while an empty one removes it.
+      # Commented on purpose: an absent MOD_IDS preserves the volume's modlist.
+      # MOD_IDS: "" runs vanilla (keeping the Workshop cache); remove this line
+      # entirely to use MOD_COLLECTION_ID, MOD_LOCK_FILE or a hand-managed list.
       # MOD_IDS: "901911361"
     ports:
       - "7777:7777/udp"

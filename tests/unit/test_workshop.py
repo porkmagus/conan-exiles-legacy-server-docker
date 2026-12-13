@@ -18,8 +18,8 @@ from cond.workshop import (
     STATUS_UNAVAILABLE,
     STATUS_WRONG_APP,
     CollectionCache,
-    ResolutionPolicy,
     WorkshopClient,
+    strict_collection_ids,
 )
 
 
@@ -277,7 +277,7 @@ def test_corrupt_cache_is_ignored(tmp_path: Path):
     assert CollectionCache(path).load(7) is None
 
 
-def test_policy_requires_opt_in_for_empty_and_unusable_items():
+def test_collection_policy_rejects_empty_and_unusable_items():
     api, _ = client(
         [
             FakeResponse(collection_payload(7, [(111, 1), (222, 2)])),
@@ -286,10 +286,7 @@ def test_policy_requires_opt_in_for_empty_and_unusable_items():
     )
     resolved = api.resolve_collection(7)
     with pytest.raises(WorkshopError, match="unusable"):
-        ResolutionPolicy().apply(resolved)
-    policy = ResolutionPolicy(skip_unavailable=True)
-    assert policy.apply(resolved) == (111,)
-    assert policy.warnings
+        strict_collection_ids(resolved)
     unavailable_only = resolved.__class__(
         collection_id=7,
         resolved_at=0.0,
@@ -299,8 +296,7 @@ def test_policy_requires_opt_in_for_empty_and_unusable_items():
         skipped=(),
     )
     with pytest.raises(WorkshopError, match="no usable mods"):
-        ResolutionPolicy(allow_empty=False).apply(unavailable_only)
-    assert ResolutionPolicy(allow_empty=True).apply(unavailable_only) == ()
+        strict_collection_ids(unavailable_only)
 
 
 def test_nested_collection_is_not_expanded():
@@ -314,7 +310,7 @@ def test_nested_collection_is_not_expanded():
     assert resolved.items == ()
     assert resolved.entries[0].status == STATUS_NESTED
     with pytest.raises(WorkshopError, match="nested"):
-        ResolutionPolicy().apply(resolved)
+        strict_collection_ids(resolved)
 
 
 def test_ok_status_is_the_only_status_that_activates():

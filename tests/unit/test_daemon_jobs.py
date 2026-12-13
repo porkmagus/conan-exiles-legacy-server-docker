@@ -149,31 +149,33 @@ def test_prepared_candidate_is_rejected_when_the_build_changed(make_settings, pa
     assert "old" in (daemon._prepared_rejection(stale, selection, "100") or "")
 
 
-def test_mod_check_can_run_on_the_update_cadence(make_settings, paths, fake_steam, log) -> None:
+def test_mod_check_follows_auto_update_and_its_interval(make_settings, paths, fake_steam, log) -> None:
     settings = make_settings(
         mods=ModSelection(managed=True, ids=(111,)),
-        mods_update_check=True,
-        mods_check_interval=0,
+        auto_update=True,
         update_interval=1800,
     )
     daemon = Daemon(settings, paths, log, steam=fake_steam, run_forever=False)
     daemon.worker.start()
     try:
-        assert daemon._maybe_start_mod_check(daemon.timing.now_delay()) is True
-        assert daemon.next_mod_check > 0
-        # A collection without an explicit interval keeps the old behaviour.
-        collection_daemon = Daemon(
-            make_settings(
-                mods=ModSelection(managed=True, ids=(111,), source="collection", collection_id=1),
-                mods_update_check=True,
-                mods_check_interval=0,
-            ),
-            paths,
-            log,
-            steam=fake_steam,
-            run_forever=False,
-        )
-        assert collection_daemon._maybe_start_mod_check(0.0) is False
+        now = daemon.timing.now_delay()
+        assert daemon._maybe_start_mod_check(now) is True
+        assert daemon.next_mod_check == now + 1800
+
+        def check(**overrides) -> bool:
+            overrides.setdefault("auto_update", True)
+            other = Daemon(make_settings(**overrides), paths, log, steam=fake_steam, run_forever=False)
+            return other._mods_follow_updates()
+
+        # A collection follows the same cadence; there is no separate interval.
+        assert check(mods=ModSelection(managed=True, source="collection", collection_id=1)) is True
+        # AUTO_UPDATE=false freezes the game and the managed mods together.
+        assert check(mods=ModSelection(managed=True, ids=(111,)), auto_update=False) is False
+        # A lockfile is a pin and an explicit empty list has nothing to check.
+        assert check(mods=ModSelection(managed=True, ids=(111,), source="lock")) is False
+        assert check(mods=ModSelection(managed=True)) is False
+        # An unset selection preserves a hand-managed modlist untouched.
+        assert check(mods=ModSelection(managed=False)) is False
     finally:
         daemon.worker.wait_idle(2.0)
         daemon.worker.stop(2.0)

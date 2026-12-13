@@ -160,8 +160,9 @@ supported mechanism. Default is `false`.
 
 ## What was deliberately not changed
 
-* **Wine / WineHQ / slim image.** The 779 MB `WINE32=0` saving is a packaging
-  result; adopting it needs a real client join (see [hardening](development/v1.3-hardening.md)).
+* **Wine tuning.** The runtime uses WineHQ stable as packaged; no custom
+  build, Proton, NTSYNC requirement or kernel tuning. Measurements against the
+  previous distro Wine image are in [winehq-runtime](development/winehq-runtime.md).
 * **Game tick and network settings.** No Legacy-verified key for tick rate was
   established in this pass, so nothing was mapped or changed. Community flags
   remain hypotheses, not defaults.

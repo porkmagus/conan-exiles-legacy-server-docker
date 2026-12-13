@@ -19,6 +19,88 @@ volume names (the canonical file includes a commented named-volume alternative).
 Do not switch to the default empty directories unless you intend a fresh install.
 No automatic migration between Docker named volumes and bind mounts is performed.
 
+## Upgrading to the WineHQ runtime and the Compose reference
+
+This release changes two things an existing server notices: Wine moves from
+the distribution's Wine 10 to **WineHQ stable 11** (64-bit, WoW64), and the
+root `docker-compose.yml` becomes the complete settings reference. Worlds,
+INI files, mods and backups are untouched. The Wine prefix is not: the first
+start under WineHQ updates `./wine` in place, and an older image is not
+expected to run a prefix that a newer Wine has updated.
+
+### 1. Back up, then keep a copy of the prefix
+
+```bash
+docker compose exec conan conand backup        # world snapshot while running
+docker compose stop conan                      # wait for "world saved on shutdown"
+cp -a wine wine-before-winehq                   # bind mounts (the default layout)
+```
+
+For named volumes, copy the prefix volume instead (old container stopped):
+
+```bash
+docker volume create legacy_wine_before_winehq
+docker run --rm -v <project>_legacy_wine:/from:ro -v legacy_wine_before_winehq:/to \
+  alpine sh -c 'cd /from && cp -a . /to/'
+```
+
+Also note the image digest you are running now
+(`docker compose images conan` or `docker image inspect --format '{{index .RepoDigests 0}}' <image>`):
+that digest plus this prefix copy is your rollback.
+
+### 2. Move your settings onto the new Compose file
+
+* **Keep your volumes.** Copy the `volumes:` entries from your old file if they
+  differ from `./server-files`, `./wine` and `./backups`.
+* **A project `.env` keeps working.** The service reads it through an optional
+  `env_file`, so values that only lived in `.env` still reach the container.
+  A value written in the Compose file wins over the same name in `.env`.
+* **Mod source.** `MOD_IDS` is commented out in the new file, which preserves
+  whatever modlist the server already has. If your old file or `.env` set
+  `MOD_IDS`, `MOD_COLLECTION_ID` or `MOD_LOCK_FILE`, carry exactly that line
+  over (uncomment it and paste your value). Do not uncomment `MOD_IDS: ""`
+  unless you want vanilla: it deactivates managed mods. If you manage
+  `modlist.txt` by hand, leave all three commented.
+* **Retired settings.** Delete `MOD_SKIP_UNAVAILABLE`, `MOD_ALLOW_EMPTY`,
+  `MOD_UPDATE_CHECK`, `MOD_CHECK_INTERVAL` and `MOD_KEEP_GENERATIONS` from the
+  Compose file and `.env`. They are ignored with a warning; the
+  [retired settings table](configuration.md#retired-settings) says what replaced
+  each one. If you had `MOD_UPDATE_CHECK=false` and want mods frozen, either
+  pin them with a lockfile (`conand mods lock`, then `MOD_LOCK_FILE`) or set
+  `AUTO_UPDATE: "false"`; otherwise mod updates now restart the server
+  automatically, like game updates. If you set `MOD_KEEP_GENERATIONS` above 2, that
+  retention is still honoured (with a warning) until you remove it: lock the
+  generations you need first.
+* Remove any `build:` section or `WINE32` / `WINE_FLAVOR` build argument;
+  they no longer exist.
+
+### 3. Check and start
+
+```bash
+docker compose config --quiet                              # the file parses
+docker compose pull                                        # the new image
+docker compose run --rm --no-deps conan config validate    # the new runtime accepts the settings
+docker compose up -d && docker compose logs -f conan
+```
+
+The first start updates the Wine prefix before the game launches, so it takes
+longer than a normal restart. `ready` still means the server answered A2S with
+the configured name.
+
+### Rolling back
+
+1. `docker compose stop conan` and confirm the world save.
+2. Move the updated prefix aside and put the copy back:
+   `mv wine wine-winehq && cp -a wine-before-winehq wine`.
+3. Set `image:` to the digest you noted, e.g.
+   `ghcr.io/porkmagus/conanexileslegacy@sha256:<previous digest>`.
+4. `docker compose up -d`.
+
+The world database is the game's and works with either image. Do not point the
+older image at the prefix WineHQ updated; use the copy. If you have no copy,
+move `./wine` aside and let the older image create a fresh prefix (it is
+recreated automatically when missing; nothing in it is world data).
+
 ## 2026-12 rename: repository, branch, image and volumes
 
 The project left the fork and became `porkmagus/conanexileslegacy` on `main`. If

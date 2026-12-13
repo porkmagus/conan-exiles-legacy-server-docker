@@ -1,5 +1,10 @@
 # Engine, Wine and Legacy-server research (Agent A, 2026-12-12)
 
+> **Superseded for Wine.** This is a historical record. The runtime now uses
+> WineHQ stable 11 (WoW64, amd64 only); the `WINE32` and `WINE_FLAVOR` build
+> arguments and the 24.04 control build were removed. See
+> [winehq-runtime.md](winehq-runtime.md).
+
 Companion evidence: `docs/development/acceptance-server3.md` (2026-12-11 run) and
 the native acceptance run of 2026-12-12 (report `cel-reports/a.md`, logs
 `cel-reports/a-native/`). Every claim is labelled **VERIFIED** (source or direct

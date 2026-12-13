@@ -3,6 +3,14 @@
 Everything is configured with environment variables. `ADMIN_PASSWORD` is the
 only one you must set; everything else has a working default.
 
+**The list of settings is [docker-compose.yml](../docker-compose.yml).** Every
+supported variable appears there once, active or commented, with its default,
+accepted values or range, units, what empty or unset means, and what it needs
+or conflicts with. `tools/check_compose_settings.py` keeps that file in step
+with the code: it fails CI when a supported setting is missing, a retired one
+returns, a stated default or range differs from what the runtime does, or an
+entry has no annotation. This page explains the rules that apply to all of them.
+
 The runtime validates the whole environment at startup and refuses to start on a
 bad value, listing every problem at once. It never guesses, and it never writes a
 value you did not ask for.
@@ -10,33 +18,47 @@ value you did not ask for.
 ## Where the settings go
 
 Use [docker-compose.yml](../docker-compose.yml) on the command line or in Arcane.
-For the Portainer web editor use [the named-volume stack](../deploy/portainer/stack.yml).
-Both accept a password directly and work without an `.env` file. Add less common
-settings from this reference to the service's `environment` map.
+For the Portainer web editor use [the named-volume stack](../deploy/portainer/stack.yml),
+which keeps the same names and semantics. Both work without an `.env` file.
+
+Only the password, server identity, ports, file ownership and the stop budget
+are active. Every other setting is a commented line showing its default; delete
+the leading `# ` and edit the value to use it.
 
 For entries written as `${NAME:-default}`, Compose reads the shell first and then
 the project `.env` file for interpolation. A literal in `environment` takes
 priority over both. An unset or empty interpolation value selects the fallback.
 
-Keys whose presence changes behavior, including `MOD_IDS`, gameplay overrides
-and secret file paths, are omitted or shown as comments. Add the key explicitly
-to opt in. `MOD_IDS: ""` requests vanilla. Omitting all mod sources preserves the
-existing modlist.
+### Writing a literal password
 
-### Migrating from a `.env`-based deployment
+Replace the whole `"${ADMIN_PASSWORD:?…}"` value with a single-quoted literal:
 
-An existing project `.env` continues supplying values used for interpolation.
-To inject additional settings such as `MOD_IDS`, add them to `environment` or
-uncomment the following section in the service.
+```yaml
+      ADMIN_PASSWORD: 'REPLACE-with-your-own-$$-password'
+```
+
+Compose interpolates `$` even in literals, so write `$$` for each `$` (the
+example above reaches the container as `REPLACE-with-your-own-$-password`). Single
+quotes keep backslashes and `#` literal. The same applies to `SERVER_PASSWORD`,
+`RCON_PASSWORD` and a Discord webhook URL. Never commit a file that contains a
+real password.
+
+### Keeping an existing `.env`
+
+The service has an optional `env_file`:
 
 ```yaml
     env_file:
-      - .env
+      - path: .env
+        required: false
 ```
 
-An entry under `environment` takes priority even when its value was produced by
-an interpolation fallback. Set a real `ADMIN_PASSWORD` in the shell, project
-`.env` or Compose file to satisfy the required interpolation.
+When a project `.env` exists, every variable in it reaches the container, as it
+did for the 1.1 Compose file. When it does not exist, nothing is required. A
+value written under `environment:` wins over the same name in `.env`, so an
+existing deployment keeps its settings whether they were interpolated into an
+active line or only present in `.env`. Commenting a line in the Compose file
+does not unset a value that `.env` still provides: remove it from `.env` too.
 
 ## Two rules that explain the rest
 
@@ -60,128 +82,39 @@ A fresh install additionally gets a minimal `ServerSettings.ini` with
 its own defaults, so this project cannot pin you to a stale snapshot of somebody
 else's gameplay values.
 
-## Container variables
+## Value syntax
 
-| Variable | Default | Accepted | Effect |
-| --- | --- | --- | --- |
-| `ADMIN_PASSWORD` | — (**required**) | 8+ chars, not a placeholder | In-game admin password |
-| `SERVER_NAME` | `Conan Exiles Legacy` | 1–200 chars | Advertised server name |
-| `SERVER_PASSWORD` | *(empty)* | any string | Join password; empty means open |
-| `MAX_PLAYERS` | `20` | 1–200 | Player cap. Applied as `-MaxPlayers=` on the launch command; the `Engine.ini` key alone is ignored by this build (verified live) |
-| `SERVER_REGION` | *(unset)* | 0–5 | Server-browser filter: 0 Europe, 1 North America, 2 Asia, 3 Australia, 4 South America, 5 Japan |
-| `GAME_PORT` | `7777` | 1–65534 | Game UDP port; `GAME_PORT+1` is the pinger |
-| `PINGER_PORT` | `GAME_PORT+1` | must equal `GAME_PORT+1` | Deployment guard: lets the runtime reject a published mapping that would black-hole server-list pings |
-| `QUERY_PORT` | `27015` | 1–65535 | A2S/UDP query port; must differ from the game port and its neighbour |
-| `PVP_ENABLED` | *(unset)* | boolean | PvP on/off |
-| `DROP_ON_DEATH` | *(unset)* | boolean | Drops equipped items on death (`DropEquipmentOnDeath`) |
-| `XP_MULTIPLIER` | *(unset)* | 0.01–100 | `PlayerXPRateMultiplier` |
-| `HARVEST_MULTIPLIER` | *(unset)* | 0.01–100 | `HarvestAmountMultiplier` |
-| `CRAFTING_MULTIPLIER` | *(unset)* | 0.01–100 | **Cost** multiplier (`CraftingCostMultiplier`); below 1 is cheaper. `CRAFTING_COST_MULTIPLIER` is accepted as an alias |
-| `SERVER_PROFILE` | *(unset)* | `vanilla`/`pve-casual`/`pve-hardcore`/`pvp`/`roleplay`/`custom` | Bootstrap defaults for verified keys, seeded only where a key is missing and no explicit variable is set. See [profiles.md](profiles.md) |
-| `MOD_IDS` | *(unset)* | comma-separated ids | Managed Workshop list in load order. Mutually exclusive with `MOD_COLLECTION_ID` and `MOD_LOCK_FILE` |
-| `MOD_COLLECTION_ID` | *(unset)* | one collection id | Resolve a public Workshop collection; no Steam account or API key needed |
-| `MOD_LOCK_FILE` | *(unset)* | path to a lockfile | Pin exact bytes: the lock's ids are used and every staged pak is verified before activation. See [mod-locks.md](mod-locks.md) |
-| `MOD_UPDATE_CHECK` | `false` | boolean | Check upstream metadata for a manual list on the update cadence. Transfer locally missing or changed items. |
-| `MOD_CHECK_INTERVAL` | *(unset)* | 60–604800 | Independent mod poll interval in seconds; collections are compared by metadata first |
-| `MOD_ALLOW_EMPTY` | `false` | boolean | Allow an empty resolved collection to clear managed mods (explicit opt-in) |
-| `MOD_SKIP_UNAVAILABLE` | `false` | boolean | Activate the remaining items when one is private, removed, nested or for another app |
-| `MOD_KEEP_GENERATIONS` | `2` | 1–10 | Number of rollback generations to retain, including the active one. Workshop cache retention is independent. |
-| `AUTO_UPDATE` | `true` | boolean | Poll Steam for new Legacy builds |
-| `UPDATE_INTERVAL` | `1800` | 60–604800 | Seconds between update checks |
-| `BACKUP_ENABLED` | `true` | boolean | Scheduled world backups |
-| `BACKUP_INTERVAL` | `21600` | 300–2592000 | Seconds between backups (default 6 h) |
-| `BACKUP_RETENTION` | `7` | 1–365 | Archives kept in `/backups` |
-| `BACKUP_LOW_PRIORITY` | `false` | boolean | Lower priority for the age helper when `nice` or `ionice` is available |
-| `BACKUP_COMPRESSION_LEVEL` | `9` | 1–9 | gzip level for new archives. 9 is the existing format; lower levels trade a larger archive for less CPU during a backup (see [performance.md](performance.md#gzip-level-on-a-32-mib-mixed-entropy-world)) |
-| `RESTART_SCHEDULE` | *(unset)* | `HH:MM`, comma-separated | Local daily restart times; unset or empty disables scheduling |
-| `RESTART_DAYS` | all | `mon`…`sun` or `1`–`7` | Weekdays for the schedule |
-| `MAINTENANCE_WARN_MINUTES` | `15,5,1` | descending minutes, or empty | RCON countdown thresholds; announcements need RCON |
-| `MAINTENANCE_PLAYER_POLICY` | `immediate` | `immediate`/`empty`/`defer` | What happens when players are online at the due time |
-| `MAINTENANCE_MAX_DEFER_SECONDS` | `3600` | 0–604800 | Upper bound on waiting for an empty server |
-| `MAINTENANCE_FORCE_AFTER_DEFER` | `false` | boolean | Allow the `empty` policy to force a restart at the deadline |
-| `PUID` / `PGID` | `1000` / `1000` | 1–2³¹−1 | UID/GID the game runs as |
-| `TZ` | `UTC` | IANA name | Container and log timezone |
-| `RCON_ENABLED` | `false` | boolean | Enable the game's RCON plugin |
-| `RCON_PASSWORD` | *(empty)* | 8+ chars, ≠ admin | RCON password; required when RCON is on |
-| `RCON_PORT` | `25575` | 1–65535 | RCON TCP port |
-| `DISCORD_WEBHOOK_URL` | *(unset)* | official Discord webhook URL | Opt-in event notifications; mutually exclusive with the file input |
-| `DISCORD_WEBHOOK_URL_FILE` | *(unset)* | readable file path | Read the webhook URL from a mounted secret instead of the environment |
-| `DISCORD_EVENTS` | all categories | comma list | Event categories to send; an empty value disables sending |
-| `SHUTDOWN_TIMEOUT` | `120` | 10–900 | Seconds to wait after SIGINT before SIGTERM |
-| `STOP_ESCALATION_TIMEOUT` | `20` | 5–300 | Seconds to wait after SIGTERM before SIGKILL |
-| `STARTUP_TIMEOUT` | `600` | 60–3600 | Grace period for the first successful query |
-| `HEALTH_INTERVAL` | `15` | 2–600 | Seconds between A2S checks |
-| `UPDATE_TIMEOUT` | `3600` | 300–86400 | Seconds allowed for one SteamCMD step |
-| `STEAM_TIMEOUT` | `180` | 30–1800 | Seconds allowed for Steam metadata calls |
-| `STEAM_RETRIES` | `2` | 0–5 | Retries for a failed update step |
-| `DISK_MIN_FREE_GB` | `10` | 1–1000 | Refuse install/update below this free space |
-| `LOG_LEVEL` | `info` | `debug`/`info`/`warn`/`error` | Runtime log verbosity |
-| `XVFB_ENABLED` | `true` | boolean | Keep the headless X server (needed by Wine) |
-| `CONANEXILES_INSTANCENAME` | *(unset)* | `[A-Za-z0-9._-]{1,64}` | Legacy `-userdir` mode; advanced, see [migration](migration.md) |
-| `SKIP_OWNERSHIP_FIX` | `false` | boolean | Do not change volume ownership (for externally managed network volumes) |
-| `CRASH_BRAKE_ENABLED` | `true` | boolean | Stop automatic relaunches after a crash burst; see [Crash recovery](#crash-recovery) |
-| `CRASH_BRAKE_MAX_CRASHES` | `5` | 1–1000 | Crashes inside the window that engage the brake |
-| `CRASH_BRAKE_WINDOW_SECONDS` | `1800` | 60–604800 | Length of the crash-counting window |
+* Booleans accept `true/false`, `1/0`, `yes/no`, `on/off` in any case. Anything
+  else is a configuration error.
+* `SERVER_PASSWORD` and `RCON_PASSWORD` are taken verbatim (no trimming).
+  `ADMIN_PASSWORD` must differ from both, and is never written to a log.
+* Durations are whole seconds unless the Compose annotation says otherwise.
+* Secrets have `_FILE` alternatives (`RCON_PASSWORD_FILE`,
+  `DISCORD_WEBHOOK_URL_FILE`, `BACKUP_ENCRYPTION_RECIPIENT_FILE`,
+  `BACKUP_REMOTE_*_KEY_FILE`). Setting both forms is a configuration error.
+  Mount the files read-only and make them readable by `PUID`/`PGID`.
+* Offsite storage credentials come from the `BACKUP_REMOTE_*_FILE` inputs, or
+  from the standard AWS variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+  `AWS_SESSION_TOKEN`, or `AWS_SHARED_CREDENTIALS_FILE` with `AWS_PROFILE`),
+  never both. Other AWS SDK variables are not part of this project's contract.
 
-Booleans accept `true/false`, `1/0`, `yes/no`, `on/off` in any case. Anything
-else is a configuration error.
+## Retired settings
 
-`SERVER_PASSWORD` and `RCON_PASSWORD` are taken verbatim (no trimming).
-`ADMIN_PASSWORD` must differ from both, and is never written to a log.
+These are no longer read. A container that still sets one starts normally and
+logs `NAME is retired and ignored: …` with the replacement. Delete them from the
+Compose file and `.env` when you see the warning.
 
-## Optional subsystems (v1.2)
+| Setting | What happens now | If you relied on the old value |
+| --- | --- | --- |
+| `MOD_SKIP_UNAVAILABLE` | An item that cannot be downloaded stops the change and keeps the active mods. Items with exact, locally verified bytes are never re-downloaded. | Remove the unavailable id from `MOD_IDS` or the collection. |
+| `MOD_ALLOW_EMPTY` | A collection or lockfile that resolves to no items stops the change. | Set `MOD_IDS: ""` to run vanilla deliberately. |
+| `MOD_UPDATE_CHECK` | With `AUTO_UPDATE` true (the default), managed `MOD_IDS` and `MOD_COLLECTION_ID` items are checked with the game every `UPDATE_INTERVAL` seconds and a change restarts the server immediately, like a game update. | To keep mods frozen, pin them with `MOD_LOCK_FILE` (`conand mods lock`), or set `AUTO_UPDATE: "false"` to freeze game and mods together. |
+| `MOD_CHECK_INTERVAL` | Mod checks use `UPDATE_INTERVAL`. | Set `UPDATE_INTERVAL` to the cadence you want for both. |
+| `MOD_KEEP_GENERATIONS` | The active and one previous verified generation are kept; generations referenced by a lockfile stay protected. A value above 2 (up to the old maximum of 10) is still honoured, with a deprecation warning, so the upgrade prunes no history. | Take a lock (`conand mods lock`) of any generation you want to keep, then remove the setting. |
 
-All of these are off unless enabled. None of them is required by the default
-Compose stack, and none of them adds an exposed port by default.
-
-### Remote backups
-
-| Variable | Default | Accepted | Effect |
-| --- | --- | --- | --- |
-| `BACKUP_REMOTE_ENABLED` | `false` | boolean | Master switch for offsite uploads |
-| `BACKUP_REMOTE_ENDPOINT` | *(unset)* | `https://host[:port]` | Required when enabled; no credentials, path, query or fragment |
-| `BACKUP_REMOTE_BUCKET` | *(unset)* | S3 bucket name | Required when enabled; the runtime never creates it |
-| `BACKUP_REMOTE_PREFIX` | *(unset)* | `a/b/c` | Required; must be unique to this server |
-| `BACKUP_REMOTE_REGION` | `us-east-1` | region name, `auto` accepted | Signing region |
-| `BACKUP_REMOTE_PATH_STYLE` | `true` | boolean | Path-style addressing (most compatible) |
-| `BACKUP_REMOTE_TIMEOUT` | `30` | 5–600 | Connect/read timeout per request |
-| `BACKUP_REMOTE_RETRIES` | `4` | 0–10 | Transport retries per request |
-| `BACKUP_REMOTE_MAX_BACKLOG` | `20` | 1–200 | Refuse new uploads beyond this many unfinished |
-| `BACKUP_REMOTE_MIN_FREE_GB` | `2` | 0–1000 | Pause uploads below this on `/backups` (`0` disables) |
-| `BACKUP_REMOTE_RETENTION` | *(unset)* | 1–365 | Verified remote backups to keep; unset = never prune |
-| `BACKUP_REMOTE_QUEUE_REASONS` | `scheduled,manual,pre-update` | list | Local reasons uploaded automatically |
-| `BACKUP_REMOTE_ALLOW_HTTP` | `false` | boolean | Explicit opt-in for a trusted local/test endpoint |
-| `BACKUP_REMOTE_CA_BUNDLE` | *(unset)* | file path | Extra CA for a private endpoint |
-| `BACKUP_REMOTE_ACCESS_KEY_FILE` | *(unset)* | file path | Explicit credential; with the secret file, not the ambient key |
-| `BACKUP_REMOTE_SECRET_KEY_FILE` | *(unset)* | file path | Explicit secret file |
-| `BACKUP_REMOTE_SESSION_TOKEN_FILE` | *(unset)* | file path | Temporary session token file |
-
-Credentials otherwise come from the standard AWS chain, including
-`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Use the mounted file options
-to keep credentials out of the container environment.
-
-Encrypted uploads
-
-| Variable | Default | Accepted | Effect |
-| --- | --- | --- | --- |
-| `BACKUP_ENCRYPTION_ENABLED` | `false` | boolean | Encrypt the archive before upload; fails closed |
-| `BACKUP_ENCRYPTION_RECIPIENT` | *(unset)* | `age1…` | Public recipient; mutually exclusive with the file input |
-| `BACKUP_ENCRYPTION_RECIPIENT_FILE` | *(unset)* | file path | Recipient read from a mounted file |
-| `BACKUP_ENCRYPTION_IDENTITY_FILE` | *(unset)* | file path | Private key used only to restore |
-
-### Metrics and resource warnings
-
-| Variable | Default | Accepted | Effect |
-| --- | --- | --- | --- |
-| `METRICS_ENABLED` | `false` | boolean | Serve `GET /metrics` |
-| `METRICS_BIND` | `127.0.0.1` | IP literal | Loopback by default; `0.0.0.0` only on a dedicated network |
-| `METRICS_PORT` | `9109` | 1–65535 | Must differ from game, pinger, query and RCON ports |
-| `METRICS_SAMPLE_INTERVAL` | `15` | 5–300 | Sampler period, seconds |
-| `RESOURCE_DISK_WARN_PERCENT` | *(unset)* | 1–100 | Warn below this free percentage on `/backups` |
-| `RESOURCE_MEMORY_WARN_PERCENT` | *(unset)* | 1–100 | Warn above this used percentage of the cgroup limit |
-| `RESOURCE_THROTTLE_WARN_PERCENT` | *(unset)* | 1–100 | Warn above this throttled-period ratio |
-| `RESOURCE_ALERT_COOLDOWN` | `3600` | 60–86400 | Minimum seconds between repeats of one warning |
-| `LOG_FILE` | *(unset)* | absolute path | Optional bounded rotating log for diagnostics |
+`CONANEXILES_MODS` (for `MOD_IDS`) and `CRAFTING_COST_MULTIPLIER` (for
+`CRAFTING_MULTIPLIER`) are still accepted as aliases for old deployments but are
+not listed in the Compose file; use the canonical names.
 
 ### Ports
 
@@ -362,11 +295,19 @@ Steam account or API key is required for public items. Order is the author's
 title or popularity. Nested collections are rejected rather than flattened.
 
 An item that is private, removed, belongs to another app, or is a nested
-collection is a **skipped** item. With the default `MOD_SKIP_UNAVAILABLE=false`
-the whole activation fails and the previous modlist is preserved on disk. An
-unapplied requested set blocks launch. An empty collection is refused unless
-`MOD_ALLOW_EMPTY=true`. Manual `MOD_IDS: ""` explicitly clears the active list
-while retaining verified Workshop content.
+collection is unusable. The whole activation then fails and the previous
+modlist is preserved on disk; an unapplied requested set blocks launch. An empty
+collection or lockfile is refused the same way. Only an explicit `MOD_IDS: ""`
+clears the active list, without contacting Steam, while retaining verified
+Workshop content for a later re-add.
+
+Locally verified bytes are reused without a download: the hashes prove the files
+are the ones that were verified, not that they are the newest upstream version.
+With `AUTO_UPDATE` on, Steam's public metadata is checked every
+`UPDATE_INTERVAL` and only changed items are fetched. With the server stopped,
+`conand mods apply --force` re-fetches and SteamCMD-validates every selected
+item deliberately; `conand mods cache` reports the durable cache and its damaged
+or superseded entries. See [mods.md](mods.md#polling).
 
 `conand mods collection <id>` previews a collection without touching the live
 world; `--json` is machine-readable and `--offline` uses the last validated
@@ -436,7 +377,6 @@ passwords are not passed on a command line (they would show in `ps` and in
 `docker inspect`); the CLI reads them from the environment.
 
 `RCON_PASSWORD_FILE` can point to a small UTF-8 secret file readable by the service UID. Leave `RCON_PASSWORD` empty when using it.
-
 
 The root Compose file uses `STOP_GRACE_SECONDS` (180 by default) for both
 the container stop grace and the supervisor budget. Set the same value in any

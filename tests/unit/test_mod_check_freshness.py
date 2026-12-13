@@ -1,6 +1,6 @@
 """The change check must not download the pack to find out nothing changed.
 
-``MOD_UPDATE_CHECK`` / ``MOD_CHECK_INTERVAL`` used to mean "download all 49
+The Workshop update check (now driven by ``AUTO_UPDATE``) once meant "download all 49
 items on every poll", which is the same incident as a start that re-downloads
 everything. The metadata path is now: verify what is on disk, ask Steam whether
 each item's ``time_updated`` moved, download only the items whose hint moved.
