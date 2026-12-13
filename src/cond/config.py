@@ -25,7 +25,7 @@ from typing import Any
 
 from .envcfg import Settings
 from .errors import ConfigError
-from .ini import IniDocument
+from .ini import IniDocument, credential_key, normalized_key
 from .log import Logger, looks_secret
 from .paths import Paths
 from .profiles import Profile
@@ -117,6 +117,7 @@ CONVENIENCE: tuple[Mapped, ...] = (
 _GUARDED = {
     ("ServerSettings", "ServerSettings", "AdminPassword"): ("ADMIN_PASSWORD",),
     ("Game", "RconPlugin", "RconPassword"): ("RCON_PASSWORD",),
+    ("Engine", "OnlineSubsystemSteam", "ServerPassword"): ("SERVER_PASSWORD",),
 }
 
 
@@ -125,6 +126,7 @@ class ConfigResult:
     changes: list[str] = field(default_factory=list)
     game_port: int = 7777
     query_port: int = 27015
+    rcon_port: int = 25575
     expected_server_name: str | None = None
     first_install: bool = False
     warnings: list[str] = field(default_factory=list)
@@ -268,27 +270,32 @@ class Configurator:
             match = _OVERRIDE_RE.match(variable)
             if not match:
                 continue
-            file_name, section, key = match.group(1), match.group(2), match.group(3)
-            if file_name not in INIFILES:
+            supplied_file, section, key = (part.strip() for part in match.groups())
+            file_name = next((name for name in INIFILES if name.casefold() == supplied_file.casefold()), None)
+            if file_name is None:
                 self.result.warnings.append(
-                    f"ignoring {variable}: {file_name!r} is not a supported INI file name"
+                    f"ignoring {variable}: {supplied_file!r} is not a supported INI file name"
                 )
                 continue
             value = self.env[variable]
             if "\n" in value or "\r" in value:
                 raise ConfigError(f"{variable} must not contain newlines")
             self._check_conflict(file_name, section, key, value, variable)
+            if credential_key(key):
+                key = key.lstrip("+-!.").strip()
             self._set(file_name, section, key, value)
 
     def _check_conflict(self, file_name: str, section: str, key: str, value: str, variable: str) -> None:
         for (guard_file, guard_section, guard_key), owners in _GUARDED.items():
-            if (file_name, section, key) != (guard_file, guard_section, guard_key):
+            if (file_name, section.casefold(), normalized_key(key)) != (
+                guard_file, guard_section.casefold(), guard_key.casefold(),
+            ):
                 continue
             for owner in owners:
                 if not self.settings.is_set(owner):
                     continue
                 expected = getattr(self.settings, owner.lower())
-                if expected != value:
+                if expected != value.strip():
                     raise ConfigError(
                         f"{variable} conflicts with {owner}",
                         hint=f"set only one of them; {owner} is the supported variable",
@@ -297,29 +304,39 @@ class Configurator:
     # ---- effective values ----------------------------------------------
     def _effective(self) -> None:
         """Resolve ports, preferring an existing INI when its variable is unset."""
-        game_port = self.settings.game_port
-        query_port = self.settings.query_port
         engine = self._doc("Engine")
         self.result.expected_server_name = engine.get("OnlineSubsystemSteam", "ServerName") or None
-        if self._path("Engine").exists():
-            if not self.settings.is_set("GAME_PORT"):
-                configured = engine.get("URL", "Port")
-                if configured and configured.isdigit():
-                    game_port = int(configured)
-                    if game_port != self.settings.game_port:
-                        self.result.warnings.append(
-                            f"Engine.ini Port={game_port} is in use; set GAME_PORT to make it explicit"
-                        )
-            if not self.settings.is_set("QUERY_PORT"):
-                configured = engine.get("OnlineSubsystemSteam", "ServerQueryPort")
-                if configured and configured.isdigit():
-                    query_port = int(configured)
-                    if query_port != self.settings.query_port:
-                        self.result.warnings.append(
-                            f"Engine.ini ServerQueryPort={query_port} is in use; set QUERY_PORT to make it explicit"
-                        )
-        self.result.game_port = game_port
-        self.result.query_port = query_port
+        effective = []
+        for file, section, key, default, maximum in (
+            ("Engine", "URL", "Port", self.settings.game_port, 65534),
+            ("Engine", "OnlineSubsystemSteam", "ServerQueryPort", self.settings.query_port, 65535),
+            ("Game", "RconPlugin", "RconPort", self.settings.rcon_port, 65535),
+        ):
+            configured = self._doc(file).get(section, key)
+            if configured is None:
+                effective.append(default)
+                continue
+            if not re.fullmatch(r"[0-9]{1,5}", configured) or not 1 <= int(configured) <= maximum:
+                raise ConfigError(f"{file}.ini [{section}] {key} must be an integer between 1 and {maximum}")
+            port = int(configured)
+            if port != default:
+                self.result.warnings.append(f"{file}.ini {key}={port} is in use")
+            effective.append(port)
+        game_port, query_port, rcon_port = effective
+        used = {game_port, game_port + 1, query_port}
+        if len(used) != 3:
+            raise ConfigError("effective query port must differ from game and pinger ports")
+        if self.settings.is_set("PINGER_PORT") and self.settings.pinger_port != game_port + 1:
+            raise ConfigError("configured PINGER_PORT must match the effective game port plus one")
+        if self.settings.rcon_enabled and rcon_port in used:
+            raise ConfigError("effective RCON port conflicts with game, pinger or query port")
+        if self.settings.metrics.enabled and self.settings.metrics.port in used | {rcon_port}:
+            raise ConfigError("effective game, pinger, query or RCON port conflicts with METRICS_PORT")
+        self.result.game_port, self.result.query_port, self.result.rcon_port = effective
+
+    def rcon_password(self) -> str:
+        password = self._doc("Game").get("RconPlugin", "RconPassword")
+        return self.settings.rcon_password if password is None else password
 
     # ---- entry point ----------------------------------------------------
     def _prepare(self) -> None:

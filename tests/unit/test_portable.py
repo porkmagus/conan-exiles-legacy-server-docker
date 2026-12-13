@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sqlite3
 import tarfile
 from contextlib import closing
@@ -496,3 +497,100 @@ def test_cli_migrate_inspect_prints_json(tmp_path: Path, capsys: pytest.CaptureF
     assert cli.main(["migrate", "inspect", str(root), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["layouts"][0]["mod_ids"] == [111, 222]
+
+
+def test_default_bundle_redacts_duplicate_and_prefixed_passwords(tmp_path: Path) -> None:
+    source = _paths(tmp_path, "source")
+    _world(source.saved_dir)
+    config = source.config_dir / "ServerSettings.ini"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    values = ("redact-first", "redact-second", "redact-duplicate-section", "redact-array-override")
+    config.write_text(
+        "[ServerSettings]\n"
+        f"AdminPassword={values[0]}\n   adminPASSWORD  = {values[1]}\n"
+        "[ serversettings ]\n"
+        f" rCoNpAsSwOrD = {values[2]}\n   + ServerPassword = {values[3]}\n"
+        "Keep=ordinary\n",
+        encoding="utf-8",
+    )
+    archive = tmp_path / "bundle.tar.gz"
+    previous_umask = os.umask(0)
+    try:
+        published = _export(source, archive)
+    finally:
+        os.umask(previous_umask)
+    assert archive.stat().st_mode & 0o777 == 0o600
+    assert archive.with_suffix(".gz.sha256").stat().st_mode & 0o777 == 0o600
+    with tarfile.open(archive) as tar:
+        contents = b"".join(
+            tar.extractfile(member).read() for member in tar if member.isfile()
+        ).decode("utf-8", "ignore")
+    artifacts = contents + str(published) + str(inspect_bundle(archive))
+    assert all(canary not in artifacts for canary in values)
+    assert "Keep=ordinary" in contents
+    assert len(published["omitted_keys"]) == len(values)
+
+
+def test_interrupted_import_restores_previous_wal_and_ini(tmp_path, monkeypatch):
+    import signal
+    import subprocess
+    import sys
+
+    from cond import portable
+
+    source = tmp_path / "incoming"
+    _source(source, "conand")
+    target = _paths(tmp_path, "target")
+    _world(target.saved_dir, ("previous",))
+    _config(target.saved_dir)
+    database = target.saved_dir / "game.db"
+    config = target.config_dir / "ServerSettings.ini"
+    config.write_text("[ServerSettings]\nWelcome=previous\n", encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-c", """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute("PRAGMA journal_mode=WAL")
+conn.execute("PRAGMA wal_autocheckpoint=0")
+conn.execute("INSERT INTO player VALUES ('previous-wal')")
+conn.commit()
+os._exit(0)
+""", str(database)],
+        check=True, timeout=15,
+    )
+    wal = database.with_name("game.db-wal")
+    saved_wal = wal.read_bytes()
+    for name, value in (
+        ("CONAND_ROOT", target.root), ("CONAND_WINE", target.wine),
+        ("CONAND_BACKUPS", target.backups), ("CONAND_RUN", target.run),
+        ("PYTHONPATH", Path(portable.__file__).parents[1]),
+        ("ADMIN_PASSWORD", "fixture-admin-24"),
+    ):
+        monkeypatch.setenv(name, str(value))
+
+    interrupted = subprocess.run(
+        [sys.executable, "-c", """
+import os, signal, sys
+from cond import cli, worldapply
+replace = worldapply._replace
+
+def kill_after_database(source, destination):
+    replace(source, destination)
+    if destination.name == "game.db":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+worldapply._replace = kill_after_database
+sys.exit(cli.main(["migrate", "import", sys.argv[1], "--yes"]))
+""", str(source)],
+        capture_output=True, timeout=45,
+    )
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr
+    assert _rows(database) == ["from-source"]
+    assert not wal.exists()
+    assert config.read_text(encoding="utf-8").endswith("Welcome=previous\n")
+    assert cli.main(["restore", "--recover", "--yes"]) == 0
+    assert wal.read_bytes() == saved_wal
+    assert _rows(database) == ["previous", "previous-wal"]
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert config.read_text(encoding="utf-8").endswith("Welcome=previous\n")

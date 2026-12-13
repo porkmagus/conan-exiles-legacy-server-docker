@@ -323,7 +323,7 @@ def real_archive(tmp_path: Path, build: str = "42", mod_ids: tuple[int, ...] = (
     """A tiny but genuine conand archive whose manifest carries build/mod ids."""
     path = tmp_path / "conanexiles-20260101T120000Z-scheduled.tar.gz"
     manifest = {"schema": 1, "build": build, "mod_ids": list(mod_ids),
-                "files": [{"path": "Saved/game.db", "sha256": "x", "size": 2}]}
+                "files": [{"path": "Saved/game.db", "sha256": hashlib.sha256(b"db").hexdigest(), "size": 2}]}
     with tarfile.open(path, "w:gz") as tar:
         entry = tarfile.TarInfo("Saved/game.db")
         entry.size = 2

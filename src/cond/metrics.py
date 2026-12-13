@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -648,6 +649,32 @@ class _Collector:
 # --------------------------------------------------------------------------
 # server
 # --------------------------------------------------------------------------
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 8
+
+    def __init__(self, bind: str, port: int, handler: type[BaseHTTPRequestHandler]) -> None:
+        self.address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+        self._slots = threading.BoundedSemaphore(8)
+        super().__init__((bind, port), handler)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class MetricsServer:
     """A tiny read-only HTTP server for ``GET /metrics``."""
 
@@ -712,7 +739,7 @@ class MetricsServer:
                 log.debug("metrics request", line=format % args)
 
         try:
-            server = ThreadingHTTPServer((self.bind, self.port), Handler)
+            server = _BoundedHTTPServer(self.bind, self.port, Handler)
         except OSError as error:
             self.log.error(
                 "cannot start the metrics endpoint; the game is unaffected",
@@ -721,8 +748,6 @@ class MetricsServer:
                 reason=str(error),
             )
             return False
-        server.daemon_threads = True
-        server.request_queue_size = 8
         self._server = server
         self._thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="metrics-http", daemon=True)
         self._thread.start()

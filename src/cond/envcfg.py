@@ -201,6 +201,7 @@ class Settings:
     rcon_password: str = ""
     rcon_port: int = 25575
     # timeouts
+    stop_grace_seconds: int = 180
     shutdown_timeout: int = 120
     stop_escalation_timeout: int = 20
     startup_timeout: int = 600
@@ -637,6 +638,14 @@ def _resource_settings(reader: _Reader) -> ResourceSettings:
 
 
 
+def _normalized_password(reader: _Reader, name: str, value: str) -> str:
+    value = value.strip()
+    if any(character in value for character in ("\r", "\n", "\x00")):
+        reader.errors.append(f"{name} must be a single line without NUL characters")
+        return ""
+    return value
+
+
 def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     """Validate the environment and return typed settings."""
     env = os.environ if env is None else env
@@ -653,8 +662,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         reader.errors.append("SERVER_NAME must be 200 characters or fewer")
         settings.server_name = settings.server_name[:200]
 
-    settings.server_password = reader.password("SERVER_PASSWORD")
-    settings.admin_password = reader.password("ADMIN_PASSWORD")
+    settings.server_password = _normalized_password(reader, "SERVER_PASSWORD", reader.password("SERVER_PASSWORD"))
+    settings.admin_password = _normalized_password(reader, "ADMIN_PASSWORD", reader.password("ADMIN_PASSWORD"))
 
     settings.max_players = reader.integer("MAX_PLAYERS", 20, 1, 200)
     settings.server_region = reader.optional_integer("SERVER_REGION", 0, 5)
@@ -819,9 +828,24 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         settings.tz = "UTC"
 
     settings.rcon_enabled = reader.flag("RCON_ENABLED", False)
-    settings.rcon_password = reader.password("RCON_PASSWORD")
+    rcon_password = reader.password("RCON_PASSWORD")
+    rcon_file = reader.text("RCON_PASSWORD_FILE", "")
+    if rcon_file:
+        if rcon_password.strip():
+            reader.errors.append("set either RCON_PASSWORD or RCON_PASSWORD_FILE")
+        try:
+            with Path(rcon_file).open("r", encoding="utf-8") as handle:
+                rcon_password = handle.read(4097)
+            if len(rcon_password) > 4096:
+                raise ValueError
+        except (OSError, ValueError):
+            reader.errors.append("RCON_PASSWORD_FILE could not be read as a small UTF-8 text file")
+            rcon_password = ""
+        settings.present |= {"RCON_PASSWORD"}
+    settings.rcon_password = _normalized_password(reader, "RCON_PASSWORD", rcon_password)
     settings.rcon_port = reader.integer("RCON_PORT", 25575, 1, 65535)
 
+    settings.stop_grace_seconds = reader.integer("STOP_GRACE_SECONDS", 180, 15, 3600)
     settings.shutdown_timeout = reader.integer("SHUTDOWN_TIMEOUT", 120, 10, 900)
     settings.stop_escalation_timeout = reader.integer("STOP_ESCALATION_TIMEOUT", 20, 5, 300)
     settings.startup_timeout = reader.integer("STARTUP_TIMEOUT", 600, 60, 3600)
@@ -916,8 +940,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
             reader.errors.append("RCON_PASSWORD must be at least 8 characters")
         elif settings.rcon_password == settings.admin_password:
             reader.errors.append("RCON_PASSWORD must differ from ADMIN_PASSWORD")
-        if settings.rcon_port in (settings.game_port, settings.query_port):
-            reader.errors.append("RCON_PORT must differ from GAME_PORT and QUERY_PORT")
+        if settings.rcon_port in (settings.game_port, settings.pinger_port, settings.query_port):
+            reader.errors.append("RCON_PORT must differ from GAME_PORT, PINGER_PORT and QUERY_PORT")
 
     if settings.pinger_port != settings.game_port + 1:
         reader.errors.append(

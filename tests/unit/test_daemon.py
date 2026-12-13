@@ -323,13 +323,8 @@ def test_managed_mods_are_active_in_the_state_file(prepared, make_settings, log,
     stop(daemon, thread)
 
 
-def test_signal_handler_requests_a_stop(monkeypatch):
-    daemon = Daemon.__new__(Daemon)
-    daemon.stop_requested = False
-    daemon.stop_signal = None
-    from cond.log import Logger
-
-    daemon.log = Logger("debug")
+def test_signal_handler_requests_a_stop(paths, make_settings, log):
+    daemon = Daemon(make_settings(), paths, log)
     original = signal.getsignal(signal.SIGTERM)
     try:
         daemon._install_signal_handlers()
@@ -744,3 +739,28 @@ def test_crash_brake_resume_cannot_bypass_new_selection(prepared, make_settings,
     assert state.mods_state["ids"] == [111]
     assert daemon.child is None
     assert prepared.modlist.read_text().splitlines() == retained.modlist_lines()
+
+
+def test_maintenance_claim_keeps_another_request_and_reports_invalid_shape(paths, make_settings, log, monkeypatch):
+    import json
+
+    daemon = Daemon(make_settings(), paths, log)
+    path = paths.maintenance_request
+    path.write_text("[]", encoding="utf-8")
+    replace = os.replace
+
+    def racing_writer(source, destination):
+        replace(source, destination)
+        if source == path:
+            path.write_text(json.dumps({"request_id": "next", "action": "cancel"}), encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", racing_writer)
+        daemon._consume_request(100.0)
+    assert daemon.state.maintenance_request == {"at": 100.0, "outcome": "invalid"}
+    assert path.exists()
+    daemon._consume_request(101.0)
+    assert daemon.state.maintenance_request == {
+        "id": "next", "action": "cancel", "at": 101.0, "outcome": "nothing-to-cancel",
+    }
+    assert not path.exists()

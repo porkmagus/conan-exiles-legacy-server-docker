@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import queue
 import sys
 import threading
 from datetime import datetime
@@ -26,6 +27,8 @@ from typing import Any, TextIO
 
 LEVELS = {"debug": 10, "info": 20, "warn": 30, "warning": 30, "error": 40}
 MAX_LOG_BYTES = 5 * 1024 * 1024
+MAX_PENDING_LINES = 512
+MAX_SINK_LINE = 8192
 
 _SECRET_HINTS = ("password", "secret", "token")
 
@@ -70,10 +73,11 @@ class _RotatingFile:
             if size + len(payload.encode("utf-8")) > self.max_bytes:
                 self._rotate()
                 created = True
-            with open(self.path, "a", encoding="utf-8") as handle:
+            descriptor = os.open(
+                self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
                 handle.write(payload)
-            if created:
-                os.chmod(self.path, 0o600)
         except OSError:
             self._broken = True
 
@@ -89,19 +93,37 @@ class Logger:
         *,
         file_path: str | Path | None = None,
         max_file_bytes: int = MAX_LOG_BYTES,
+        background: bool = False,
     ) -> None:
         self.level = LEVELS.get(level.lower(), 20)
         self.stream = stream if stream is not None else sys.stderr
         self.name = name
         self._lock = threading.Lock()
         self._stream_failed = False
+        self._stream_fd: int | None = None
+        if background and stream is None:
+            with contextlib.suppress(OSError, ValueError):
+                self._stream_fd = self.stream.fileno()
         self._file: _RotatingFile | None = None
+        self._pending: queue.Queue[str | None] | None = None
+        self._writer: threading.Thread | None = None
+        self._dropped = 0
+        self._truncated = 0
+        if background:
+            self._pending = queue.Queue(MAX_PENDING_LINES)
+            self._writer = threading.Thread(
+                target=self._run_sink, args=(file_path, max_file_bytes), name="log-sink", daemon=True,
+            )
+            self._writer.start()
+        else:
+            self._open_file(file_path, max_file_bytes)
+
+    def _open_file(self, file_path: str | Path | None, max_file_bytes: int) -> None:
         if file_path:
             try:
                 self._file = _RotatingFile(Path(file_path).expanduser(), max_file_bytes)
             except OSError as error:  # pragma: no cover - unwritable path
-                self.stream.write(f"conand: cannot open LOG_FILE ({error.strerror}); continuing without it\n")
-                self._file = None
+                self._write_sink(f"conand: cannot open LOG_FILE ({error.strerror}); continuing without it")
 
     # ---- helpers -------------------------------------------------------
     @staticmethod
@@ -122,12 +144,64 @@ class Logger:
         line = f"{self._stamp()} {level.upper():<5} {message}{suffix}"
         self._write(line)
 
-    def _write(self, line: str) -> None:
+    def _write(self, line: str, *, child: bool = False) -> None:
+        if self._pending is None:
+            self._write_sink(line)
+            return
+        if len(line) > MAX_SINK_LINE:
+            line = line[:MAX_SINK_LINE] + " [log line truncated]"
+            self._truncated += 1
+        # Leave room for lifecycle summaries while a noisy game fills the queue.
+        if child and self._pending.qsize() >= MAX_PENDING_LINES - 64:
+            self._dropped += 1
+            return
+        try:
+            self._pending.put_nowait(line)
+        except queue.Full:
+            self._dropped += 1
+
+    def _run_sink(self, file_path: str | Path | None, max_file_bytes: int) -> None:
+        self._open_file(file_path, max_file_bytes)
+        assert self._pending is not None
+        reported = 0
+        while (line := self._pending.get()) is not None:
+            self._write_sink(line)
+            dropped = self._dropped
+            if dropped > reported:
+                self._write_sink(f"conand: log sink backlog dropped {dropped - reported} line(s)")
+                reported = dropped
+
+    def sink_status(self) -> dict[str, int | bool]:
+        return {
+            "dropped_lines": self._dropped,
+            "truncated_lines": self._truncated,
+            "stream_failed": self._stream_failed,
+            "file_failed": bool(self._file is not None and self._file._broken),
+        }
+
+    def close(self) -> None:
+        if self._writer is None or self._pending is None:
+            return
+        try:
+            self._pending.put(None, timeout=0.1)
+        except queue.Full:
+            return
+        self._writer.join(timeout=0.4)
+
+    def _write_sink(self, line: str) -> None:
         with self._lock:
             if not self._stream_failed:
                 try:
-                    self.stream.write(line if line.endswith("\n") else line + "\n")
-                    self.stream.flush()
+                    payload = line if line.endswith("\n") else line + "\n"
+                    if self._stream_fd is None:
+                        self.stream.write(payload)
+                        self.stream.flush()
+                    else:
+                        # A blocked Docker pipe must not hold Python's stdio
+                        # buffer lock when the interpreter shuts down.
+                        remaining = memoryview(payload.encode("utf-8", errors="replace"))
+                        while remaining:
+                            remaining = remaining[os.write(self._stream_fd, remaining):]
                 except (OSError, ValueError):
                     self._stream_failed = True
             if self._file is not None:
@@ -149,5 +223,5 @@ class Logger:
         self._emit("error", message, **fields)
 
     def child(self, source: str, line: str) -> None:
-        """Pass through a line from a managed child process, unfiltered."""
-        self._write(line)
+        """Queue child output after it has been recorded by the classifier."""
+        self._write(line, child=True)

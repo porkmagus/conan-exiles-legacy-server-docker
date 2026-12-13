@@ -72,7 +72,7 @@ services:
     init: true
     # Ask the server to save and exit (SIGINT), then escalate. Never lower this
     # below the time the world needs to write its database.
-    stop_grace_period: 180s
+    stop_grace_period: "${STOP_GRACE_SECONDS:-180}s"
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
@@ -268,6 +268,7 @@ services:
       # How long the server may take to answer its query port on startup.
       STARTUP_TIMEOUT: "${STARTUP_TIMEOUT:-600}"
       # How long to wait for a clean save on stop before escalating.
+      STOP_GRACE_SECONDS: "${STOP_GRACE_SECONDS:-180}"
       SHUTDOWN_TIMEOUT: "${SHUTDOWN_TIMEOUT:-120}"
       # How long SIGTERM gets before SIGKILL.
       STOP_ESCALATION_TIMEOUT: "${STOP_ESCALATION_TIMEOUT:-20}"

@@ -53,12 +53,13 @@ from .retention import prune as prune_remote
 from .storage import cleanup as storage_cleanup
 from .storage import status as storage_status
 from .workshop import CollectionCache, WorkshopClient
+from .worldapply import offline, recover_locked
 
 PLANNED_MAINTENANCE = {State.UPDATING.value, State.STOPPING.value}
 
 
-def _log(settings_level: str = "info", file_path: str | None = None) -> Logger:
-    return Logger(settings_level, file_path=file_path or None)
+def _log(settings_level: str = "info", file_path: str | None = None, *, background: bool = False) -> Logger:
+    return Logger(settings_level, file_path=file_path or None, background=background)
 
 
 def _drop_privileges(settings: Settings) -> None:
@@ -103,7 +104,7 @@ def _settings_and_paths(
             "or run with --user root for a read-only diagnosis",
         )
     level = getattr(args, "log_level", None) or settings.log_level
-    log = _log(level, settings.log_file if with_log_file else None)
+    log = _log(level, settings.log_file if with_log_file else None, background=with_log_file)
     return settings, paths, log
 
 
@@ -222,9 +223,10 @@ def build_parser() -> argparse.ArgumentParser:
     backup.add_argument("--reason", default="manual", help="label stored in the archive name")
 
     restore = sub.add_parser("restore", help="restore a world archive (server must be stopped)")
-    restore.add_argument("archive", type=Path)
+    restore.add_argument("archive", type=Path, nargs="?")
+    restore.add_argument("--recover", action="store_true", help="recover an interrupted world transaction")
     restore.add_argument("--yes", action="store_true", help="actually modify the volumes")
-    restore.add_argument("--allow-unverified", action="store_true", help="accept an archive without a valid checksum")
+    restore.add_argument("--allow-unverified", action="store_true", help="accept a missing checksum sidecar after validating the archive contents")
 
     backups = sub.add_parser("backups", help="list, verify and manage archives")
     backups_sub = backups.add_subparsers(dest="backups_command", required=True)
@@ -451,44 +453,49 @@ def cmd_serve(args: argparse.Namespace) -> int:
     for warning in settings.warnings:
         log.warn(warning)
     daemon = Daemon(settings, paths, log)
-    return daemon.serve()
+    try:
+        return daemon.serve()
+    finally:
+        log.close()
 
 
 def cmd_install(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
     daemon = Daemon(settings, paths, log, run_forever=False)
-    paths.ensure()
-    if not daemon._recover_interrupted_update() and not args.force:
-        return 1
-    available = daemon._resolve_available_build(required=True)
-    assert available is not None
-    try:
-        daemon.steam.install_or_update(available)
-        daemon._mark_verified(available)
-    except ConanError as error:
-        log.error("install failed", reason=error.message)
-        return error.exit_code
-    log.info("install verified", build=available)
-    return 0
+    paths.ensure(repair_paths=False)
+    with offline(paths, "install the depot"):
+        if not daemon._recover_interrupted_update() and not args.force:
+            return 1
+        available = daemon._resolve_available_build(required=True)
+        assert available is not None
+        try:
+            daemon.steam.install_or_update(available)
+            daemon._mark_verified(available)
+        except ConanError as error:
+            log.error("install failed", reason=error.message)
+            return error.exit_code
+        log.info("install verified", build=available)
+        return 0
 
 
 def cmd_update(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
     daemon = Daemon(settings, paths, log, run_forever=False)
-    paths.ensure()
-    installed = daemon.steam.installed_build()
-    available = daemon._resolve_available_build(required=True)
-    assert available is not None
+    paths.ensure(repair_paths=False)
     if args.check:
+        installed = daemon.steam.installed_build()
+        available = daemon._resolve_available_build(required=True)
         state = "update-available" if installed != available else "current"
         print(json.dumps({"installed": installed, "available": available, "state": state}))
         return 0
-    if installed == available and daemon._legacy_ready():
-        log.info("already current", build=installed)
-        return 0
-    if not daemon._update_now(available, prior=installed):
-        return 1
-    return 0
+    with offline(paths, "update the depot"):
+        installed = daemon.steam.installed_build()
+        available = daemon._resolve_available_build(required=True)
+        assert available is not None
+        if installed == available and daemon._legacy_ready():
+            log.info("already current", build=installed)
+            return 0
+        return 0 if daemon._update_now(available, prior=installed) else 1
 
 
 def cmd_config(args: argparse.Namespace) -> int:
@@ -501,8 +508,9 @@ def cmd_config(args: argparse.Namespace) -> int:
         return cmd_config_wizard(args)
     settings, paths, log = _settings_and_paths(args)
     daemon = Daemon(settings, paths, log, run_forever=False)
-    paths.ensure()
-    result = daemon._apply_config()
+    paths.ensure(repair_paths=False)
+    with offline(paths, "apply configuration"):
+        result = daemon._apply_config()
     print(
         json.dumps(
             {
@@ -582,6 +590,11 @@ def cmd_config_validate(args: argparse.Namespace) -> int:
             warnings.append(
                 "ServerSettings.ini AdminPassword differs from ADMIN_PASSWORD; the next start rewrites it"
             )
+    try:
+        effective = Configurator(settings, paths, _log("error")).preview()
+        warnings.extend(effective.warnings)
+    except ConfigError as error:
+        issues.append({"file": "effective configuration", "detail": error.message})
     payload = {
         "ok": not issues,
         "config_dir": str(paths.config_dir),
@@ -883,11 +896,6 @@ def cmd_profile(args: argparse.Namespace) -> int:
     if command != "apply":
         raise ConanError(f"unknown profile command {command!r}")  # pragma: no cover - argparse guards
     settings, paths, log = _settings_and_paths(args)
-    if lock_is_held(paths.locks_dir / "lifecycle.lock"):
-        raise ConanError(
-            "the server is running",
-            hint="stop the container before changing the profile of an existing world",
-        )
     payload = _profile_payload(profile.name, settings, paths, log, overwrite=True)
     if not args.yes:
         if args.json:
@@ -898,8 +906,9 @@ def cmd_profile(args: argparse.Namespace) -> int:
                 print(f"{entry['file']:<22} [{entry['section']}] {entry['key']}: {before} -> {entry['after']}")
             print("dry run: re-run with --yes to write these values")
         return 0
-    backup = _backup_config(paths, log)
-    result = Configurator(settings, paths, log, profile=profile.name, overwrite_profile=True).apply()
+    with offline(paths, "apply a profile"):
+        backup = _backup_config(paths, log)
+        result = Configurator(settings, paths, log, profile=profile.name, overwrite_profile=True).apply()
     wrote = [_mask_detail(entry) for entry in result.details]
     output = {
         "applied": True,
@@ -934,11 +943,8 @@ def cmd_mods(args: argparse.Namespace) -> int:
 
         store = WorkshopStore(paths, log)
         if args.prune:
-            try:
-                with file_lock(paths.locks_dir / "lifecycle.lock", timeout=1.0):
-                    payload = store.report(prune=True)
-            except TimeoutError as error:
-                raise ModsError("stop the server before pruning the Workshop cache") from error
+            with offline(paths, "prune the Workshop cache", error_type=ModsError):
+                payload = store.report(prune=True)
         else:
             payload = store.report()
         print(json.dumps(payload, indent=2))
@@ -963,10 +969,10 @@ def cmd_mods(args: argparse.Namespace) -> int:
 def cmd_mods_apply(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
     daemon = Daemon(settings, paths, log, run_forever=False)
-    paths.ensure()
+    paths.ensure(repair_paths=False)
     selection = settings.mods
     try:
-        with file_lock(paths.locks_dir / "lifecycle.lock", timeout=1.0):
+        with offline(paths, "apply Workshop mods", error_type=ModsError):
             if getattr(args, "force", False):
                 if not selection.managed:
                     raise ModsError(
@@ -981,9 +987,6 @@ def cmd_mods_apply(args: argparse.Namespace) -> int:
                 generation = result.generation
             else:
                 generation = daemon._prepare_mods()
-    except TimeoutError:
-        log.error("mods apply requires the server to be stopped")
-        return 1
     except ConanError as error:
         log.error("mods failed", reason=error.message)
         return error.exit_code
@@ -1082,7 +1085,7 @@ def cmd_mods_status(args: argparse.Namespace) -> int:
 def cmd_mods_plan(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
     daemon = Daemon(settings, paths, log, run_forever=False)
-    paths.ensure()
+    paths.ensure(repair_paths=False)
     selection = settings.mods
     if not selection.managed:
         raise ConanError(
@@ -1402,7 +1405,7 @@ def cmd_maintenance(args: argparse.Namespace) -> int:
         return 0
 
     _settings, paths, _log = _settings_and_paths(args)
-    paths.ensure()
+    paths.ensure(repair_paths=False)
     request = {
         "schema": 1,
         "action": "restart" if command == "request" else "cancel",
@@ -1485,12 +1488,12 @@ def cmd_notify(args: argparse.Namespace) -> int:
 
 def cmd_backup(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
-    paths.ensure()
+    paths.ensure(repair_paths=False)
     manager = BackupManager(settings, paths, log)
     queue = None
     if settings.remote.enabled:
         queue = RemoteQueue(paths.remote_queue, log, max_backlog=settings.remote.max_backlog)
-        manager.protect_provider = queue.protected_paths
+        manager.protect_provider = lambda: queue.protected_paths(strict=True)
     try:
         info = manager.create(reason=args.reason)
     except ConanError as error:
@@ -1511,11 +1514,26 @@ def cmd_backup(args: argparse.Namespace) -> int:
 
 def cmd_restore(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
+    if args.recover:
+        if args.archive is not None or args.allow_unverified or not args.yes:
+            raise ConanError("use restore --recover --yes without an archive or --allow-unverified")
+        with offline(paths, "recover the world", recovery=True), file_lock(
+            paths.locks_dir / "backup.lock", timeout=1800
+        ):
+            try:
+                print(recover_locked(paths))
+            except OSError as error:
+                raise ConanError(
+                    f"world recovery could not finish: {error.strerror or error}",
+                    hint="fix storage permissions or free space, then retry recovery",
+                ) from None
+        return 0
+    if args.archive is None:
+        raise ConanError("specify an archive or use restore --recover --yes")
     manager = BackupManager(settings, paths, log)
     archive = args.archive.expanduser().resolve()
-    info = manager.verify(archive) if archive.exists() else None
-    if info is None:
-        raise ConanError(f"archive not found: {archive}")
+    info = (manager.restore(archive, allow_unverified=args.allow_unverified) if args.yes
+            else manager.preview_restore(archive, args.allow_unverified))
     print(
         json.dumps(
             {
@@ -1526,6 +1544,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
                 "build": info.build,
                 "mod_ids": list(info.mod_ids),
                 "will_modify": bool(args.yes),
+                "checksum_verified": info.sha256 != "unverified",
             },
             indent=2,
         )
@@ -1533,7 +1552,6 @@ def cmd_restore(args: argparse.Namespace) -> int:
     if not args.yes:
         print("dry run: re-run with --yes to restore")
         return 0
-    manager.restore(archive, allow_unverified=args.allow_unverified)
     log.info("restore applied", archive=str(archive))
     return 0
 
@@ -1650,12 +1668,14 @@ def _cmd_backups_remote(args: argparse.Namespace) -> int:
     if command == "sync":
         uploader = _remote_uploader(settings, paths, log, store, queue, cipher)
         retried = queue.retry_failed()
+        recovered = uploader.recover_local(BackupManager(settings, paths, log))
         processed = uploader.drain(limit=100)
-        payload = {"retried": retried, "processed": processed, "queue": queue.stats()}
+        payload = {"retried": retried, "recovered": recovered, "processed": processed, "queue": queue.stats()}
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
             print(f"retried      {retried}")
+            print(f"recovered    {recovered}")
             print(f"processed    {processed}")
             print(f"queue        pending={payload['queue']['pending']} failed={payload['queue']['failed']}")
         return 0
@@ -1663,13 +1683,12 @@ def _cmd_backups_remote(args: argparse.Namespace) -> int:
     if command == "prune":
         if args.yes and args.dry_run:
             raise ConanError("--yes and --dry-run are mutually exclusive")
-        in_flight = {op.backup_id for op in queue.load() if op.active}
         if settings.remote.retention is None:
             raise ConanError(
                 "remote retention is not configured",
                 hint="set BACKUP_REMOTE_RETENTION to the number of verified backups to keep",
             )
-        result = prune_remote(store, settings.remote, log, in_flight=in_flight, apply=bool(args.yes))
+        result = prune_remote(store, settings.remote, log, queue=queue, apply=bool(args.yes))
         if args.json:
             print(json.dumps(result.as_dict(), indent=2))
         else:
@@ -1977,7 +1996,7 @@ def _crash_brake_reset(args: argparse.Namespace, paths: Paths, brake: CrashBrake
         "reason": "operator reset",
         "created_at": time.time(),
     }
-    paths.ensure()
+    paths.ensure(repair_paths=False)
     write_text_atomic(
         paths.maintenance_request,
         json.dumps(request, indent=2, sort_keys=True) + "\n",
@@ -2003,21 +2022,17 @@ def _crash_brake_reset(args: argparse.Namespace, paths: Paths, brake: CrashBrake
     return 0
 
 
-def _rcon_password(settings: Settings) -> str:
-    import os
-
-    password = (
-        os.environ.get("RCON_PASSWORD")
-        or os.environ.get("CONANEXILES_Game_RconPlugin_RconPassword")  # noqa: SIM112 - legacy upstream name
-        or settings.rcon_password
-    )
+def _rcon_endpoint(settings: Settings, paths: Paths, log: Logger) -> tuple[int, str]:
+    configurator = Configurator(settings, paths, log)
+    effective = configurator.preview()
+    password = configurator.rcon_password()
     if not password:
         raise ConfigError("RCON_PASSWORD is not set", hint="player administration needs the RCON password")
-    return password
+    return effective.rcon_port, password
 
 
 def cmd_admin(args: argparse.Namespace) -> int:
-    settings, _paths, log = _settings_and_paths(args)
+    settings, paths, log = _settings_and_paths(args)
     if not settings.rcon_enabled:
         raise ConfigError(
             "RCON_ENABLED is false",
@@ -2040,8 +2055,8 @@ def cmd_admin(args: argparse.Namespace) -> int:
             )
         )
         return 0
-    password = _rcon_password(settings)
-    with RconClient("127.0.0.1", settings.rcon_port, password, timeout=15) as client:
+    port, password = _rcon_endpoint(settings, paths, log)
+    with RconClient("127.0.0.1", port, password, timeout=15) as client:
         admin = PlayerAdmin(client, log)
         if action == "players":
             result = admin.players()
@@ -2220,11 +2235,15 @@ def cmd_healthcheck(args: argparse.Namespace) -> int:
         print("conand: no state file; the runtime has not started")
         return 1
     if state.state in PLANNED_MAINTENANCE:
+        age = time.time() - state.updated_at
+        if age > (state.state_max_age or 180):
+            print("conand: maintenance state is stale")
+            return 1
         print(f"conand: {state.state} (planned maintenance)")
         return 0
     if state.state == State.READY.value and state.health_ok:
         age = time.time() - (state.health_checked_at or 0)
-        if age <= 90:
+        if age <= (state.health_max_age or 90):
             print(f"conand: ready ({int(age)}s since query)")
             return 0
         print(f"conand: ready but the query check is stale ({int(age)}s)")
@@ -2234,12 +2253,12 @@ def cmd_healthcheck(args: argparse.Namespace) -> int:
 
 
 def cmd_rcon(args: argparse.Namespace) -> int:
-    settings, _paths, _log = _settings_and_paths(args)
+    settings, paths, log = _settings_and_paths(args)
     command = " ".join(args.rcon_command).strip()
     if not command:
         raise ConanError("no RCON command given")
-    password = _rcon_password(settings)
-    with RconClient("127.0.0.1", settings.rcon_port, password, timeout=10) as client:
+    port, password = _rcon_endpoint(settings, paths, log)
+    with RconClient("127.0.0.1", port, password, timeout=10) as client:
         print(client.execute(command))
     return 0
 
@@ -2305,20 +2324,14 @@ def _print_import(payload: dict) -> None:
         print(f"warning      {warning}")
 
 
-def _install_depot(settings: Settings, paths: Paths, log: Logger) -> int:
-    """Install the verified Legacy depot after an explicit ``--install``."""
+def _install_depot(settings: Settings, paths: Paths, log: Logger) -> None:
+    """Install the verified Legacy depot while the import owns the volume."""
     daemon = Daemon(settings, paths, log, run_forever=False)
     available = daemon._resolve_available_build(required=True)
-    if available is None:  # pragma: no cover - required=True raises instead
-        return 1
-    try:
-        daemon.steam.install_or_update(available)
-        daemon._mark_verified(available)
-    except ConanError as error:
-        log.error("install failed", reason=error.message)
-        return error.exit_code
-    print(json.dumps({"installed": available}))
-    return 0
+    assert available is not None
+    daemon.steam.install_or_update(available)
+    daemon._mark_verified(available)
+    log.info("install verified", build=available)
 
 
 def cmd_migrate(args: argparse.Namespace) -> int:
@@ -2347,7 +2360,7 @@ def cmd_migrate(args: argparse.Namespace) -> int:
                 _print_plan(payload)
                 print("dry run: re-run with --yes to import")
             return 0
-        paths.ensure()
+        paths.ensure(repair_paths=False)
         result = import_source(
             args.source,
             settings,
@@ -2355,14 +2368,13 @@ def cmd_migrate(args: argparse.Namespace) -> int:
             log,
             apply=True,
             attest_legacy=args.attest_legacy,
+            after_apply=(lambda: _install_depot(settings, paths, log)) if args.install else None,
         )
         payload = result.as_dict()
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
             _print_import(payload)
-        if args.install and result.applied:
-            return _install_depot(settings, paths, log)
         return 0
     raise ConanError(f"unknown migrate command {command!r}")  # pragma: no cover - argparse guards
 
@@ -2388,7 +2400,7 @@ def cmd_server(args: argparse.Namespace) -> int:
     if command == "export":
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         output = args.output or (paths.backups / f"server-export-{stamp}.tar.gz")
-        paths.ensure()
+        paths.ensure(repair_paths=False)
         payload = export_bundle(
             settings,
             paths,
@@ -2420,7 +2432,7 @@ def cmd_server(args: argparse.Namespace) -> int:
                 _print_plan(payload)
                 print("dry run: re-run with --yes to import")
             return 0
-        paths.ensure()
+        paths.ensure(repair_paths=False)
         result = import_source(
             args.archive,
             settings,
@@ -2428,14 +2440,13 @@ def cmd_server(args: argparse.Namespace) -> int:
             log,
             apply=True,
             attest_legacy=args.attest_legacy,
+            after_apply=(lambda: _install_depot(settings, paths, log)) if args.install else None,
         )
         payload = result.as_dict()
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
             _print_import(payload)
-        if args.install and result.applied:
-            return _install_depot(settings, paths, log)
         return 0
     raise ConanError(f"unknown server command {command!r}")  # pragma: no cover - argparse guards
 

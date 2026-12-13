@@ -155,14 +155,14 @@ def test_read_only_target_does_not_leave_a_partial_world(tmp_path: Path) -> None
     assert not (target.saved_dir / ".import-game.db").exists()
 
 
-def test_interrupted_import_journal_is_reported_and_cleared(tmp_path: Path) -> None:
+def test_old_interrupted_import_journal_is_reported_and_preserved(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     journal = paths.state_dir / "portable-import.json"
     journal.write_text('{"phase": "applying", "target": "/x"}', encoding="utf-8")
     payload = recover_interrupted_import(paths, _log())
     assert payload is not None and payload["phase"] == "applying"
-    assert not journal.exists()
-    assert recover_interrupted_import(paths, _log()) is None
+    assert journal.exists()
+    assert recover_interrupted_import(paths, _log()) == payload
 
 
 def test_restore_refuses_a_running_server(tmp_path: Path) -> None:

@@ -126,3 +126,39 @@ def test_broadcast_helper_builds_the_documented_command():
         assert server.commands == ["broadcast Server is shutting down."]
     finally:
         server.stop()
+
+
+def test_incomplete_auth_packet_cannot_extend_deadline_and_socket_closes():
+    import time
+
+    closed = threading.Event()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(2)
+
+    def send_slow_packet():
+        with listener:
+            connection, _ = listener.accept()
+            with connection:
+                connection.recv(4096)
+                for byte in b"\x18\x00\x00\x00" + b"\x00" * 24:
+                    try:
+                        connection.sendall(bytes([byte]))
+                    except OSError:
+                        closed.set()
+                        return
+                    time.sleep(0.06)
+
+    thread = threading.Thread(target=send_slow_packet)
+    thread.start()
+    try:
+        client = RconClient("127.0.0.1", listener.getsockname()[1], "fixture-rcon", timeout=0.25)
+        start = time.monotonic()
+        with pytest.raises(RconError, match="authentication timed out"):
+            client.connect()
+        assert time.monotonic() - start < 1
+        assert client._sock is None
+        assert closed.wait(2)
+    finally:
+        thread.join(timeout=3)

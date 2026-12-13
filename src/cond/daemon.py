@@ -36,8 +36,10 @@ import errno
 import hashlib
 import json
 import os
+import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -73,8 +75,9 @@ from .errors import (
     WorkshopError,
 )
 from .events import Event, NotificationService, NotifyConfig
-from .fsutil import file_lock, free_gb
+from .fsutil import _LineSplitter, free_gb
 from .jobs import BACKUP, MODS_CHECK, STEAM_CHECK, BackgroundWorker, JobResult
+from .layout import repair_modlist
 from .log import Logger
 from .logscan import GameLogClassifier
 from .maintenance import (
@@ -111,6 +114,7 @@ from .remotequeue import RemoteQueue, RemoteUploader
 from .schedule import RestartSchedule, ScheduleState, local_iso, slot_key
 from .steam import SteamClient
 from .workshop import CollectionCache, ResolutionPolicy, ResolvedCollection, WorkshopClient
+from .worldapply import offline, require_resolved
 
 STATE_VERSION = 2
 TICK_SECONDS = 2.0
@@ -190,6 +194,8 @@ class RuntimeState:
     query_reachable: bool | None = None
     query_identity_matches: bool | None = None
     health_checked_at: float | None = None
+    health_max_age: float | None = None
+    state_max_age: float | None = None
     health_error: str | None = None
     generation: str | None = None
     next_update_check: float | None = None
@@ -198,6 +204,7 @@ class RuntimeState:
     next_restart: float | None = None
     next_restart_local: str | None = None
     maintenance: dict[str, Any] | None = None
+    maintenance_request: dict[str, Any] | None = None
     mods_state: dict[str, Any] | None = None
     notify: dict[str, Any] | None = None
     crashes: int = 0
@@ -217,6 +224,7 @@ class RuntimeState:
     startup: dict[str, Any] | None = None
     brake: dict[str, Any] | None = None
     game_log: dict[str, Any] | None = None
+    log_sink: dict[str, Any] | None = None
     # Additive exit accounting: the live PIDs are cleared when the process
     # exits, and the last identity is kept under these explicitly historical
     # fields so a stale PID can never look current again.
@@ -256,6 +264,7 @@ class Child:
         self._since_report = 0
         self._output_thread: threading.Thread | None = None
         self._output_complete = False
+        self._drain_deadline: float | None = None
 
     def start(self) -> None:
         self.process = subprocess.Popen(
@@ -265,46 +274,56 @@ class Child:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            text=True,
-            errors="replace",
-            bufsize=1,
+            bufsize=0,
             start_new_session=True,
         )
         self._output_thread = threading.Thread(target=self._pump, name="game-log", daemon=True)
         self._output_thread.start()
 
     def drain_output(self) -> bool:
-        # After exit, let the reader collect the final fatal block. A helper
-        # may still hold the stdout pipe, so keep this wait bounded.
+        # Let the reader collect the final fatal block without waiting for a
+        # descendant that inherited the pipe, or replaying infinite output.
+        self._drain_deadline = time.monotonic() + 0.5
         if self._output_thread is not None:
-            self._output_thread.join(timeout=1.0)
+            self._output_thread.join(timeout=0.6)
         return self._output_complete
 
     def _pump(self) -> None:
         assert self.process is not None and self.process.stdout is not None
-        with self.process.stdout as stdout:
-            continuation = False
-            for line in iter(lambda: stdout.readline(GAME_LOG_CHUNK), ""):
-                if continuation:
-                    # A pathological line can span several bounded reads. Its
-                    # remainder is output evidence, not a new Unreal record.
-                    self.log.child("game", line)
-                    continuation = not line.endswith("\n")
-                    continue
-                continuation = not line.endswith("\n") and len(line) == GAME_LOG_CHUNK
-                text = line.rstrip("\n")
-                self.last_line = text
-                self.recent.append(text[:1024])
-                if self.classifier is not None:
-                    self.classifier.feed(text)
-                    self._since_report += 1
-                    if self._since_report >= 200:
-                        self._since_report = 0
-                        self.classifier.report()
-                self.log.child("game", line)
-                if any(marker in line for marker in SAVE_MARKERS):
-                    self.marker_seen = True
-        self._output_complete = True
+        splitter = _LineSplitter()
+        with self.process.stdout as stdout, selectors.DefaultSelector() as selector:
+            selector.register(stdout, selectors.EVENT_READ)
+            eof = False
+            try:
+                while self._drain_deadline is None or time.monotonic() < self._drain_deadline:
+                    if not selector.select(0.1):
+                        continue
+                    chunk = os.read(stdout.fileno(), GAME_LOG_CHUNK)
+                    if not chunk:
+                        eof = True
+                        break
+                    for line in splitter.feed(chunk):
+                        self._classify(line)
+            except OSError:
+                pass
+            for line in splitter.flush():
+                self._classify(line)
+        self._output_complete = eof
+        if splitter.truncated:
+            self.log.warn("one or more game log records exceeded the capture limit")
+
+    def _classify(self, text: str) -> None:
+        self.last_line = text
+        self.recent.append(text[:1024])
+        if self.classifier is not None:
+            self.classifier.feed(text)
+            self._since_report += 1
+            if self._since_report >= 200:
+                self._since_report = 0
+                self.classifier.report()
+        if any(marker in text for marker in SAVE_MARKERS):
+            self.marker_seen = True
+        self.log.child("game", text)
 
     def poll(self) -> int | None:
         return self.process.poll() if self.process is not None else None
@@ -319,7 +338,7 @@ class Child:
         if self.process is None:
             return
         with contextlib.suppress(ProcessLookupError, OSError):
-            os.killpg(os.getpgid(self.process.pid), sig)
+            os.killpg(self.process.pid, sig)
 
 
 @dataclass
@@ -349,6 +368,7 @@ class Daemon:
         progress: StartupProgress | None = None,
     ) -> None:
         self.settings = settings
+        self._rcon_secret = settings.rcon_password
         self.paths = paths
         self.log = log
         self.timing = timing or Timing()
@@ -416,6 +436,7 @@ class Daemon:
         self.update_requested = False
         self.tick_seconds = TICK_SECONDS
         self.health_interval = float(settings.health_interval)
+        self._stop_deadline: float | None = None
         self.started_at = 0.0
         self.crash_loop_locked = False
         self.plan: MaintenancePlan | None = None
@@ -488,7 +509,7 @@ class Daemon:
                 on_event=self._remote_event,
             )
             # Pending uploads must survive local retention until verified.
-            self.backups.protect_provider = self.remote_queue.protected_paths
+            self.backups.protect_provider = lambda: self.remote_queue.protected_paths(strict=True)
         if (
             self.metrics_service is None
             and (self.settings.metrics.enabled or self.settings.resources.any_warning)
@@ -515,7 +536,7 @@ class Daemon:
         if self.metrics_service is not None:
             self.metrics_service.stop()
         if self.remote_uploader is not None:
-            self.remote_uploader.stop(drain=REMOTE_DRAIN_SECONDS)
+            self.remote_uploader.stop(drain=min(REMOTE_DRAIN_SECONDS, self._remaining_stop(7)))
             self._publish(remote=self.remote_uploader.status())
             # The final status must reach disk even if a write happened <5s ago.
             self._write_state(force=True)
@@ -667,43 +688,47 @@ class Daemon:
     # ------------------------------------------------------------------
     def serve(self) -> int:
         try:
-            self.paths.ensure()
+            self.paths.ensure(repair_paths=False)
         except OSError as error:
             self.log.error("cannot create runtime directories", error=str(error))
             return 1
 
         self._install_signal_handlers()
-        self._enter(State.BOOTSTRAPPING, "starting runtime", started_at=self.timing.wall())
-
-        lifecycle = self.paths.locks_dir / "lifecycle.lock"
         try:
-            with file_lock(lifecycle, timeout=1.0):
-                self.log.info(
-                    "conand starting",
-                    version=__version__,
-                    root=str(self.paths.root),
-                    tz=self.settings.tz,
+            with offline(self.paths, "start the server", recovery=True):
+                self._enter(
+                    State.BOOTSTRAPPING, "starting runtime", started_at=self.timing.wall(),
+                    health_max_age=max(10.0, 3 * self.health_interval),
+                    state_max_age=max(90.0, self.settings.shutdown_timeout + self.settings.stop_escalation_timeout + 20),
                 )
-                self._log_environment()
-                self._start_notifications()
-                self._init_schedule()
-                self._start_observability()
-                self.worker.start()
                 try:
+                    require_resolved(self.paths)
+                    if self.paths.modlist.is_file():
+                        repair_modlist(self.paths.modlist, self.log)
+                    self.log.info(
+                        "conand starting",
+                        version=__version__,
+                        root=str(self.paths.root),
+                        tz=self.settings.tz,
+                    )
+                    self._log_environment()
+                    self._start_notifications()
+                    self._init_schedule()
+                    self._start_observability()
+                    self.worker.start()
                     return self._run_locked()
+                except ConanError as error:
+                    self.log.error(error.message, hint=error.hint)
+                    self._enter(State.FAILED, error.message)
+                    return error.exit_code
                 finally:
-                    self.worker.stop(timeout=5.0)
-        except TimeoutError:
-            self.log.error(
-                "another instance already owns this volume",
-                hint="stop the other container before starting a second one on the same volumes",
-            )
-            self._enter(State.FAILED, "lifecycle lock is held by another process")
-            return 1
-        finally:
-            self._stop_observability()
-            self._cleanup()
-            self._stop_notifications()
+                    self._stop_observability()
+                    self._cleanup()
+                    self._stop_notifications()
+        except ConanError as error:
+            # A rejected startup must not overwrite the current owner's status.
+            self.log.error(error.message, hint=error.hint)
+            return error.exit_code
 
     def _run_locked(self) -> int:
         self.progress.begin(STARTUP_STAGES)
@@ -873,7 +898,7 @@ class Daemon:
     def _stop_notifications(self) -> None:
         if self.notification is None:
             return
-        self.notification.close(timeout=5.0)
+        self.notification.close(timeout=min(5.0, self._remaining_stop(1)))
 
     def _notify(
         self,
@@ -1242,8 +1267,8 @@ class Daemon:
         try:
             rcon_broadcast(
                 "127.0.0.1",
-                self.settings.rcon_port,
-                self.settings.rcon_password,
+                self.config_result.rcon_port,
+                self._rcon_secret,
                 message,
                 timeout=3.0,
             )
@@ -1278,6 +1303,11 @@ class Daemon:
                 "cannot determine the player count; treating it as unknown",
                 reason=error.message,
             )
+            self._publish(players=None, max_players=None)
+            return None
+        expected = self.config_result.expected_server_name
+        if expected is not None and info.name != expected:
+            self.log.warn("maintenance query returned an unexpected server name; player count is unknown")
             self._publish(players=None, max_players=None)
             return None
         self._publish(players=info.players, max_players=info.max_players)
@@ -1432,30 +1462,67 @@ class Daemon:
 
     def _consume_request(self, now_wall: float) -> None:
         path = self.paths.maintenance_request
-        if not path.is_file():
-            return
+        claimed = path.with_name(path.name + ".claimed")
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            self.log.warn("ignoring an unreadable maintenance request")
-            with contextlib.suppress(FileNotFoundError):
-                path.unlink()
+            if not (claimed.exists() or claimed.is_symlink()):
+                if stat.S_ISDIR(path.lstat().st_mode):
+                    self._publish(maintenance_request={"outcome": "invalid", "at": now_wall})
+                    return
+                os.replace(path, claimed)
+        except FileNotFoundError:
             return
-        with contextlib.suppress(FileNotFoundError):
-            path.unlink()
-        request_id = str(data.get("request_id") or "")
-        if not request_id or request_id == self.last_request_id:
+        except OSError as error:
+            self.log.warn("cannot claim maintenance request", error=error.strerror)
             return
-        action = str(data.get("action") or "restart")
+
+        try:
+            try:
+                descriptor = os.open(claimed, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(descriptor, "rb") as handle:
+                    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                        raise ValueError
+                    raw = handle.read(4097)
+                if len(raw) > 4096:
+                    raise ValueError
+                data = json.loads(raw)
+                if not isinstance(data, dict) or data.get("schema", 1) != 1:
+                    raise ValueError
+                request_id = data.get("request_id")
+                action = data.get("action", "restart")
+                reason = data.get("reason", "")
+                if not (
+                    isinstance(request_id, str) and 0 < len(request_id) <= 128
+                    and isinstance(action, str) and action in {"restart", "cancel", "crash-brake-reset"}
+                    and isinstance(reason, str)
+                ):
+                    raise ValueError
+            except (OSError, ValueError, RecursionError):
+                self.log.warn("ignoring an invalid maintenance request")
+                self._publish(maintenance_request={"outcome": "invalid", "at": now_wall})
+            else:
+                outcome = self._apply_request(action, request_id, reason.strip()[:200], now_wall)
+                self._publish(maintenance_request={
+                    "id": request_id, "action": action, "outcome": outcome, "at": now_wall,
+                })
+        finally:
+            with contextlib.suppress(OSError):
+                if stat.S_ISDIR(claimed.lstat().st_mode):
+                    # Preserve an unexpected directory for inspection without
+                    # letting it block the mailbox indefinitely.
+                    claimed.rename(claimed.with_name(f"{claimed.name}.invalid-{time.time_ns()}"))
+                else:
+                    claimed.unlink()
+
+    def _apply_request(self, action: str, request_id: str, reason: str, now_wall: float) -> str:
+        if request_id == self.last_request_id:
+            return "duplicate"
         if action == "crash-brake-reset":
             # This action is *not* deduplicated by last_request_id: a second
             # reset after a new crash is legitimate, and coalescing is by
             # request id inside _reset_crash_brake.
             if request_id in self._handled_requests:
-                return
-            reason = str(data.get("reason") or "").strip()[:200] or "operator reset"
-            self._reset_crash_brake(request_id, reason)
-            return
+                return "duplicate"
+            return self._reset_crash_brake(request_id, reason or "operator reset")
         self.last_request_id = request_id
         if action == "cancel":
             if self.plan is not None and self.plan.active and self.plan.state != PLAN_EXECUTING:
@@ -1470,19 +1537,18 @@ class Daemon:
                     dedupe_key=f"cancel:{self.plan.plan_id}",
                 )
                 self._finish_plan(self.plan, now_wall, "cancelled-by-operator")
+                return "cancelled"
             else:
                 self.log.info("cancel request ignored: no maintenance is counting down")
-            return
-        if action != "restart":
-            self.log.warn("ignoring a maintenance request with an unknown action", action=action)
-            return
-        reason = str(data.get("reason") or "").strip()[:200]
+            return "nothing-to-cancel"
         self._request_maintenance(
             [REASON_MANUAL],
             due_at=now_wall,
             policy=POLICY_IMMEDIATE,
             note=reason or "operator request",
         )
+
+        return "accepted"
 
     # ------------------------------------------------------------------
     # signals
@@ -1494,6 +1560,7 @@ class Daemon:
                 self.log.warn("second stop signal received; escalating on the next tick", signal=name)
                 return
             self.log.info("stop requested", signal=name)
+            self._stop_deadline = self.timing.now_delay() + self.settings.stop_grace_seconds
             self.stop_requested = True
             self.stop_signal = name
 
@@ -1701,7 +1768,9 @@ class Daemon:
     # ------------------------------------------------------------------
     def _apply_config(self) -> ConfigResult:
         self.log.info("applying configuration")
-        result = Configurator(self.settings, self.paths, self.log).apply()
+        configurator = Configurator(self.settings, self.paths, self.log)
+        result = configurator.apply()
+        self._rcon_secret = configurator.rcon_password()
         self.config_result = result
         self._publish(query_port=result.query_port)
         for warning in result.warnings:
@@ -2107,6 +2176,11 @@ class Daemon:
                 signature.append((path.name, stat.st_mtime_ns, stat.st_size))
         return tuple(signature)
 
+    def _remaining_stop(self, reserve: float = 0.0) -> float:
+        if self._stop_deadline is None:
+            return float("inf")
+        return max(0.0, self._stop_deadline - self.timing.now_delay() - reserve)
+
     def _stop_game(self, reason: str, *, announce: bool = True) -> bool:
         """Stop the game with a bounded signal escalation. Returns clean-save status."""
         child = self.child
@@ -2119,14 +2193,14 @@ class Daemon:
         before = self._world_signature()
         marker_before = child.marker_seen
         self._enter(State.STOPPING, reason)
-        if announce and self.settings.rcon_enabled:
+        if announce and self.settings.rcon_enabled and self._remaining_stop(5) > 0:
             try:
                 rcon_broadcast(
                     "127.0.0.1",
-                    self.settings.rcon_port,
-                    self.settings.rcon_password,
+                    self.config_result.rcon_port,
+                    self._rcon_secret,
                     f"Server is shutting down ({reason}).",
-                    timeout=3.0,
+                    timeout=min(3.0, self._remaining_stop(5)),
                 )
                 self.log.info("shutdown announced over RCON")
             except RconError as error:
@@ -2134,17 +2208,17 @@ class Daemon:
 
         self.log.info("sending SIGINT to the game process group")
         child.signal_group(signal.SIGINT)
-        if self._wait_for_exit(self.settings.shutdown_timeout):
+        if self._wait_for_exit(min(self.settings.shutdown_timeout, self._remaining_stop(5))):
             return self._report_save(before, marker_before)
 
         self.log.warn("server did not exit after SIGINT; sending SIGTERM", timeout=self.settings.shutdown_timeout)
         child.signal_group(signal.SIGTERM)
-        if self._wait_for_exit(self.settings.stop_escalation_timeout):
+        if self._wait_for_exit(min(self.settings.stop_escalation_timeout, self._remaining_stop(3))):
             return self._report_save(before, marker_before)
 
         self.log.error("server ignored SIGTERM; sending SIGKILL")
         child.signal_group(signal.SIGKILL)
-        self._wait_for_exit(10.0)
+        self._wait_for_exit(min(10.0, self._remaining_stop(1)))
         self._publish(health_ok=False, health_error="killed after shutdown timeout")
         self._save_confirmed = False
         self.log.error(
@@ -2165,15 +2239,19 @@ class Daemon:
         while self.timing.now_delay() < deadline:
             if self.child is not None and self.child.poll() is not None:
                 return True
-            self.timing.sleep(0.5)
+            self.timing.sleep(min(0.5, max(0, deadline - self.timing.now_delay())))
         return self.child is not None and self.child.poll() is not None
 
     def _report_save(self, before: tuple, marker_before: bool) -> bool:
         child = self.child
+        if isinstance(child, Child):
+            child.drain_output()
+            child.signal_group(signal.SIGKILL)
         after = self._world_signature()
+        exit_code = child.poll() if child else None
         changed = after != before
         marker = bool(child and child.marker_seen and not marker_before)
-        if changed or marker:
+        if exit_code == 0 and (changed or marker):
             self._save_confirmed = True
             self.log.info(
                 "world saved on shutdown",
@@ -2249,7 +2327,7 @@ class Daemon:
             self._publish(worker=self.worker.stats())
             self.progress.tick()
             self.game_log.report()
-            self._publish(game_log=self.game_log.summary())
+            self._publish(game_log=self.game_log.summary(), log_sink=self.log.sink_status())
             self._write_state()
             self._record_loop_lag(loop_started)
             self.timing.sleep(self.tick_seconds)
@@ -2414,6 +2492,9 @@ class Daemon:
         child = self.child
         drain_output = getattr(child, "drain_output", None)
         stdout_complete = drain_output() if drain_output is not None else None
+        if isinstance(child, Child):
+            child.signal_group(signal.SIGKILL)
+        self._publish(log_sink=self.log.sink_status())
         if stdout_complete:
             self.game_log.flush()
         recent = list(child.recent.copy()) if child is not None else []
@@ -2456,7 +2537,7 @@ class Daemon:
         from .diagnostics import redact_evidence
 
         report = redact_evidence(report, (
-            self.settings.admin_password, self.settings.rcon_password, self.settings.server_password,
+            self.settings.admin_password, self._rcon_secret, self.settings.server_password,
         ))
         try:
             from .ini import write_text_atomic
@@ -2624,7 +2705,7 @@ class Daemon:
                 name=info.name,
             )
             self.game_log.report(force=True, reason="server answered its query port")
-            self._publish(game_log=self.game_log.summary())
+            self._publish(game_log=self.game_log.summary(), log_sink=self.log.sink_status())
             self.progress.finish(
                 "Ready",
                 f"A2S answered | {info.players}/{info.max_players} players | total elapsed "
@@ -3003,6 +3084,8 @@ class Daemon:
     # shutdown
     # ------------------------------------------------------------------
     def _finish_stop(self) -> int:
+        if self._stop_deadline is None:
+            self._stop_deadline = self.timing.now_delay() + self.settings.stop_grace_seconds
         self.backoff_until = 0.0
         self.progress.stop()
         self._publish_brake()
@@ -3013,20 +3096,19 @@ class Daemon:
             self._enter(State.STOPPING, self.stop_signal or "shutdown")
         clean = self._stop_game("container stop")
         if self.settings.backup_enabled and self.backups.has_world():
-            # A scheduled backup may still be writing. Wait briefly; if it is
-            # still going, it *is* a recent backup, so skip the extra one rather
-            # than hold the shutdown open on the backup lock.
-            wait = min(60.0, float(self.settings.shutdown_timeout))
-            if self.worker.current == BACKUP and not self.worker.wait_idle(wait):
-                self.log.warn(
-                    "a scheduled backup is still running; skipping the shutdown backup to keep the stop bounded",
-                    job=self.worker.current,
-                )
+            # Use the existing worker so compression or a contended lock cannot
+            # hold the supervisor past the external shutdown deadline.
+            budget = self._remaining_stop(25)
+            if budget > 0 and self.worker.submit(BACKUP, lambda: self._create_backup("shutdown")):
+                if not self.worker.wait_idle(budget):
+                    self.log.warn("shutdown backup did not finish inside the remaining stop budget")
+                else:
+                    for result in self.worker.poll():
+                        if not result.ok:
+                            self.log.warn("shutdown backup failed", reason=result.error)
+                        self._release_job_result(result)
             else:
-                try:
-                    self._create_backup("shutdown")
-                except BackupError as error:
-                    self.log.warn("shutdown backup failed", reason=error.message)
+                self.log.warn("shutdown backup skipped because the worker was busy or time was exhausted")
         self._enter(State.STOPPED, "clean save confirmed" if clean else "save not confirmed")
         self.log.info("runtime stopped", clean_save=clean)
         self._notify(
@@ -3047,7 +3129,7 @@ class Daemon:
     def _cleanup(self) -> None:
         # Stop accepting background work first; a running job is bounded by its
         # own timeout (SteamCMD, backup) and is never killed from here.
-        self.worker.stop(timeout=1.0)
+        self.worker.stop(timeout=min(1.0, self._remaining_stop(1)))
         # Whatever finished but was never applied is drained here so no result
         # can keep staging resources alive after shutdown.
         for result in self.worker.poll():

@@ -15,6 +15,7 @@ archives; remote retention is a separate, opt-in operation.
 
 from __future__ import annotations
 
+import contextlib
 import re
 import shutil
 import time
@@ -24,9 +25,10 @@ from typing import Any
 
 from .envcfg import Settings
 from .errors import StorageError
-from .fsutil import dir_size, free_bytes, human_bytes, lock_is_held
+from .fsutil import dir_size, file_lock, free_bytes, human_bytes
 from .log import Logger
 from .paths import Paths
+from .worldapply import offline
 
 STAGING_GRACE_SECONDS = 6 * 3600
 WORK_GRACE_SECONDS = 24 * 3600
@@ -97,15 +99,17 @@ def cleanup(
     now: float | None = None,
 ) -> dict[str, Any]:
     moment = time.time() if now is None else now
-    lifecycle = paths.locks_dir / "lifecycle.lock"
-    if lock_is_held(lifecycle):
-        raise StorageError(
-            "the server is running",
-            hint="stop the container before cleaning staging or generations",
-        )
-    if lock_is_held(paths.locks_dir / "backup.lock"):
-        raise StorageError("a backup or restore is in progress", hint="try again when it has finished")
+    if not apply:
+        return _cleanup(settings, paths, log, moment, apply=False)
+    with offline(paths, "clean storage", error_type=StorageError), contextlib.ExitStack() as operation:
+        try:
+            operation.enter_context(file_lock(paths.locks_dir / "backup.lock", timeout=0))
+        except TimeoutError:
+            raise StorageError("a backup or restore is in progress", hint="try again when it has finished") from None
+        return _cleanup(settings, paths, log, moment, apply=True)
 
+
+def _cleanup(settings: Settings, paths: Paths, log: Logger, moment: float, *, apply: bool) -> dict[str, Any]:
     candidates = _candidates(settings, paths, moment)
     removed: list[Candidate] = []
     if apply:

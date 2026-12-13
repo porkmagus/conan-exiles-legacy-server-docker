@@ -143,3 +143,23 @@ def test_query_time_is_bounded():
     with pytest.raises(A2SError):
         query("127.0.0.1", 1, timeout=0.1, attempts=1)
     assert time.monotonic() - started < 2.0
+
+
+def test_datagram_from_unexpected_source_is_ignored():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as peer, socket.socket(
+        socket.AF_INET, socket.SOCK_DGRAM
+    ) as unrelated:
+        peer.bind(("127.0.0.1", 0))
+        peer.settimeout(1)
+
+        def reply_from_wrong_port():
+            _payload, address = peer.recvfrom(4096)
+            unrelated.sendto(info_payload(name="Unrelated service"), address)
+
+        sender = threading.Thread(target=reply_from_wrong_port)
+        sender.start()
+        try:
+            with pytest.raises(A2SError, match="no reply"):
+                query("127.0.0.1", peer.getsockname()[1], timeout=0.25, attempts=1)
+        finally:
+            sender.join(timeout=2)

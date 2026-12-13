@@ -12,16 +12,12 @@ globals. The default layout matches the published image:
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import EXE_REL, MANIFEST_REL
-
-# Which directory name this process resolved for a given volume root. A process
-# that could not migrate (a server started from an older image is still using
-# the legacy tree) must keep reading that one instead of inventing an empty one.
-_LAYOUT: dict[str, str] = {}
 
 
 def _path_from_env(name: str, default: str) -> Path:
@@ -109,9 +105,6 @@ class Paths:
         """
         from .layout import pick_state_dir
 
-        chosen = _LAYOUT.get(str(self.root))
-        if chosen:
-            return self.root / chosen
         return pick_state_dir(self.root)
 
     @property
@@ -136,12 +129,7 @@ class Paths:
 
     @property
     def mod_cache_index(self) -> Path:
-        """Bounded reuse index: which verified paks already exist on this volume.
-
-        It holds no pak bytes of its own — only the identity of retained
-        generations — so it costs no extra volume and cannot become a second
-        copy of the Workshop content. See :mod:`cond.modcache`.
-        """
+        """Index of retained generation PAKs used to seed the durable store."""
         return self.state_dir / "mods" / "cache" / "index.json"
 
     @property
@@ -211,7 +199,7 @@ class Paths:
         """Persisted crash-loop brake, so an external restart cannot reset it."""
         return self.state_dir / "crash-state.json"
 
-    def ensure(self, *, log=None) -> Paths:
+    def ensure(self, *, log=None, repair_paths: bool = True) -> Paths:
         """Create the layout, migrating a legacy ``.conand`` tree first.
 
         The migration runs before anything is created or read, so a volume from
@@ -220,19 +208,10 @@ class Paths:
         be migrated (a running server from an older image) keeps its old
         layout for this process and the next start moves it.
         """
-        from .layout import STATE_DIR_NAME, STATE_DIR_NAMES, migrate
+        from .layout import migrate, repair_modlist
 
-        try:
-            report = migrate(self.root, modlist=self.modlist, log=log)
-        except OSError:  # pragma: no cover - a read-only or unusual volume
-            report = None
-        if report is not None:
-            if report.migrated:
-                _LAYOUT[str(self.root)] = STATE_DIR_NAME
-            elif report.legacy_present and not report.current_present:
-                _LAYOUT[str(self.root)] = STATE_DIR_NAMES[1]
-            else:
-                _LAYOUT[str(self.root)] = STATE_DIR_NAME
+        with contextlib.suppress(OSError):
+            migrate(self.root, modlist=self.modlist, log=log)
         for path in (
             self.root,
             self.game_dir,
@@ -243,15 +222,13 @@ class Paths:
             self.run,
         ):
             path.mkdir(parents=True, exist_ok=True)
-        # A modlist can still name the legacy directory: after a restore from an
-        # archive written by an older build, after an interrupted migration, or
-        # when an operator moved the tree by hand. One cheap read fixes it, and
-        # the game must never be launched with paths that do not resolve.
-        try:
-            from .layout import repair_modlist
+        if repair_paths and self.modlist.is_file():
+            from .errors import ConanError
+            from .worldapply import offline
 
-            if self.modlist.is_file():
-                repair_modlist(self.modlist, log)
-        except OSError:  # pragma: no cover - best effort
-            pass
+            try:
+                with offline(self, "repair old modlist paths"):
+                    repair_modlist(self.modlist, log)
+            except (ConanError, OSError):
+                pass  # Startup will check ownership and report unresolved transactions.
         return self

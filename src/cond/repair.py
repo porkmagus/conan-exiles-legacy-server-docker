@@ -22,11 +22,12 @@ from typing import Any
 from .backup import BackupManager
 from .envcfg import Settings
 from .errors import BackupError, ConanError, VerificationError
-from .fsutil import free_gb, lock_is_held
+from .fsutil import free_gb
 from .ini import write_text_atomic
 from .log import Logger
 from .mods import read_active_generation, sha256_file
 from .paths import Paths
+from .worldapply import offline
 
 OK = "ok"
 WARN = "warn"
@@ -272,11 +273,27 @@ def apply(
     max_attempts: int = 1,
 ) -> dict[str, object]:
     """Execute a repair plan. ``confirm=False`` returns the plan unchanged."""
-    if lock_is_held(paths.locks_dir / "lifecycle.lock"):
-        raise ConanError(
-            "the server is running",
-            hint="stop the container before repairing the install",
+    owner = offline(paths, "repair the install", error_type=ConanError) if confirm else contextlib.nullcontext()
+    with owner:
+        return _apply(
+            settings, paths, log, steam=steam, available_build=available_build, backup_manager=backup_manager,
+            reinit_prefix=reinit_prefix, confirm=confirm, deep=deep, max_attempts=max_attempts,
         )
+
+
+def _apply(
+    settings: Settings,
+    paths: Paths,
+    log: Logger,
+    *,
+    steam: Any,
+    available_build: Any,
+    backup_manager: BackupManager | None,
+    reinit_prefix: bool,
+    confirm: bool,
+    deep: bool,
+    max_attempts: int,
+) -> dict[str, object]:
     findings = inspect(settings, paths, log, deep=deep)
     repair_plan = plan(findings, settings, paths, reinit_prefix=reinit_prefix)
     payload: dict[str, object] = {

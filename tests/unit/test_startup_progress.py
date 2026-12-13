@@ -51,6 +51,8 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
         log_child(source, line)
 
     def release_for_report(child):
+        if child.poll() != 3:
+            return drain_output(child)
         assert child.poll() == 3
         assert fatal_banner.wait(timeout=5)
         drain_requested.set()

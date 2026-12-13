@@ -34,6 +34,7 @@ def write_state(paths: Paths, **overrides) -> RuntimeState:
     state.state = State.READY.value
     state.health_ok = True
     state.health_checked_at = time.time()
+    state.updated_at = time.time()
     state.build = "100"
     for key, value in overrides.items():
         setattr(state, key, value)
@@ -299,3 +300,12 @@ def test_remote_status_works_without_the_feature(ops_env, capsys):
 def test_recovery_plan_requires_configuration(ops_env, capsys):
     assert cli.main(["recovery", "plan", "20260101T120000Z-0123abcd"]) == 1
     assert "not configured" in capsys.readouterr().err
+
+
+def test_healthcheck_uses_advertised_health_and_maintenance_freshness(env_paths):
+    write_state(env_paths, health_checked_at=time.time() - 120, health_max_age=150)
+    assert cli.main(["healthcheck"]) == 0
+    write_state(env_paths, health_checked_at=time.time() - 40, health_max_age=30)
+    assert cli.main(["healthcheck"]) == 1
+    write_state(env_paths, state=State.UPDATING.value, updated_at=time.time() - 200, state_max_age=90)
+    assert cli.main(["healthcheck"]) == 1
