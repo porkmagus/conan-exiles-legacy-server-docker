@@ -5,6 +5,58 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### P0 hotfix: incremental Workshop sync, truthful startup counters, visible state
+
+The operator blocker was a container start that re-downloaded the whole 49–50 mod
+pack every time. It now resolves the selection against verified local bytes first
+and asks SteamCMD only for the difference. Evidence, per-gate status and the
+measured start cost are in
+[docs/development/workshop-cache-hotfix-evidence.md](docs/development/workshop-cache-hotfix-evidence.md).
+
+**Fixed**
+
+- **A restart transfers nothing.** Every start hashed the whole staged pack and
+  then found the generation already active. Reuse is now resolved before any
+  network call: unchanged selection and build ⇒ zero SteamCMD invocations, zero
+  copies, one integrity hash pass over the retained generation.
+- **Adding one mod fetches one mod.** The delta is downloaded into staging; the
+  other 48 items are read from the generation that already holds them, without
+  being copied through staging first.
+- **`validate` is no longer forced on every item.** SteamCMD only re-checksums
+  and re-fetches when the operator asks (`conand mods apply --force`).
+- **The change check no longer re-downloads the pack.** It compares Steam's
+  `time_updated` hint per item and fetches only the items whose hint moved;
+  without metadata it reports `freshness unknown` and keeps the verified bytes.
+- **Startup counters describe local state, not SteamCMD's cache hint.**
+  `Workshop | 50 requested | 49 locally verified | 1 needs download`, then
+  `[WORKSHOP] 50/50 verified | 1 newly fetched | 49 reused locally | 0 failed`.
+- **Crash reports keep the meaningful fatal signature.** The UE4 fatal block is
+  parsed as a block: message (`Could not find SuperStruct UseSRGB to create
+  UseSRGB`), source position, crashing thread and dependency chain — not just the
+  last matching line. `/Game/ModsShared/<ns>/` is reported as a shared namespace
+  and never as a Workshop owner.
+- **`_cgroup_memory` reports the anon/file split, `memory.max` and `oom_kill`,
+  and says plainly that a high peak is not an OOM.**
+- **A stale game PID is recorded as `game_pid_state: exited`**, never as a live
+  process.
+
+**Changed**
+
+- **The runtime state directory is `/conanexiles/conand`, not
+  `/conanexiles/.conand`.** A leading dot hid an operator-facing directory in
+  every file manager (Arcane included). An existing volume is migrated on the
+  first start: one atomic rename on the same filesystem plus an atomic rewrite of
+  the absolute `Z:` entries in `modlist.txt`. Mod generations, manifests, crash
+  reports, recovery journals, locks and the reuse index are all preserved, and
+  the migration triggers **no** mod download. A volume that cannot be migrated
+  safely (a container from an older image is still running) keeps its old layout
+  until the next start and logs why; two directories at once is never merged or
+  deleted, only warned about.
+- Backup archives and portable bundles written from now on use the visible name
+  and still import from either; a restored `modlist.txt` from an older archive is
+  repaired on start.
+- `conand mods apply` gained `--force` (full re-fetch and validation).
+
 ### Startup progress, one-command crash recovery, one-file deployment
 
 A follow-up pass on top of the speed/stability work above: live startup
@@ -31,7 +83,7 @@ the observable behaviour changes are listed in
   `--offline` keeps the old file-only behaviour; `--timeout` bounds the wait.
   The command reports the supervisor's outcome and exits non-zero when the
   request was only queued — it never claims a restart it did not cause.
-- **Bounded crash reports** under `/conanexiles/.conand/crash-reports/` (exit
+- **Bounded crash reports** under `/conanexiles/conand/crash-reports/` (exit
   code and signal, startup phase, uptime, build, generation, A2S freshness,
   cgroup memory counters when readable, last 40 game-log lines). Ten kept;
   preserved across resets and across disabling the brake.
