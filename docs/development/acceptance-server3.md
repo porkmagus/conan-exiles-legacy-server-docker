@@ -3,8 +3,8 @@
 > **Historical record.** This transcript is preserved exactly as it happened,
 > including repository and branch names as they were on that date
 > (`docker-conanexileslegacy`, `feat/production-readiness`). The project has
-> since moved to `porkmagus/conanexileslegacy` on `main`; the old names redirect
-> and the evidence itself is unchanged.
+> since moved to [`porkmagus/conan-exiles-legacy-server-docker`](https://github.com/porkmagus/conan-exiles-legacy-server-docker)
+> on `main`.
 
 First run of this image against a real Legacy server. Everything below was
 executed on the homelab host **server3** (`192.168.4.12`), a native AMD64 box,

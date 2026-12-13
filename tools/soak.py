@@ -83,7 +83,7 @@ RUNBOOK_TEMPLATE = """\
 # readiness both including and excluding the declared windows.
 #
 # Usage:
-#   REPO=/path/to/conanexileslegacy ADMIN_PASSWORD=... SOAK_DURATION_HOURS=72 \\
+#   REPO=/path/to/conan-exiles-legacy-server-docker ADMIN_PASSWORD=... SOAK_DURATION_HOURS=72 \\
 #     ./soak-runbook.sh
 #
 # Never point this at production volumes, and never run it on a host you have
@@ -93,7 +93,7 @@ RUNBOOK_TEMPLATE = """\
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO="${REPO:?Set REPO to a checkout of porkmagus/conanexileslegacy}"
+REPO="${REPO:?Set REPO to a checkout of porkmagus/conan-exiles-legacy-server-docker}"
 ACCEPTANCE="$REPO/docs/development/acceptance"
 COMPOSE=(docker compose -f compose.yml)
 SOAK="${SOAK:-$REPO/tools/soak.py}"

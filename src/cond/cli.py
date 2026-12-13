@@ -119,7 +119,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="conand",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Conan Exiles Legacy container runtime\n\n"
+            "Conan Exiles Legacy Server container runtime\n\n"
             "Everyday operations\n"
             "  status, doctor           Check readiness or diagnose a failure\n"
             "  mods status, mods cache  Inspect the active set or cache storage\n"
@@ -788,7 +788,7 @@ def cmd_config_wizard(args: argparse.Namespace) -> int:
         [
             "services:",
             "  conan:",
-            f"    image: ghcr.io/porkmagus/conanexileslegacy:{__version__}",
+            "    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest",
             "    env_file: [./conan.env]",
             "    ports:",
             f'      - "{settings.game_port}:{settings.game_port}/udp"',

@@ -1,8 +1,8 @@
 # Simplification sprint
 
-The comparison starts at [PR #24](https://github.com/porkmagus/conanexileslegacy/pull/24)
+The comparison starts at [PR #24](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pull/24)
 head `edb81e220f9119fd26886faa83ececa3dae5c977`, with `main` at
-`a336c7539b21dfc2cb34a06beca519ea0b9c2fa3`. Its [hosted CI run](https://github.com/porkmagus/conanexileslegacy/actions/runs/49099186514)
+`a336c7539b21dfc2cb34a06beca519ea0b9c2fa3`. Its [hosted CI run](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49099186514)
 passed. The sprint's tested source and local image context are at
 `b894472ab2366d8e232d449c48b80330d57a129b`. The published tag `1.5.0` and `latest`
 both resolved to `sha256:b6ba50ae7fe1c54b028aad3c45689e145aefc4cb8408920fa29edef2443afafc`.
@@ -113,7 +113,7 @@ independent byte copies.
 | 16 MiB restore, s | 1.374 (1.242–1.546) | 1.276 (0.491–1.542) | Nominal fixture throughput 11.6 → 12.5 MiB/s. Same verification and undo steps. |
 | Local image `docker image inspect .Size`, bytes | 3,750,035,609 | 3,750,039,517 | Clean comparison, +3,908 bytes. The tested dirty worktree build was 3,752,269,213 bytes before excluding host bytecode. |
 | Local build wall time, s | 505.7, cold build | 7.4, warm dependency layers | One of each, different cache states. The dirty context rebuild took 11.5 s with warm layers. These runs do not establish a build-time speedup. |
-| Hosted CI | 5 jobs, 6m14s elapsed, 7m7s summed job time | 5 jobs, 5m9s elapsed, 6m5s summed job time | One baseline and one sprint run. The eliminated work is one repeated settings check and two dispatch-only base pulls. Runner/network variation limits the timing comparison. [Sprint CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49105441170). |
+| Hosted CI | 5 jobs, 6m14s elapsed, 7m7s summed job time | 5 jobs, 5m9s elapsed, 6m5s summed job time | One baseline and one sprint run. The eliminated work is one repeated settings check and two dispatch-only base pulls. Runner/network variation limits the timing comparison. [Sprint CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49105441170). |
 
 Warm unchanged, remove, reorder and re-add issued zero requests. The add-one
 and changed-one cases issued one request each. Local corruption with an intact
@@ -158,7 +158,7 @@ The broad ranges favor keeping the compression and queue defaults.
   recovery, archive validation and redaction, offsite retry and retention,
   private listeners and the lifecycle and release evidence boundaries.
 - The native image IDs and exact-head hosted results are recorded in the
-  [draft PR](https://github.com/porkmagus/conanexileslegacy/pull/25) alongside
+  [draft PR](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pull/25) alongside
   the isolated functional checks. Query readiness does not establish client
   acceptance. A Legacy client was unavailable for this sprint.
 - After PR #24 merges, retarget this draft to `main`, incorporate any new base

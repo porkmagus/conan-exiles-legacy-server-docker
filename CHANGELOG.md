@@ -5,6 +5,12 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Repository and image
+
+- Conan Exiles Legacy Server uses the [renamed repository](https://github.com/porkmagus/conan-exiles-legacy-server-docker)
+  and `ghcr.io/porkmagus/conan-exiles-legacy-server-docker` for future releases.
+  Existing Compose project and storage identifiers are preserved.
+
 ### WineHQ stable runtime
 
 - **Wine is WineHQ stable 11.0** (`wine-stable`/`winehq-stable`

@@ -67,11 +67,11 @@ def test_published_baseline_ignores_candidates_and_latest() -> None:
 
 def test_ci_resolves_the_baseline_instead_of_pinning_a_tag() -> None:
     """A literal here is what made CI scan 1.2.0 after 1.4.0 shipped."""
-    import re
-
+    baseline = _load("published_baseline")
+    assert baseline.DEFAULT_IMAGE == "ghcr.io/porkmagus/conan-exiles-legacy-server-docker"
     text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "tools/published_baseline.py" in text
-    pinned = re.findall(r"conanexileslegacy:\d+\.\d+\.\d+", text)
+    pinned = re.findall(rf"{re.escape(baseline.DEFAULT_IMAGE)}:\d+\.\d+\.\d+", text)
     assert not pinned, f"ci.yml pins a published tag: {pinned}"
 
 
@@ -82,5 +82,6 @@ def test_the_readme_links_to_published_images_and_labels_the_source_version() ->
     assert match is not None
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert f"source_runtime-{match.group(1)}-" in readme, "README badge and code version drifted"
-    assert "github.com/porkmagus/conanexileslegacy/pkgs/container/conanexileslegacy" in readme
+    package = "conan-exiles-legacy-server-docker"
+    assert f"https://github.com/porkmagus/{package}/pkgs/container/{package}" in readme
     assert not re.search(r"/badge/published-\d", readme), "published tags are listed by the registry"

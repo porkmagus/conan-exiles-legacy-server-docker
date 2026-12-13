@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  IMAGE: conanexileslegacy:ci
+  IMAGE: conan-exiles-legacy-server-docker:ci
 
 jobs:
   static:
@@ -185,7 +185,7 @@ jobs:
           # The second tag is what the Compose smoke steps below resolve.
           tags: |
             ${{ env.IMAGE }}
-            conanexileslegacy:local
+            conan-exiles-legacy-server-docker:local
           # The WineHQ debs are ~330 MB of apt work; without a layer cache every
           # run pays for them again.
           cache-from: type=gha
@@ -416,7 +416,7 @@ jobs:
 
       # Compose smoke rides in this job on purpose: it needs the image this job
       # just built, and the old separate job re-ran the same 97 s build from
-      # scratch on a fresh runner. `conanexileslegacy:local` is tagged above, so
+      # scratch on a fresh runner. `conan-exiles-legacy-server-docker:local` is tagged above, so
       # Compose resolves that image and never rebuilds it.
       - name: A missing admin password stops the deployment before anything runs
         run: |

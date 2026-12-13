@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 #
-# Conan Exiles Legacy (UE4) dedicated server, Windows depot through WineHQ
+# Conan Exiles Legacy Server (UE4), Windows depot through WineHQ
 # stable (AMD64, WoW64).
 #
 # Base: Ubuntu 26.04 LTS "Resolute Raccoon", pinned by digest. The digest is the
@@ -103,12 +103,12 @@ ARG CREATED=unknown
 ARG BASE_NAME
 ARG BASE_DIGEST
 
-LABEL org.opencontainers.image.title="Conan Exiles Legacy — Dedicated Server for Docker" \
+LABEL org.opencontainers.image.title="Conan Exiles Legacy Server" \
       org.opencontainers.image.description="Legacy (UE4) Conan Exiles dedicated server under Wine: verified Legacy installs, portable server bundles, reproducible mod locks, configuration profiles, player-aware scheduled restarts, WAL-safe local and encrypted offsite backups, read-only metrics and a real A2S health check." \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.source="https://github.com/porkmagus/conanexileslegacy" \
-      org.opencontainers.image.url="https://github.com/porkmagus/conanexileslegacy" \
-      org.opencontainers.image.documentation="https://github.com/porkmagus/conanexileslegacy#readme" \
+      org.opencontainers.image.source="https://github.com/porkmagus/conan-exiles-legacy-server-docker" \
+      org.opencontainers.image.url="https://github.com/porkmagus/conan-exiles-legacy-server-docker" \
+      org.opencontainers.image.documentation="https://github.com/porkmagus/conan-exiles-legacy-server-docker#readme" \
       org.opencontainers.image.base.name="docker.io/library/${BASE_NAME}" \
       org.opencontainers.image.base.digest="${BASE_DIGEST}" \
       org.opencontainers.image.vendor="Porkmagus" \

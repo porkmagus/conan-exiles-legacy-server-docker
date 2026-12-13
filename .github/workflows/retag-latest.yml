@@ -28,12 +28,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/porkmagus/conanexileslegacy
+  IMAGE: ghcr.io/porkmagus/conan-exiles-legacy-server-docker
 
 jobs:
   retag:
     name: Point latest at the accepted digest
-    if: github.repository == 'porkmagus/conanexileslegacy' && github.ref == 'refs/heads/main' && inputs.confirm == 'retag'
+    if: github.repository == 'porkmagus/conan-exiles-legacy-server-docker' && github.ref == 'refs/heads/main' && inputs.confirm == 'retag'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release

@@ -25,6 +25,9 @@ printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> .env
 
 pass=0
 fail=0
+image=ghcr.io/porkmagus/conan-exiles-legacy-server-docker
+digest="sha256:$(printf '%064d' 0)"
+acceptance_image="CONAND_ACCEPTANCE_IMAGE=$image@$digest"
 
 ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL %s\n' "$1"; fail=$((fail + 1)); }
@@ -93,6 +96,7 @@ for target, directory in (("/conanexiles", "server-files"), ("/wine", "wine"), (
     # omit the default from rendered JSON. An explicit false still fails.
     assert mount.get("bind", {}).get("create_host_path", True) is True, mount
 assert not config.get("volumes"), config.get("volumes")
+assert config["name"] == "conanexileslegacy", config["name"]
 assert "MOD_IDS" not in config["services"]["conan"]["environment"]
 # The optional env_file must not make .env mandatory.
 assert all(not e.get("required", True) for e in config["services"]["conan"].get("env_file", [])), config["services"]["conan"].get("env_file")
@@ -278,9 +282,11 @@ for profile in dedicated shared constrained; do
         env -u ADMIN_PASSWORD docker compose -f "examples/resource-profiles/$profile.yml" config --quiet
 done
 expect_ok "docs/development/acceptance/compose.yml" \
-    env ADMIN_PASSWORD=compose-check-password docker compose -f docs/development/acceptance/compose.yml config --quiet
+    env ADMIN_PASSWORD=compose-check-password "$acceptance_image" docker compose -f docs/development/acceptance/compose.yml config --quiet
 expect_fail "acceptance compose refuses to render without a password" \
-    env -u ADMIN_PASSWORD docker compose -f docs/development/acceptance/compose.yml config --quiet
+    env -u ADMIN_PASSWORD "$acceptance_image" docker compose -f docs/development/acceptance/compose.yml config --quiet
+expect_fail "acceptance compose requires an explicit image" \
+    env -u CONAND_ACCEPTANCE_IMAGE ADMIN_PASSWORD=compose-check-password docker compose -f docs/development/acceptance/compose.yml config --quiet
 for dir in examples/bind-mount examples/modded examples/multi-instance \
     examples/s3-offsite examples/metrics; do
     # Deterministic env: base defaults, then the example's own values, then a
@@ -302,6 +308,7 @@ expect_ok "examples/resource-limits overlay" \
 # ---- inspect the effective control-plane exposure -------------------------
 private=1
 for file in docker-compose.yml deploy/portainer/stack.yml deploy/portainer/stack.build.yml \
+    docs/development/acceptance/compose.yml \
     examples/bind-mount/docker-compose.yml examples/modded/docker-compose.yml \
     examples/multi-instance/docker-compose.yml examples/s3-offsite/docker-compose.yml \
     examples/metrics/docker-compose.yml examples/resource-profiles/constrained.yml \
@@ -310,8 +317,8 @@ for file in docker-compose.yml deploy/portainer/stack.yml deploy/portainer/stack
     if [[ -f "$(dirname "$file")/.env" && "$(dirname "$file")" != "." ]]; then
         environment="$(dirname "$file")/.env"
     fi
-    if ! ADMIN_PASSWORD=compose-check-password docker compose --env-file "$environment" -f "$file" \
-        config --format json >"$scratch/services.json" || ! python3 - "$scratch/services.json" <<'PY_CHECK'
+    if ! env ADMIN_PASSWORD=compose-check-password "$acceptance_image" docker compose --env-file "$environment" -f "$file" \
+        config --format json >"$scratch/services.json" || ! python3 - "$scratch/services.json" "$image" "$file" <<'PY_CHECK'
 import json
 import sys
 
@@ -319,10 +326,16 @@ with open(sys.argv[1], encoding="utf-8") as handle:
     services = json.load(handle)["services"]
 
 for service in services.values():
-    if "conanexileslegacy" not in service.get("image", "") and not any(
-        mount["target"] == "/conanexiles" for mount in service.get("volumes", [])
-    ):
+    if not any(mount["target"] == "/conanexiles" for mount in service.get("volumes", [])):
         continue
+    canonical, template = sys.argv[2:]
+    reference = service["image"]
+    if "build" in service:
+        assert reference == canonical.rsplit("/", 1)[1] + ":local", reference
+    elif template == "docs/development/acceptance/compose.yml":
+        assert reference == canonical + "@sha256:" + "0" * 64, reference
+    else:
+        assert reference == canonical + ":latest", reference
     env = service.get("environment", {})
     control_ports = {int(env.get("RCON_PORT", 25575)), int(env.get("METRICS_PORT", 9109))}
     assert service.get("network_mode") != "host", "host networking bypasses port privacy"
@@ -331,13 +344,13 @@ for service in services.values():
 PY_CHECK
     then
         private=0
-        printf '     %s has an invalid resolved RCON or metrics binding\n' "$file"
+        printf '     %s has an invalid image reference or control-plane binding\n' "$file"
     fi
 done
 if [ "$private" = 1 ]; then
-    ok "shipped Compose templates keep game RCON and metrics unpublished"
+    ok "shipped Compose templates use canonical image names and keep game RCON and metrics unpublished"
 else
-    bad "a shipped Compose template exposes a private game listener"
+    bad "a shipped Compose template uses an unexpected image or exposes a private game listener"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

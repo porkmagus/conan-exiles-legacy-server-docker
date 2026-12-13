@@ -1,7 +1,7 @@
 # Disposable acceptance stack
 
 A throwaway stack for the gates that need a real host and a real client: fresh
-install, v1.2 world upgrade, modded join and RCON. It uses its own
+install, world upgrade, modded join and RCON. It uses its own
 project name, its own volumes and non-default ports, so it can run beside a real
 server without touching it.
 
@@ -13,14 +13,16 @@ not been authorised to disrupt.
 - Linux `linux/amd64` with Docker Engine 24+ and Compose v2+.
 - ~25 GB free disk, three free UDP ports: `7877/udp`, `7878/udp`, `27115/udp`.
 - A Legacy (UE4) client. Enhanced clients cannot join.
-- For the upgrade test: a **copy** of a real v1.2 world, config and Wine prefix.
+- For the upgrade test: a **copy** of an existing world, config and Wine prefix.
 
 ## Start
+
+Use the exact digest recorded by the candidate workflow.
 
 ```sh
 cd docs/development/acceptance
 export ADMIN_PASSWORD='acceptance-password-1'
-export CONAND_ACCEPTANCE_IMAGE=ghcr.io/porkmagus/conanexileslegacy:1.3.0-rc.1
+export CONAND_ACCEPTANCE_IMAGE='ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>'
 
 docker compose -f compose.yml up -d
 docker compose -f compose.yml logs -f conan
@@ -39,27 +41,7 @@ running container states the base digest it was built from.
 Connect a Legacy client to `Direct Connect` → `<host-ip>:7877`. Create a
 character, disconnect, reconnect as the same character.
 
-## Compare against the published v1.2
-
-Run the same stack twice, one image at a time, and keep the numbers:
-
-```sh
-# baseline
-CONAND_ACCEPTANCE_LABEL=v1.2 CONAND_ACCEPTANCE_IMAGE=ghcr.io/porkmagus/conanexileslegacy:1.2.0 \
-  docker compose -f compose.yml up -d
-# ... measure, then
-docker compose -f compose.yml down          # NOT -v
-
-# candidate
-CONAND_ACCEPTANCE_LABEL=v1.3 CONAND_ACCEPTANCE_IMAGE=ghcr.io/porkmagus/conanexileslegacy:1.3.0-rc.1 \
-  docker compose -f compose.yml up -d
-```
-
-Clean volumes between runs (`down -v`) unless you are testing an upgrade; see
-below. Record for each: cold install minutes, `state: ready` time, idle RSS and
-CPU after ten minutes, and image digest.
-
-## Upgrade a real v1.2 world
+## Upgrade an existing world
 
 Stop the source stack first. Copy the volume into the acceptance project:
 

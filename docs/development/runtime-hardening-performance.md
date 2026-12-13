@@ -87,7 +87,7 @@ Its runtime inventory reports Ubuntu 26.04.1, Python 3.14.4 and Ubuntu Wine
 layer bytes** for 1.4.0 and **990,431,293** for 1.5.0, each with 12 layers.
 These totals exclude manifests and attestations. The draft CI candidate is
 a local CI image, so a comparable compressed registry value was unavailable.
-[Hosted inventory](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090674668).
+[Hosted inventory](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49090674668).
 
 ```bash
 docker buildx imagetools inspect ghcr.io/porkmagus/conanexileslegacy:1.5.0

@@ -288,7 +288,7 @@ class S3Store:
             connect_timeout=min(10.0, float(settings.timeout)),
             read_timeout=float(settings.timeout),
             max_pool_connections=4,
-            user_agent_extra=f"conanexileslegacy-conand/{__version__}",
+            user_agent_extra=f"conan-exiles-legacy-server-docker/{__version__}",
         )
         session = boto3.session.Session(region_name=settings.region, **self._credentials())
         verify: Any = settings.ca_bundle or True

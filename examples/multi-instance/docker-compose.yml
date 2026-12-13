@@ -13,7 +13,7 @@ name: conanexileslegacy-two
 
 services:
   server-a:
-    image: ghcr.io/porkmagus/conanexileslegacy:latest
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     platform: linux/amd64
     init: true
     restart: unless-stopped
@@ -36,7 +36,7 @@ services:
       - server_a_backups:/backups
 
   server-b:
-    image: ghcr.io/porkmagus/conanexileslegacy:latest
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     platform: linux/amd64
     init: true
     restart: unless-stopped

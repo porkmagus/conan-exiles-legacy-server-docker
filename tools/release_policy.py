@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
-REPOSITORY = "porkmagus/conanexileslegacy"
+REPOSITORY = "porkmagus/conan-exiles-legacy-server-docker"
 IMAGE = f"ghcr.io/{REPOSITORY}"
 CANDIDATE = "release-candidate.yml"
 ACCEPTANCE = "release-acceptance.yml"

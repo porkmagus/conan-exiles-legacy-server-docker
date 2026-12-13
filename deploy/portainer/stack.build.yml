@@ -1,9 +1,9 @@
-# Conan Exiles Legacy — Portainer build-from-repository stack.
+# Conan Exiles Legacy Server — Portainer build-from-repository stack.
 #
 # For anyone who wants to build their own image or test a branch. In Portainer:
 # Stacks -> Add stack -> Repository.
 #
-#   Repository URL : https://github.com/porkmagus/conanexileslegacy
+#   Repository URL : https://github.com/porkmagus/conan-exiles-legacy-server-docker
 #   Reference      : refs/heads/main
 #   Compose path   : deploy/portainer/stack.build.yml
 #
@@ -14,7 +14,7 @@
 # and range; any of them can be added to `environment:` below unchanged.
 services:
   conan:
-    image: conanexileslegacy:local
+    image: conan-exiles-legacy-server-docker:local
     build:
       context: ../../src
     platform: linux/amd64

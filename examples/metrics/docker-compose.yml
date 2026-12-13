@@ -1,4 +1,4 @@
-# Conan Exiles Legacy + a private Prometheus scrape.
+# Conan Exiles Legacy Server with a private Prometheus scrape.
 #
 # Optional example. The game container publishes no metrics port on the host:
 # Prometheus reaches `conan:9109` over a dedicated Docker network. The game
@@ -8,7 +8,7 @@ name: conanexileslegacy
 
 services:
   conan:
-    image: ghcr.io/porkmagus/conanexileslegacy:latest
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     platform: linux/amd64
     init: true
     restart: unless-stopped

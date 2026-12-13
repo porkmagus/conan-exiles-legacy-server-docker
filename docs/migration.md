@@ -93,8 +93,7 @@ the configured name.
 1. `docker compose stop conan` and confirm the world save.
 2. Move the updated prefix aside and put the copy back:
    `mv wine wine-winehq && cp -a wine-before-winehq wine`.
-3. Set `image:` to the digest you noted, e.g.
-   `ghcr.io/porkmagus/conanexileslegacy@sha256:<previous digest>`.
+3. Restore the exact `image:` reference recorded before upgrading.
 4. `docker compose up -d`.
 
 The world database is the game's and works with either image. Do not point the
@@ -102,22 +101,16 @@ older image at the prefix WineHQ updated; use the copy. If you have no copy,
 move `./wine` aside and let the older image create a fresh prefix (it is
 recreated automatically when missing; nothing in it is world data).
 
-## 2026-12 rename: repository, branch, image and volumes
+## Current repository and image
 
-The project left the fork and became `porkmagus/conanexileslegacy` on `main`. If
-you deployed from an earlier checkout:
+The [canonical repository](https://github.com/porkmagus/conan-exiles-legacy-server-docker)
+uses `main` and publishes to `ghcr.io/porkmagus/conan-exiles-legacy-server-docker`.
+For a registry deployment, update only the image reference once a release is
+available in this package. Keep your existing Compose project, service and mounts.
 
-| Before | Now |
-| --- | --- |
-| repo `porkmagus/docker-conanexileslegacy` | `porkmagus/conanexileslegacy` (the old URL redirects) |
-| branch `master` | `main` |
-| image `conanexileslegacy:local` (built) | `ghcr.io/porkmagus/conanexileslegacy` (published) or the build overlay |
-| root compose built locally | root compose pulls the image; `docker-compose.build.yml` builds |
-| Portainer example at `examples/portainer/stack.yml` | `deploy/portainer/stack.yml` (same stack, no `env_file`) |
-| Portainer example volumes `conan_data` / `conan_wine` / `conan_backups` | `legacy_data` / `legacy_wine` / `legacy_backups` |
+## Earlier Portainer named-volume layouts
 
-**Volumes are the only part that can bite you.** At the time of that rename,
-the canonical Compose file pinned `name: conanexileslegacy` and used named
+Earlier versions of the canonical Compose file pinned `name: conanexileslegacy` and used named
 volumes, yielding `conanexileslegacy_legacy_*`. The earlier Portainer example
 used `conan_*` names prefixed with the stack name instead. The following
 historical instructions assume a named-volume deployment.
@@ -183,7 +176,7 @@ What this project expects:
 ```yaml
 services:
   conan:
-    image: ghcr.io/porkmagus/conanexileslegacy:1.0.0
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     volumes:
       - old_conan_data:/conanexiles
       - old_wine:/wine

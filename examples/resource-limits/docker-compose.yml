@@ -1,4 +1,4 @@
-# Conan Exiles Legacy with explicit container resource limits.
+# Conan Exiles Legacy Server with explicit container resource limits.
 #
 # Optional example. The defaults are unchanged; this file only shows how to cap
 # CPU, memory, swap and file descriptors for the single game container. Values

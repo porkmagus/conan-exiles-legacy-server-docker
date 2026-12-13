@@ -6,9 +6,9 @@ The clean starting tree was `7ac5d53200a7a207b97a7ee1a501b843cf0d8105`.
 PR #23 was open at `76b420bd39ad66996774d14f5d406d46d0d57586`. Its CI passed.
 The owner authorized merging it during the audit. The draft audit branch is
 based on the resulting `a336c7539b21dfc2cb34a06beca519ea0b9c2fa3`; its CI also
-passed. [Original main CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49062850447),
-[PR #23 CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49074744565),
-[post-merge CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49088400744).
+passed. [Original main CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49062850447),
+[PR #23 CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49074744565),
+[post-merge CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49088400744).
 
 GHCR was inspected using its unprefixed SemVer tags. The incident deployment
 reported v1.4.0. The `1.4.0` tag resolved to the OCI index
@@ -20,8 +20,8 @@ The already published `1.5.0` and `latest` both resolved to
 with Linux/amd64 manifest
 `sha256:257abdac85bdd2958a17e72635a3ff4db3ea59de1909c067ca007ba1d2c30840`.
 The recorded promotion moved `1.5.0-rc.1` to `1.5.0` and `latest` at the
-same digest before the audit. [Candidate run](https://github.com/porkmagus/conanexileslegacy/actions/runs/49064693012),
-[promotion run](https://github.com/porkmagus/conanexileslegacy/actions/runs/49065678125).
+same digest before the audit. [Candidate run](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49064693012),
+[promotion run](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49065678125).
 
 Local host was Apple M4, Darwin 27.2.0 ARM64, APFS SSD. Python 3.14.11 with the
 hash-pinned runtime requirements, pytest 9.2.0, xdist 3.9.0, age and ShellCheck
@@ -62,10 +62,10 @@ References here name the current functions to make changes easy to locate.
 | CR-05 P1 | Missing-package attribution could lose nearby dependent paths or imply implicit ownership. | Attribute paths and bounded namespace evidence. Verified Workshop IDs require evidence beyond a UE4 namespace. | Fixed for the tested UE4 record formats. Bounded structured evidence keeps distinct missing and dependent paths, multiple namespaces, and unknowns. Any incomplete or ambiguous attribution remains unassigned. |
 | HL-01 P1 | Any A2S reply could satisfy ready, and challenge and response used separate UDP sockets. | Accept the effective server name when known, expose query reachability separately, and keep challenge exchange on the same socket and attempt budget. | Fixed in `daemon._health_check`, `config.Configurator._effective`, `a2s.query`. Loopback tests cover mismatch and source-port continuity. Real query and gameplay acceptance remain pending. |
 | LC-01 P2 | Broken output stream could stop the child log pump. Wildcard wait could steal another subprocess's result in Init-enabled Compose. | Bound retained/read log chunks, keep the alternate file sink and child drain on broken pipe, leave reparented children to the container init. | Fixed in `log.Logger._write`, `daemon.Child._pump`, and `_reap_orphans` when non-PID1. The follow-up adds a bounded asynchronous sink and a descendant-held pipe test. Init remains the supported default. |
-| LC-02 P1 | Resume after brake reset could publish the request ID before its final outcome. The Linux unit job observed the race during game launch. | Record the request acknowledgement after launch preparation, and let the CLI finish only when the matching outcome is available. | Fixed with a regression inspecting an intermediate status publication. [First draft CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090444753). |
+| LC-02 P1 | Resume after brake reset could publish the request ID before its final outcome. The Linux unit job observed the race during game launch. | Record the request acknowledgement after launch preparation, and let the CLI finish only when the matching outcome is available. | Fixed with a regression inspecting an intermediate status publication. [First draft CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49090444753). |
 | DATA-03 P1 | Raw SQLite import omitted committed WAL contents. | Snapshot committed state using the SQLite backup API. | Fixed. The regression imports a committed row still held in the source WAL. See [independent ledger](audit-runtime-review.md). |
 | DATA-04 P1 | Same-second retention with keep=1 could prune the archive just published. | Protect the successful archive and resolve same-second ordering. | Fixed. The regression verifies both the returned archive and checksum sidecar. See [independent ledger](audit-runtime-review.md). |
-| CI-02 P2 | The Python dependency advisory invoked `python -m pip-audit`, an invalid module name, so the advisory silently failed under `continue-on-error`. | Invoke the actual `pip_audit` module and keep the advisory policy. | Fixed. `python -m pip_audit -r src/requirements.txt` completed locally and reported no known vulnerabilities. [Hosted log exposing the misconfiguration](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090674668). |
+| CI-02 P2 | The Python dependency advisory invoked `python -m pip-audit`, an invalid module name, so the advisory silently failed under `continue-on-error`. | Invoke the actual `pip_audit` module and keep the advisory policy. | Fixed. `python -m pip_audit -r src/requirements.txt` completed locally and reported no known vulnerabilities. [Hosted log exposing the misconfiguration](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49090674668). |
 | DEP-04 P3 | Compose 5.8.1 omits the default `create_host_path` value from rendered bind mounts. | Check effective host-directory creation, mount type and path, including rejection of explicit false. | Fixed. `tools/check_compose.sh` 25/25. [Compose specification](https://compose-spec.github.io/compose-spec/spec.html#long-syntax-5). |
 
 The [independent ledger](audit-runtime-review.md) describes the original

@@ -9,8 +9,8 @@ unverified, mark it instead.
 **Image**
 
 ```
-ghcr.io/porkmagus/conanexileslegacy:X.Y.Z
-ghcr.io/porkmagus/conanexileslegacy@sha256:<digest>
+ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z
+ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>
 ```
 
 `latest` points at the same digest. The image's OCI `version` label reads

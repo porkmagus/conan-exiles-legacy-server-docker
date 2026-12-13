@@ -52,7 +52,7 @@ MAX_RETRY_AFTER = 30.0
 CACHE_SCHEMA = 1
 COLLECTION_APP_ID = 766  # Steam creates Workshop collections inside this app.
 
-USER_AGENT = "conanexileslegacy-conand/1.1 (+https://github.com/porkmagus/conanexileslegacy)"
+USER_AGENT = "conan-exiles-legacy-server-docker/1.1 (+https://github.com/porkmagus/conan-exiles-legacy-server-docker)"
 
 STATUS_OK = "ok"
 STATUS_DUPLICATE = "duplicate"

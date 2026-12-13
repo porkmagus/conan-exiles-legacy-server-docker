@@ -13,8 +13,8 @@ It reads three independent views:
 Everything is emitted as one JSON document plus a markdown summary. Run it on the
 same host for every image being compared, with the same Docker and BuildKit.
 
-    tools/image_inventory.py --image conanexileslegacy:ci --json-out candidate.json
-    tools/image_inventory.py --image conanexileslegacy:ci-control --label control
+    tools/image_inventory.py --image conan-exiles-legacy-server-docker:ci --json-out candidate.json
+    tools/image_inventory.py --image conan-exiles-legacy-server-docker:ci-control --label control
 """
 
 from __future__ import annotations

@@ -16,12 +16,18 @@ import sys
 from pathlib import Path
 
 import yaml
+from release_policy import IMAGE, REPOSITORY
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
 
-PACKAGE_WRITERS = {"release-candidate.yml", "promote.yml", "retag-latest.yml"}
-RELEASE_WORKFLOWS = PACKAGE_WRITERS | {"release-acceptance.yml"}
+RELEASE_DISPATCHES = {
+    "release-candidate.yml": "build",
+    "release-acceptance.yml": "accept",
+    "promote.yml": "promote",
+    "retag-latest.yml": "retag",
+}
+PACKAGE_WRITERS = RELEASE_DISPATCHES.keys() - {"release-acceptance.yml"}
 
 
 def steps_of(workflow: dict) -> list[tuple[str, dict]]:
@@ -48,8 +54,11 @@ def main() -> int:
             continue
 
         triggers = workflow.get("on") or workflow.get(True) or {}
-        if name in RELEASE_WORKFLOWS and set(triggers) != {"workflow_dispatch"}:
-            errors.append(f"{name}: release workflows must be manual")
+        if name in RELEASE_DISPATCHES:
+            if set(triggers) != {"workflow_dispatch"}:
+                errors.append(f"{name}: release workflows must be manual")
+            if workflow.get("env", {}).get("IMAGE") != IMAGE:
+                errors.append(f"{name}: release workflow must use {IMAGE}")
         if name in PACKAGE_WRITERS and workflow.get("concurrency") != {
             "group": "image-publish", "cancel-in-progress": False,
         }:
@@ -79,22 +88,24 @@ def main() -> int:
             )
             if writes and (name not in PACKAGE_WRITERS or writes != ["packages"]):
                 errors.append(f"{name}/{job_name}: write permissions in a non-release workflow: {writes}")
-            if job.get("uses") and name in RELEASE_WORKFLOWS:
+            if job.get("uses") and name in RELEASE_DISPATCHES:
                 errors.append(f"{name}/{job_name}: external reusable workflow in a release path")
             if name == "release-acceptance.yml" or job_permissions.get("packages") == "write":
                 environment = job.get("environment")
                 environment_name = environment.get("name") if isinstance(environment, dict) else environment
                 if environment_name != "release":
                     errors.append(f"{name}/{job_name}: missing the release environment gate")
-            if (
-                name in RELEASE_WORKFLOWS and not job.get("needs")
-                and "github.ref == 'refs/heads/main'" not in job.get("if", "")
-            ):
-                errors.append(f"{name}/{job_name}: release job must be restricted to main")
+            if name in RELEASE_DISPATCHES and not job.get("needs"):
+                condition = (
+                    f"github.repository == '{REPOSITORY}' && github.ref == 'refs/heads/main' "
+                    f"&& inputs.confirm == '{RELEASE_DISPATCHES[name]}'"
+                )
+                if job.get("if") != condition:
+                    errors.append(f"{name}/{job_name}: release job must require the canonical repository, main and confirmation")
 
         for step_name, step in steps_of(workflow):
             action = step.get("uses")
-            if name in RELEASE_WORKFLOWS and action and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", action):
+            if name in RELEASE_DISPATCHES and action and not re.fullmatch(r"[^@]+@[0-9a-f]{40}", action):
                 errors.append(f"{name}/{step_name}: release action must use a full commit SHA")
             script = step.get("run")
             if not isinstance(script, str):

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-labelledby="title desc">
-  <title id="title">Conan Exiles Legacy — dedicated server for Docker</title>
+  <title id="title">Conan Exiles Legacy Server for Docker</title>
   <desc id="desc">Social preview: bronze LEGACY wordmark, fortress emblem and a dark desert fortress silhouette.</desc>
     <defs>
     <radialGradient id="bg" cx="52%" cy="38%" r="78%">

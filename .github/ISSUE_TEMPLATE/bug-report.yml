@@ -18,7 +18,7 @@ body:
     attributes:
       label: Image version or digest
       description: The tag you run, or the digest from `docker image inspect`.
-      placeholder: "ghcr.io/porkmagus/conanexileslegacy:1.0.0-rc.1"
+      placeholder: "ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z"
     validations:
       required: true
   - type: dropdown

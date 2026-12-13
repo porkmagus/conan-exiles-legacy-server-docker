@@ -3,12 +3,12 @@
 The starting draft was `78afb199e630f3a32a6d0585a871513f578f8abc` on
 `audit/legacy-runtime-hardening`. Its base was
 `a336c7539b21dfc2cb34a06beca519ea0b9c2fa3`, the merged explicit-empty-selection
-change. [Baseline hosted CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49091555572).
+change. [Baseline hosted CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49091555572).
 
 The published comparison is 1.5.0 at
 `sha256:b6ba50ae7fe1c54b028aad3c45689e145aefc4cb8408920fa29edef2443afafc`.
 The proposed next version is 1.6.0. This revision applies to the draft only.
-Follow the [pull request checks](https://github.com/porkmagus/conanexileslegacy/pull/24/checks)
+Follow the [pull request checks](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pull/24/checks)
 for exact-head hosted results.
 
 ## Review map
@@ -114,11 +114,11 @@ establish character creation, world saving, rejoin or mod-pack compatibility.
   migration and an environment issue in example Compose resolution. The
   drill now shares restore's bounded scanner, and Compose verification uses
   an isolated template tree with explicit example fixtures.
-  [First remediation CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49097657567).
+  [First remediation CI](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49097657567).
 - The subsequent hosted run passed static checks, unit tests, real S3,
   promotion dry-run, Linux AMD64 build and smoke, and the advisory scan.
   Follow the PR's exact-head run for the archive metadata and named-volume
-  follow-ups. [Hosted validation at `6b0e530`](https://github.com/porkmagus/conanexileslegacy/actions/runs/49098034019).
+  follow-ups. [Hosted validation at `6b0e530`](https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/runs/49098034019).
 
 ### Bounded native checks
 

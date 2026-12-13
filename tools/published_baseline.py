@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 
 REGISTRY = "ghcr.io"
-DEFAULT_IMAGE = "ghcr.io/porkmagus/conanexileslegacy"
+DEFAULT_IMAGE = "ghcr.io/porkmagus/conan-exiles-legacy-server-docker"
 SEMVER_RE = re.compile(r"^(\d{1,4})\.(\d{1,4})\.(\d{1,4})$")
 TIMEOUT = 15.0
 
