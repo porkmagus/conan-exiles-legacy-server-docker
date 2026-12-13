@@ -120,12 +120,7 @@ jobs:
           docker buildx imagetools inspect "$reference" \
             --format '{"provenance":{{json .Provenance.SLSA}},"sbom":{{json .SBOM.SPDX}}}' | \
             python3 tools/release_policy.py verify-build-metadata
-          python3 tools/check_image_cli.py "$reference"
-          tests/integration/entrypoint-ownership.sh "$reference"
-          docker run --rm --platform linux/amd64 --entrypoint bash \
-            -v "$PWD/tests:/tests:ro" "$reference" /tests/integration/run.sh
-          docker run --rm --platform linux/amd64 --entrypoint bash \
-            -v "$PWD/tools:/tools:ro" "$reference" /tools/wine_prefix_smoke.sh
+          tools/smoke.sh "$reference"
       - name: Scan the tested digest (findings advisory)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:

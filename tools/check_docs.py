@@ -6,15 +6,12 @@ CI catches drift between the landing page, the deployment files and the code.
 
 Checks
 ------
-1. Every relative Markdown link and image in README.md, docs/** and assets/**
+1. Every relative Markdown link and image in README.md, CONTRIBUTING.md, SECURITY.md, docs/** and assets/**
    resolves.
 2. Every ``#fragment`` link resolves to a heading in its target document.
 3. The README links to the shipped Compose and Portainer stacks.
-4. Old repository and package references are limited to historical evidence
-   and a release authorization regression fixture.
-5. Every variable in ``.env.example`` is one the runtime or the entrypoint
-   actually reads.
-6. SVG artwork parses, has a viewBox and accessible text, references no external
+4. Old repository and package references are limited to historical documents.
+5. SVG artwork parses, has a viewBox and accessible text, references no external
    resource and contains no script; the social preview is exactly 1280x640.
 """
 
@@ -31,34 +28,16 @@ ROOT = Path(__file__).resolve().parents[1]
 README = ROOT / "README.md"
 ASSETS = ROOT / "assets"
 PORTAINER = ROOT / "deploy" / "portainer" / "stack.yml"
-ENV_EXAMPLE = ROOT / ".env.example"
-ENVCFG = ROOT / "src" / "cond" / "envcfg.py"
 
-# Historical artifacts, repository names and literal commands as recorded.
-HISTORICAL = {
-    "CHANGELOG.md",
-    "UPSTREAM.md",
-    "docs/development/acceptance-server3.md",
-    "docs/development/audit-runtime-review.md",
-    "docs/development/launch-readiness.md",
-    "docs/development/progress.md",
-    "docs/development/runtime-hardening-performance.md",
-    "docs/development/speed-stability-evidence.md",
-    "docs/development/v1.1-evidence.md",
-    "docs/development/v1.1-release-handoff.md",
-    "docs/development/v1.2-release-handoff.md",
-    "docs/development/v1.3-release-handoff.md",
-    "docs/development/winehq-runtime.md",
-}
-
-IDENTITY_TESTS = {"tools/check_docs.py", "tests/unit/test_release_policy.py"}
+# Files that name the repository as it was called then.
+HISTORICAL = {"CHANGELOG.md", "UPSTREAM.md", "docs/development/winehq-runtime.md"}
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 EXTERNAL = ("http://", "https://", "mailto:", "#")
 
 
 def markdown_files() -> list[Path]:
-    files = [README, ASSETS / "README.md"]
+    files = [README, ROOT / "CONTRIBUTING.md", ROOT / "SECURITY.md", ASSETS / "README.md"]
     files.extend(sorted((ROOT / "docs").rglob("*.md")))
     return [path for path in files if path.is_file()]
 
@@ -198,62 +177,12 @@ def check_identity(errors: list[str]) -> None:
         }:
             continue
         relative = path.relative_to(ROOT).as_posix()
-        if relative in HISTORICAL or relative in IDENTITY_TESTS:
+        if relative in HISTORICAL or relative == "tools/check_docs.py":
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for pattern, label in patterns:
             if pattern.search(text):
                 errors.append(f"{relative}: stale {label}")
-
-
-def known_variables() -> set[str]:
-    source = ENVCFG.read_text(encoding="utf-8")
-    known = set(
-        re.findall(
-            r'reader\.(?:integer|number|text|password|flag|optional_flag|optional_integer)\(\s*"([A-Z0-9_]+)"',
-            source,
-        )
-    )
-    known |= {
-        "MOD_IDS",
-        "MOD_COLLECTION_ID",
-        "CONANEXILES_INSTANCENAME",
-        "SKIP_OWNERSHIP_FIX",
-        "CONAND_ROOT",
-        "CONAND_WINE",
-        "CONAND_BACKUPS",
-        "CONAND_RUN",
-        "CONAND_STEAMCMD_BIN",
-        "CONAND_WINE_BIN",
-        "CONAND_XVFB_BIN",
-        "COMPOSE_PROJECT_NAME",
-        "CONAND_VERSION",
-        "CONAND_REVISION",
-        "CONAND_CREATED",
-        "PINGER_PORT",
-        # Read through a raw membership check or the AWS provider chain.
-        "BACKUP_REMOTE_QUEUE_REASONS",
-        "AWS_ACCESS_KEY_ID",
-        "AWS_SECRET_ACCESS_KEY",
-        "AWS_SESSION_TOKEN",
-        "AWS_PROFILE",
-        "AWS_SHARED_CREDENTIALS_FILE",
-        "AWS_WEB_IDENTITY_TOKEN_FILE",
-        "AWS_ROLE_ARN",
-        "CONAND_AGE_BIN",
-    }
-    return known
-
-
-def check_env_example(errors: list[str]) -> None:
-    known = known_variables()
-    for number, line in enumerate(ENV_EXAMPLE.read_text(encoding="utf-8").splitlines(), start=1):
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#") or "=" not in stripped:
-            continue
-        name = stripped.split("=", 1)[0].strip()
-        if name and name not in known:
-            errors.append(f".env.example:{number}: {name} is not read by the runtime")
 
 
 def main() -> int:
@@ -262,7 +191,6 @@ def main() -> int:
     check_anchors(errors)
     check_deployment_links(errors)
     check_identity(errors)
-    check_env_example(errors)
     check_assets(errors)
     if errors:
         print("documentation checks failed:", file=sys.stderr)

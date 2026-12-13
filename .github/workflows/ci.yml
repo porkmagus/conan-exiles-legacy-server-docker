@@ -1,12 +1,6 @@
 name: CI
 
 on:
-  # A branch that has a pull request is already covered by `pull_request`; the
-  # `push` trigger here exists for the post-merge guarantee on `main` and for a
-  # branch pushed with no PR yet. Keeping both unrestricted ran every job twice
-  # for the same tree -- 14 runners for one commit -- and the two runs could not
-  # even cancel each other, because the concurrency group is per-ref
-  # (`refs/heads/x` vs `refs/pull/N/merge`).
   push:
     branches: [main]
   pull_request:
@@ -29,152 +23,52 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v6
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-
       - name: Install linters
         run: python -m pip install --disable-pip-version-check ruff pyyaml
-
       - name: Ruff
-        run: ruff check src tests tools
-
-      - name: Python compiles
-        run: python -m compileall -q src/cond
-
-      - name: Shell syntax (each script on its own)
+        run: ruff check src tests tools tests/fakes/curl tests/fakes/steamcmd.sh tests/fakes/wine
+      - name: Shell syntax and ShellCheck
         run: |
           set -euo pipefail
-          while IFS= read -r script; do
-            bash -n "$script"
-            echo "ok $script"
-          done < <(find src tests tools -name '*.sh' -type f | sort)
-
-      - name: ShellCheck
-        run: |
-          set -euo pipefail
-          # GitHub's Ubuntu image ships shellcheck. Only reach for apt when it is
-          # absent: an `apt-get update` on the runner also touches third-party
-          # repositories (for example packages.microsoft.com) whose outages have
-          # nothing to do with this project.
-          if ! command -v shellcheck >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq shellcheck
-          fi
           shellcheck --version
-          while IFS= read -r script; do
+          for script in src/runtime/conan src/runtime/*.sh tools/*.sh tests/fakes/wineserver; do
+            bash -n "$script"
             shellcheck --severity=warning "$script"
-          done < <(find src tests tools -name '*.sh' -type f | sort)
-
-      - name: Compose files are valid
-        run: ./tools/check_compose.sh
-
+          done
+      - name: Compose files, settings and documentation agree
+        run: python3 tools/check_compose.py
       - name: Documentation links and identity
         run: python3 tools/check_docs.py
-
       - name: Workflow structure
         run: python3 tools/check_workflows.py
-
+      - name: Release policy
+        run: python3 -m unittest discover -v -s tools -p 'test_*.py'
       - name: Base reference and OCI labels agree
         run: python3 tools/check_base_labels.py src/Dockerfile
-
-      - name: Python dependency audit (advisory)
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check pip-audit
-          python -m pip_audit -r src/requirements.txt
-
-      - name: Tracked runtime password and build-output heuristics
+      - name: No secrets or build output in Git
         run: python3 tools/check_tracked_files.py
-
-  unit:
-    # One interpreter, on purpose: the container ships Python 3.14 (a root-owned
-    # venv on the 26.04 base) and nothing has run 3.12 for a while. A second leg
-    # that no image contains is a slow gate, not a safety net.
-    name: Unit tests (Python 3.14)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-
-      - name: Install test dependencies
-        run: |
-          set -euo pipefail
-          # Same rule as ShellCheck below: only touch apt when the tool is
-          # actually missing, so a third-party repository's outage cannot fail
-          # the gate.
-          if ! command -v age >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq age
-          fi
-          python -m pip install --disable-pip-version-check pytest pytest-xdist
-          python -m pip install --disable-pip-version-check --require-hashes -r src/requirements.txt
-
-      - name: Record the interpreter and dependency versions
-        run: |
-          set -euo pipefail
-          {
-            python -VV
-            python -c "import sys; print('prefix', sys.prefix)"
-            python -m pip freeze | sort
-          } | tee "python-3.14.txt"
-
-      - name: Run tests
-        # The suite is wall-clock-bound (real daemon restarts, real signal
-        # timing) and wildly uneven per test, so it goes to workers with
-        # `worksteal` rather than a fixed split: ~120 s serial measures ~41 s
-        # on four workers. Every test owns its own `tmp_path` and binds an
-        # ephemeral port, so nothing is shared between workers.
-        run: python -m pytest -q -n auto --dist worksteal
-
-      - name: Upload the interpreter report
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: python-3.14
-          path: python-3.14.txt
-          retention-days: 90
-
-  remote-s3:
-    name: Remote backups against a real S3 service (Python 3.14)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
-
-      - name: Install dependencies
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check pytest
-          python -m pip install --disable-pip-version-check --require-hashes -r src/requirements.txt
-
-      - name: Run the offsite drill against a pinned local S3 service
-        run: tests/integration/remote/run.sh
 
   image:
     name: Build linux/amd64 image and run container tests
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    needs: [static, unit]
     permissions:
       contents: read
       security-events: write
     steps:
       - uses: actions/checkout@v6
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
-
+      # Read-only: its unmodified code must accept this image's mod folder.
+      - name: Check out the HamCult profile publisher
+        uses: actions/checkout@v6
+        with:
+          repository: porkmagus/hamcult-profile-publisher
+          ref: 3c01494dd9adc035ab43514191ca4d6f38ba9086
+          path: publisher
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
       - name: Build image
         uses: docker/build-push-action@v7
         with:
@@ -182,309 +76,42 @@ jobs:
           platforms: linux/amd64
           push: false
           load: true
-          # The second tag is what the Compose smoke steps below resolve.
-          tags: |
-            ${{ env.IMAGE }}
-            conan-exiles-legacy-server-docker:local
-          # The WineHQ debs are ~330 MB of apt work; without a layer cache every
-          # run pays for them again.
+          tags: ${{ env.IMAGE }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=ci-${{ github.sha }}
-
-      - name: Inspect labels and metadata
+      - name: Image contents, SteamCMD, Wine and server lifecycle
+        env:
+          HAMCULT_PUBLISHER: ${{ github.workspace }}/publisher
+        run: tools/smoke.sh "$IMAGE"
+      - name: The Compose file starts this image
         run: |
           set -euo pipefail
-          docker image inspect "$IMAGE" --format '{{json .Config.Labels}}' | python3 -c '
-          import json, sys
-          labels = json.load(sys.stdin)
-          required = ["org.opencontainers.image.source", "org.opencontainers.image.licenses", "org.opencontainers.image.revision"]
-          missing = [key for key in required if not labels.get(key)]
-          if missing:
-              raise SystemExit("missing labels: %s" % missing)
-          print("labels ok:", {key: labels[key] for key in required})
-          '
-          docker run --rm --platform linux/amd64 "$IMAGE" --version
-          docker image inspect "$IMAGE" --format '{{json .Config.Healthcheck.Test}}' | python3 -c '
-          import json, sys
-          command = json.load(sys.stdin)
-          if not command or command[0] not in {"CMD", "CMD-SHELL"} or not any("conand healthcheck" in arg or arg == "healthcheck" for arg in command):
-              raise SystemExit("missing conand image healthcheck")
-          '
+          docker tag "$IMAGE" conan-exiles-legacy-server-docker:local
+          compose() { docker compose -f docker-compose.yml -f docker-compose.build.yml "$@"; }
+          # Docker creates the three folders as root; the image hands them over.
+          compose run --rm --no-deps conan backups
+          [[ "$(stat -c %u:%g server-files wine backups | sort -u)" == 1000:1000 ]]
+          compose down
 
-      # One build path: WineHQ stable on the pinned resolute base. The rollback
-      # comparison is the previous published image digest, not a second build.
-      - name: Image attribution
-        run: |
-          set -euo pipefail
-          mkdir -p inventory
-          python3 tools/image_inventory.py --image "$IMAGE" --label candidate \
-            --json-out inventory/candidate.json --markdown-out inventory/candidate.md >/dev/null
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          data = json.loads(Path("inventory/candidate.json").read_text())
-          print(f"candidate: {data['size_bytes']} bytes, {len(data['packages'])} packages, "
-                f"os={data['os']}, wine={data['wine']}, python={data['python']}")
-          foreign = sorted({p["arch"] for p in data["packages"]} - {"amd64", "all"})
-          if foreign:
-              raise SystemExit(f"unexpected package architectures in the runtime image: {foreign}")
-          PY
-          tee runtime-inventory.txt < inventory/candidate.md
-
-      - name: Upload the attribution
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: image-attribution
-          path: |
-            inventory/candidate.json
-            inventory/candidate.md
-            runtime-inventory.txt
-          retention-days: 90
-          if-no-files-found: warn
-
-      - name: Production venv and CLI JSON contracts inside the image
-        run: |
-          set -euo pipefail
-          docker run --rm --platform linux/amd64 --entrypoint /opt/conand/venv/bin/python "$IMAGE" \
-            -c "import sys, boto3, prometheus_client; print('python', sys.version.split()[0], 'boto3', boto3.__version__)"
-          python3 tools/check_image_cli.py "$IMAGE"
-
-      - name: SteamCMD 32-bit bootstrap works
-        run: |
-          set -euo pipefail
-          for attempt in 1 2; do
-            if timeout 300 docker run --rm --platform linux/amd64 \
-                 --entrypoint /opt/steamcmd/steamcmd.sh "$IMAGE" +quit; then
-              echo "steamcmd bootstrap ok"
-              exit 0
-            fi
-            echo "steamcmd attempt $attempt failed; retrying"
-            sleep 5
-          done
-          echo "steamcmd did not complete +quit" >&2
-          exit 1
-
-      - name: Runtime dependencies and age are present in the image
-        run: |
-          set -euo pipefail
-          docker run --rm --platform linux/amd64 --entrypoint python3 "$IMAGE" \
-            -c "import boto3, prometheus_client; print('boto3', boto3.__version__)"
-          docker run --rm --platform linux/amd64 --entrypoint age "$IMAGE" --version
-          # Hardening: the base image's unused Go service manager is removed, so
-          # its stale stdlib cannot produce scanner findings again.
-          docker run --rm --platform linux/amd64 --entrypoint bash "$IMAGE" \
-            -c 'test ! -e /usr/bin/pebble && echo "pebble absent"'
-
-      - name: Container integration tests
-        run: |
-          docker run --rm --platform linux/amd64 \
-            --entrypoint bash \
-            -v "$PWD/tests:/tests:ro" \
-            "$IMAGE" /tests/integration/run.sh
-
-      - name: Verify entrypoint ownership boundaries
-        run: tests/integration/entrypoint-ownership.sh "$IMAGE"
-
-      - name: Wine prefix smoke test (default build)
-        run: |
-          docker run --rm --platform linux/amd64 \
-            -v "$PWD/tools:/tools:ro" \
-            --entrypoint bash "$IMAGE" /tools/wine_prefix_smoke.sh
-
-      # One scan per image. The code-scanning SARIF is rendered from the JSON
-      # report by `trivy convert` instead of walking the same layers a third
-      # time (31 s), and `scanners: vuln` drops the secret scanner: it re-reads
-      # every layer looking for credentials. Image layers and Git history are
-      # outside this scan; the static job only runs a tracked-input heuristic.
-      # Findings are advisory (fixed HIGH/CRITICAL only), scanner errors fail CI.
-      - name: Scan the candidate (JSON, advisory)
+      - name: Scan the image (advisory)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}
-          format: json
-          output: trivy-candidate.json
+          format: sarif
+          output: trivy.sarif
           severity: CRITICAL,HIGH
+          limit-severities-for-sarif: true
           scanners: vuln
           ignore-unfixed: true
           version: v0.77.0
           exit-code: "0"
-
-      - name: Trivy CLI for report rendering
-        uses: aquasecurity/setup-trivy@v0.2.6
-        with:
-          version: v0.77.0
-          cache: true
-
-      - name: Render the code-scanning SARIF from the JSON report
-        run: |
-          set -euo pipefail
-          trivy convert --format sarif --severity CRITICAL \
-            --output trivy-results.sarif trivy-candidate.json
-          python3 - <<'PY'
-          import json
-          report = json.load(open("trivy-results.sarif"))
-          assert report.get("version") == "2.1.0", report.get("version")
-          runs = report.get("runs") or []
-          assert runs, "the rendered SARIF has no run"
-          print("sarif ok:", report["version"], len(runs[0].get("results") or []), "result(s)")
-          PY
-
       - name: Upload scan results
-        if: always() && hashFiles('trivy-results.sarif') != ''
         uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: trivy-results.sarif
-
-      # Comparative evidence, same scanner and database date for both images.
-      # The baseline is the newest *published* release, resolved from the public
-      # GHCR tag list at run time. A literal here is guaranteed to rot: CI was
-      # still scanning 1.2.0 two releases after 1.4.0 shipped. Nothing is
-      # guessed either -- if the registry cannot be read, the comparison is
-      # skipped and the warning says so instead of scanning a stale image.
-      - name: Resolve the newest published baseline
-        id: baseline
-        run: |
-          set -euo pipefail
-          ref="$(python3 tools/published_baseline.py)" || ref=""
-          if [[ -z "$ref" ]]; then
-            echo "::warning::could not resolve a published baseline; the comparative scan is skipped"
-          else
-            echo "published baseline: $ref"
-          fi
-          echo "image-ref=$ref" >> "$GITHUB_OUTPUT"
-
-      - name: Pull the published baseline for comparison
-        if: steps.baseline.outputs.image-ref != ''
-        env:
-          BASELINE_REF: ${{ steps.baseline.outputs.image-ref }}
-        run: docker pull --platform linux/amd64 "$BASELINE_REF"
-
-      - name: Scan the published baseline (JSON, advisory)
-        if: steps.baseline.outputs.image-ref != ''
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ steps.baseline.outputs.image-ref }}
-          format: json
-          output: trivy-baseline.json
-          severity: CRITICAL,HIGH
-          scanners: vuln
-          ignore-unfixed: true
-          version: v0.77.0
-          exit-code: "0"
-
-      - name: Summarise the two scans
-        if: hashFiles('trivy-baseline.json') != '' && hashFiles('trivy-candidate.json') != ''
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          SEVERITIES = ("CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN")
-          summary = {}
-          for name in ("baseline", "candidate"):
-              data = json.loads(Path(f"trivy-{name}.json").read_text())
-              counts = dict.fromkeys(SEVERITIES, 0)
-              packages = set()
-              for result in data.get("Results") or []:
-                  for finding in result.get("Vulnerabilities") or []:
-                      counts[finding.get("Severity", "UNKNOWN")] = counts.get(finding.get("Severity", "UNKNOWN"), 0) + 1
-                      packages.add(f"{finding.get('PkgName')}@{finding.get('InstalledVersion')}")
-              summary[name] = {"counts": counts, "packages": sorted(packages)}
-              print(name, counts, f"{len(packages)} package(s)")
-          Path("trivy-summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-          with open("runtime-inventory.txt", "a", encoding="utf-8") as sink:
-              sink.write("\n### vulnerability summary (CRITICAL,HIGH, unfixed ignored)\n")
-              for name, data in summary.items():
-                  sink.write(f"{name}: {data['counts']}\n")
-          PY
-
-      - name: Upload the comparative scan
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: vulnerability-comparison
-          path: |
-            trivy-baseline.json
-            trivy-candidate.json
-            trivy-summary.json
-          retention-days: 90
-
-      # Compose smoke rides in this job on purpose: it needs the image this job
-      # just built, and the old separate job re-ran the same 97 s build from
-      # scratch on a fresh runner. `conan-exiles-legacy-server-docker:local` is tagged above, so
-      # Compose resolves that image and never rebuilds it.
-      - name: A missing admin password stops the deployment before anything runs
-        run: |
-          set -euo pipefail
-          # 1. The canonical file declares ADMIN_PASSWORD as required, so Compose
-          #    refuses to render the stack at all — earlier than any container.
-          cp .env.example .env
-          echo "ADMIN_PASSWORD=" > .env
-          set +e
-          docker compose -f docker-compose.yml -f docker-compose.build.yml config > render.log 2>&1
-          render_status=$?
-          set -e
-          cat render.log
-          if [[ "$render_status" -eq 0 ]]; then
-            echo "the stack rendered without an admin password"
-            exit 1
-          fi
-          grep -q "ADMIN_PASSWORD" render.log
-
-      - name: The runtime refuses an empty password when one is supplied
-        run: |
-          set -euo pipefail
-          # 2. Compose only guards the interpolation. If a value arrives some
-          #    other way (an overlay, an env_file, `docker exec -e`), the runtime
-          #    itself must still refuse to start.
-          cp .env.example .env
-          sed -i 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=ci-password-1/' .env
-          printf 'services:\n  conan:\n    environment:\n      ADMIN_PASSWORD: ""\n' > .envfile-legacy.test.yml
-          set +e
-          docker compose -f docker-compose.yml -f docker-compose.build.yml \
-            -f .envfile-legacy.test.yml run --rm --no-deps conan config > run.log 2>&1
-          status=$?
-          set -e
-          rm -f .envfile-legacy.test.yml
-          cat run.log
-          if [[ "$status" -eq 0 ]]; then
-            echo "conand config succeeded with an empty admin password"
-            exit 1
-          fi
-          grep -q "ADMIN_PASSWORD is required" run.log
-          docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
-
-      - name: Compose creates project directories and persists config as a non-root user
-        run: |
-          set -euo pipefail
-          cp .env.example .env
-          sed -i 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=ci-password-1/' .env
-          docker compose -f docker-compose.yml -f docker-compose.build.yml \
-            run --rm --no-deps conan config
-          owner="$(docker compose -f docker-compose.yml -f docker-compose.build.yml \
-            run --rm --no-deps --entrypoint stat conan \
-              -c '%u:%g' /conanexiles/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini)"
-          echo "owner=$owner"
-          [[ "$owner" == "1000:1000" ]]
-          test -d server-files
-          test -d wine
-          test -d backups
-          test -f server-files/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
-          # Verify the file survives the removal of the one-shot container.
-          docker compose -f docker-compose.yml -f docker-compose.build.yml down
-          test -f server-files/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
-          set +e
-          state="$(docker compose -f docker-compose.yml -f docker-compose.build.yml \
-            run --rm --no-deps conan status --no-query)"
-          code=$?
-          set -e
-          [[ "$code" -eq 1 && "$state" == 'no runtime state yet (has the container started?)' ]]
-          docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
+          sarif_file: trivy.sarif
 
   release-logic:
     name: Release promotion dry run
@@ -492,11 +119,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
-
-      # Deliberately no setup-buildx-action: its container driver runs
-      # `imagetools` inside a container, where 127.0.0.1 is not the host and the
-      # local registry would be unreachable. The runner's default docker driver
-      # talks to the registry directly, exactly like a workstation.
+      # No Buildx container here: it could not reach a registry on 127.0.0.1.
       - name: Promotion mechanics against a local registry
         run: ./tools/release-dry-run.sh
-

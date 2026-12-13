@@ -20,14 +20,3 @@ updates:
     commit-message:
       prefix: "docker"
     labels: ["dependencies", "docker"]
-
-  # Hash-locked Python runtime dependencies. Dependabot updates the version and
-  # the matching hash together; CI installs with --require-hashes, so a partial
-  # update fails instead of silently weakening the lock.
-  - package-ecosystem: "pip"
-    directory: "/src"
-    schedule:
-      interval: "weekly"
-    commit-message:
-      prefix: "deps"
-    labels: ["dependencies", "python"]

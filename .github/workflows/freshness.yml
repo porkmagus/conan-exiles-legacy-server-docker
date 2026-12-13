@@ -53,7 +53,7 @@ jobs:
               echo "python=$(python3 -V 2>&1)"
               echo "wine=$(wine --version 2>&1)"
               echo "foreign_architectures=[$(dpkg --print-foreign-architectures | tr "\n" " ")]"
-              dpkg-query -W python3 wine-stable winehq-stable lib32gcc-s1 lib32stdc++6 libc6-i386 xvfb xauth age sqlite3 curl tar gzip 2>/dev/null | sort
+              dpkg-query -W python3 wine-stable winehq-stable lib32gcc-s1 lib32stdc++6 libc6-i386 xvfb xauth jq sqlite3 curl tar gzip 2>/dev/null | sort
             '
           } | tee freshness.txt
 
@@ -67,7 +67,7 @@ jobs:
           set -euo pipefail
           docker run --rm --platform linux/amd64 --user root --entrypoint bash "$IMAGE" -c '
             set -euo pipefail
-            pinned="$(python3 -c "import json; print(json.load(open(\"/etc/conand-image.json\"))[\"wine_version\"])")"
+            pinned="$(dpkg-query -W -f="\${Version}" winehq-stable)"
             apt-get -qq update --error-on=any >/dev/null
             newest="$(apt-cache madison winehq-stable | awk "{print \$3}" | sort -V | tail -1)"
             echo "wine_pinned=$pinned"

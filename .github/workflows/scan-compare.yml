@@ -1,16 +1,11 @@
 name: Scan comparison (advisory)
 
 # Non-blocking comparative evidence: two image references scanned with the same
-# Trivy and the same vulnerability database, plus one pip-audit of the locked
-# Python dependencies. Nothing here builds, pushes, tags or gates a release;
+# Trivy and the same vulnerability database. Nothing here builds, pushes, tags or gates a release;
 # the artifacts and the step summary are the deliverable, and every scan step
 # is advisory (exit-code 0 / continue-on-error) per the repo's evidence policy.
 #
-# The per-push advisory scan already lives in ci.yml and resolves the newest
-# published release at run time (`tools/published_baseline.py`); a literal here
-# would rot the same way. Compare any two *published* references on demand, e.g.
-# the current release against a freshly published candidate. For images that were
-# never pushed (Wine variants), run Trivy locally instead — see the build runbook.
+# ci.yml scans every candidate build. This compares any two published references.
 on:
   workflow_dispatch:
     inputs:
@@ -117,13 +112,6 @@ jobs:
           Path("scan-comparison.md").write_text(text)
           print(text)
           PY
-
-      - name: Python dependency audit (advisory)
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          python -m pip install --disable-pip-version-check pip-audit
-          python -m pip-audit -r src/requirements.txt
 
       - name: Upload the comparison
         if: always()
