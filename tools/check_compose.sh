@@ -87,7 +87,9 @@ for target, directory in (("/conanexiles", "server-files"), ("/wine", "wine"), (
     mount = mounts[target]
     assert mount["type"] == "bind", mount
     assert pathlib.Path(mount["source"]) == root / directory, mount
-    assert mount.get("bind", {}).get("create_host_path") is True, mount
+    # The Compose specification defaults this to true. Some Compose versions
+    # omit the default from rendered JSON. An explicit false still fails.
+    assert mount.get("bind", {}).get("create_host_path", True) is True, mount
 assert not config.get("volumes"), config.get("volumes")
 PY
 then
