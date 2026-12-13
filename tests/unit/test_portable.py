@@ -6,6 +6,7 @@ import io
 import json
 import sqlite3
 import tarfile
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -246,6 +247,41 @@ def test_import_copies_world_config_and_rewrites_modlist(tmp_path: Path) -> None
     modlist = target.modlist.read_text(encoding="utf-8")
     assert modlist.startswith(f"Z:{target.gens_dir / 'abc123' / '111' / 'a.pak'}")
     assert result.safety_archive is None
+
+
+@pytest.mark.parametrize("archived", [False, True], ids=["directory", "archive"])
+def test_raw_import_preserves_committed_wal_rows(tmp_path: Path, archived: bool) -> None:
+    source = tmp_path / "source #1"
+    base = _source(source)
+    database = base / "Saved" / "game.db"
+    wal = database.with_name("game.db-wal")
+    target = _paths(tmp_path, "target")
+    log = Logger("error", stream=io.StringIO())
+
+    with closing(sqlite3.connect(database)) as connection:
+        assert connection.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        checkpoint = database.read_bytes()
+        connection.execute("INSERT INTO player VALUES ('wal-only')")
+        connection.commit()
+        assert database.read_bytes() == checkpoint
+        journal = wal.read_bytes()
+        assert journal
+
+        incoming = source
+        if archived:
+            incoming = tmp_path / "raw.tar.gz"
+            with tarfile.open(incoming, "w:gz") as archive:
+                for path in (database, wal, base / "steamapps" / "appmanifest_443030.acf"):
+                    archive.add(path, arcname=str(path.relative_to(source)))
+
+        result = import_source(incoming, _settings(), target, log, apply=True)
+        assert result.applied
+        assert _rows(target.saved_dir / "game.db") == ["from-source", "wal-only"]
+        assert not (target.saved_dir / "game.db-wal").exists()
+        assert not (target.saved_dir / "game.db-shm").exists()
+        assert database.read_bytes() == checkpoint
+        assert wal.read_bytes() == journal
 
 
 def test_import_creates_a_safety_archive_and_requires_evidence(tmp_path: Path) -> None:

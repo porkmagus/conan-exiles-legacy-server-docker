@@ -40,6 +40,7 @@ Raw import copies the source database file and drops destination WAL/SHM sidecar
 
 - Evidence. `src/cond/portable.py:878–895,997–1005,1030–1039,1210–1231`. Bundle export uses the SQLite backup API through `src/cond/portable.py:666–670` and `src/cond/backup.py:592–634`.
 - Coverage. The local backup test covers a live WAL and the migration test covers a raw world copy. Add a raw-import fixture whose newest committed row exists in the WAL. `tests/unit/test_backup.py:95–114`, `tests/unit/test_portable.py:232–250`.
+- **Resolved.** Raw directory and archive imports stage a self-contained SQLite snapshot before replacing the target database. The regression `test_raw_import_preserves_committed_wal_rows` verifies that both import forms preserve a row committed only to the WAL, publish no source sidecars, and leave the source database and WAL contents unchanged.
 
 #### DATA-04 · Keep the backup just reported as successful
 

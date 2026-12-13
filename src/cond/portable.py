@@ -998,7 +998,7 @@ def _apply_import(
                     created=created,
                     written=written,
                 )
-                _copy_world(layout, target, created, written)
+                _copy_world(layout, target, created, written, sqlite_snapshot=bundle_manifest is None)
                 _copy_config(layout, paths, created, written, result)
                 mods_restored = _restore_mods(layout, bundle_manifest, paths, created, written, result)
                 result.mods_restored = mods_restored
@@ -1027,13 +1027,14 @@ def _apply_import(
             result.steps.append("run `conand mods apply` to re-download the recorded mod ids")
 
 
-def _copy_world(layout: WorldLayout, target: Path, created: list[str], written: list[str]) -> None:
+def _copy_world(
+    layout: WorldLayout, target: Path, created: list[str], written: list[str], *, sqlite_snapshot: bool
+) -> None:
     target.mkdir(parents=True, exist_ok=True)
     for database in layout.databases:
         destination = target / database.name
-        _install_file(database, destination, created, written)
-        # A torn sidecar from the source host is never copied; the snapshot
-        # itself is self-contained after the quick_check below.
+        _install_file(database, destination, created, written, sqlite_snapshot=sqlite_snapshot)
+        # The staged database already includes committed source WAL data.
         for suffix in ("-wal", "-shm"):
             with contextlib.suppress(FileNotFoundError):
                 destination.with_name(destination.name + suffix).unlink()
@@ -1194,16 +1195,23 @@ def _install_text(destination: Path, body: str, created: list[str], written: lis
     written.append(str(destination))
 
 
-def _install_file(source: Path, destination: Path, created: list[str], written: list[str]) -> None:
+def _install_file(
+    source: Path, destination: Path, created: list[str], written: list[str], *, sqlite_snapshot: bool = False
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if not destination.exists():
         created.append(str(destination))
-    temporary = destination.with_name(f".import-{destination.name}")
-    shutil.copyfile(source, temporary)
-    os.chmod(temporary, 0o640)
-    with open(temporary, "rb") as handle:
-        os.fsync(handle.fileno())
-    os.replace(temporary, destination)
+    with tempfile.TemporaryDirectory(prefix=".import-", dir=destination.parent) as work:
+        temporary = Path(work) / destination.name
+        if sqlite_snapshot:
+            if snapshot_sqlite(source, temporary) == "file-copy":
+                _quick_check(temporary)
+        else:
+            shutil.copyfile(source, temporary)
+        os.chmod(temporary, 0o640)
+        with open(temporary, "rb") as handle:
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
     written.append(str(destination))
 
 
@@ -1218,7 +1226,7 @@ def _quick_check(path: Path) -> None:
     import sqlite3
 
     try:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
+        connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=15)
     except sqlite3.Error as error:
         raise RestoreError(f"cannot open {path.name}: {error}") from None
     try:

@@ -597,7 +597,7 @@ def _snapshot_sqlite(source: Path, destination: Path) -> str:
     )
     for method, read_only in attempts:
         try:
-            uri = f"file:{source}?mode=ro" if read_only else str(source)
+            uri = f"{source.absolute().as_uri()}?mode=ro" if read_only else str(source)
             connection = sqlite3.connect(uri, uri=read_only, timeout=30)
         except sqlite3.Error:
             continue
@@ -636,7 +636,7 @@ def snapshot_sqlite(source: Path, destination: Path) -> str:
 
 def _sqlite_quick_check(path: Path, error_type: type[Exception]) -> None:
     try:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
+        connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True, timeout=15)
     except sqlite3.Error as error:
         raise error_type(f"cannot open {path.name}: {error}") from None
     try:
