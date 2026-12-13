@@ -10,9 +10,10 @@ warning summary.
 from __future__ import annotations
 
 import io
+from pathlib import Path
 
 from cond.log import Logger
-from cond.logscan import GameLogClassifier
+from cond.logscan import GameLogClassifier, summarise
 
 GCAM_LINES = [
     "LogStreaming:Error: Couldn't find file for package /Game/Mods/GCam/Assets/T_metal_bare_01_N "
@@ -123,7 +124,7 @@ def test_nothing_is_printed_for_a_clean_log():
     assert "game log clean" in stream.getvalue()
 
 
-def test_group_table_is_bounded(tmp_path):
+def test_group_table_is_bounded():
     classifier, _stream, _clock = build()
     for index in range(200):
         classifier.feed(
@@ -152,14 +153,9 @@ def test_reset_starts_a_clean_slate_for_a_new_process():
     assert summary["missing_package_events"] == 0
     assert summary["fatal_events"] is None
 
-# ---------------------------------------------------------------------------
-# the incident fixture: a real multi-line UE4 AsyncLoading block
-# ---------------------------------------------------------------------------
-from pathlib import Path  # noqa: E402
 
-from cond.logscan import summarise  # noqa: E402
-
-FIXTURE = Path(__file__).parent / "fixtures" / "ue4-asyncloading-usesrgb.log"
+FIXTURES = Path(__file__).parent / "fixtures"
+FIXTURE = FIXTURES / "ue4-asyncloading-usesrgb.log"
 
 
 def fixture_summary() -> dict:
@@ -207,3 +203,121 @@ def test_a_repeated_fatal_block_is_counted_as_one_signature_per_attempt():
     signature = summary["fatal_signatures"][0]
     assert signature["count"] == 2
     assert signature["message"] == "Could not find SuperStruct UseSRGB to create UseSRGB"
+
+
+def test_fixture_attributes_missing_packages_by_path_and_adjacent_dependents():
+    summary = summarise((FIXTURES / "ue4-fatal-dependency.log").read_text(encoding="utf-8").splitlines())
+    groups = {group["namespace"]: group for group in summary["namespaces"]}
+    assert summary["missing_package_events"] == 3
+    assert summary["missing_package_unmapped"] == 1
+    assert summary["shared_namespaces"] == ["SudoExile"]
+    assert set(groups) == {"GCam", "SudoExile"}
+    assert groups["GCam"]["attribution"] == "owner"
+    assert groups["SudoExile"]["attribution"] == "dependent"
+    assert groups["SudoExile"]["count"] == 1
+    assert summary["mod_mapping"] == "unknown"
+
+
+def test_fixture_preserves_the_fatal_dependency_evidence():
+    summary = summarise((FIXTURES / "ue4-fatal-dependency.log").read_text(encoding="utf-8").splitlines())
+    assert summary["warning_signatures"] == 1
+    assert summary["fatal_events"] == 1
+    assert summary["thread_crashes"] == {"TaskGraphThreadNP 0": 1}
+    assert summary["fatal_signatures"] == [{
+        "message": "Failed to load required import ColorPickerParent.",
+        "source": "AsyncLoading.cpp:3485",
+        "thread": "TaskGraphThreadNP 0",
+        "dependency_chain": [
+            "Missing Dependency: /Game/ModsShared/SudoExile/UI/ColorPickerParent",
+            "Dependent linker: /Game/ModsShared/SudoExile/UI/WBP_ColorPicker",
+        ],
+        "count": 1,
+    }]
+
+
+def test_reading_a_live_summary_does_not_consume_a_partial_fatal_block():
+    classifier, stream, _clock = build()
+    classifier.feed("LogWindows: Error: === Critical error: ===")
+    assert classifier.summary()["fatal_events"] == 1
+    assert classifier.report() is False
+    assert classifier.report(force=True) is True
+    classifier.feed("LogWindows: Error: Fatal error: [File:AsyncLoading.cpp] [Line: 3485]")
+    classifier.feed("LogWindows: Error: Could not find SuperStruct UseSRGB to create UseSRGB")
+    classifier.feed("LogAsyncLoading: Error: FAsyncLoadingThread crashed while creating an object")
+    classifier.feed("LogInit: Display: Finished writing crash diagnostics")
+    summary = classifier.summary()
+    assert summary["fatal_events"] == 1
+    assert summary["fatal_signatures"][0]["message"] == "Could not find SuperStruct UseSRGB to create UseSRGB"
+    assert summary["thread_crashes"] == {"FAsyncLoadingThread": 1}
+    assert classifier.report() is True
+    assert "FAsyncLoadingThread" in stream.getvalue()
+
+
+def test_long_callstack_keeps_late_thread_and_bounded_dependency_chain():
+    lines = [
+        FATAL_LINE,
+        *[f"LogWindows: Error: [Callstack] FOtherThread::Frame{index}()" for index in range(50)],
+        *[f"LogWindows: Error: Missing Dependency: /Game/Mods/Example/A{index}" for index in range(10)],
+        "LogWindows: Error: Runnable thread FAsyncLoadingThread crashed.",
+    ]
+    summary = summarise(lines)
+    assert summary["thread_crashes"] == {"FAsyncLoadingThread": 1}
+    assert summary["fatal_signatures"][0]["dependency_chain"] == [
+        f"Missing Dependency: /Game/Mods/Example/A{index}" for index in range(4)
+    ]
+
+
+def test_consecutive_fatal_headers_start_separate_events():
+    summary = summarise([FATAL_LINE, FATAL_LINE])
+    assert summary["fatal_events"] == 2
+    assert summary["fatal_signatures"][0]["count"] == 2
+
+
+def test_explicit_thread_crash_is_fatal_without_a_banner():
+    summary = summarise([
+        "LogInit: Display: Log file from last fatal error was archived",
+        "LogInit: Display: Worker crashed during the previous run",
+        "LogWindows: Error: Runnable thread RenderThread 1 crashed.",
+        "LogWindows: Error: Crash in runnable thread RenderThread 1",
+    ])
+    assert summary["fatal_events"] == 1
+    assert summary["thread_crashes"] == {"RenderThread 1": 1}
+
+
+def test_thread_notice_before_the_critical_banner_is_part_of_the_same_fatal_block():
+    classifier, stream, _clock = build()
+    classifier.feed("LogThreadingWindows: Error: Runnable thread RenderThread 1 crashed.")
+    classifier.feed("LogWindows: Error: === Critical error: ===")
+    classifier.feed(FATAL_LINE)
+    assert classifier.report() is False
+    classifier.flush()
+    classifier.flush()
+    assert classifier.report() is True
+    summary = classifier.summary()
+    assert summary["fatal_events"] == 1
+    assert summary["thread_crashes"] == {"RenderThread 1": 1}
+    assert "Assertion failed: IsValid()" in stream.getvalue()
+
+
+def test_fatal_totals_remain_exact_when_signature_and_thread_tables_fill():
+    summary = summarise(
+        line
+        for index in range(100)
+        for line in (f"LogWindows: Fatal error: Assertion failed: Check{index}", f"Thread: Worker{index}")
+    )
+    assert summary["fatal_events"] == 100
+    assert len(summary["fatal_signatures"]) == 20
+    assert len(summary["thread_crashes"]) == 20
+    assert "Check99" in summary["last_fatal"]
+
+
+def test_a_fatal_message_about_a_missing_package_is_fatal_evidence():
+    summary = summarise([
+        "LogWindows: Error: Fatal error: [File:AsyncLoading.cpp] [Line: 3485]",
+        "LogWindows: Error: Couldn't find file for package /Game/Mods/Example/UI/WBP_Panel",
+    ])
+    assert summary["missing_package_events"] == 0
+    assert summary["fatal_events"] == 1
+    assert summary["fatal_signatures"][0]["message"] == (
+        "Couldn't find file for package /Game/Mods/Example/UI/WBP_Panel"
+    )
