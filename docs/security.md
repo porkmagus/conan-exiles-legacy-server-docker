@@ -105,6 +105,10 @@ three UDP ports.
 - The image build runs `trivy` (CRITICAL, fixed-only) in CI, reports to code
   scanning, and additionally scans the **published v1.2 image with the same
   scanner and database date** so the comparison is visible in one artifact.
+  Trivy is pinned to `v0.77.0` in every workflow and runs with `scanners: vuln`:
+  one scan per image, with the code-scanning SARIF rendered from the JSON report
+  instead of rescanning, and no secret scanner (its findings are already a hard
+  failure in the static job).
   `pip-audit` audits the locked Python set. SBOM and provenance attestations are
   attached when publishing; the weekly freshness build rebuilds from the same
   digest and scans again without publishing anything.

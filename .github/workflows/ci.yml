@@ -123,9 +123,14 @@ jobs:
       - name: Install test dependencies
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq age
-          python -m pip install --disable-pip-version-check pytest
+          # Same rule as ShellCheck below: only touch apt when the tool is
+          # actually missing, so a third-party repository's outage cannot fail
+          # the gate.
+          if ! command -v age >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq age
+          fi
+          python -m pip install --disable-pip-version-check pytest pytest-xdist
           python -m pip install --disable-pip-version-check --require-hashes -r src/requirements.txt
 
       - name: Record the interpreter and dependency versions
@@ -138,7 +143,12 @@ jobs:
           } | tee "python-3.14.txt"
 
       - name: Run tests
-        run: python -m pytest -q
+        # The suite is wall-clock-bound (real daemon restarts, real signal
+        # timing) and wildly uneven per test, so it goes to workers with
+        # `worksteal` rather than a fixed split: ~120 s serial measures ~41 s
+        # on four workers. Every test owns its own `tmp_path` and binds an
+        # ephemeral port, so nothing is shared between workers.
+        run: python -m pytest -q -n auto --dist worksteal
 
       - name: Upload the interpreter report
         if: always()
@@ -189,7 +199,14 @@ jobs:
           platforms: linux/amd64
           push: false
           load: true
-          tags: ${{ env.IMAGE }}
+          # The second tag is what the Compose smoke steps below resolve.
+          tags: |
+            ${{ env.IMAGE }}
+            conanexileslegacy:local
+          # The Wine debs are ~200 MB of apt work; without a layer cache every
+          # run pays for them again (~176 s measured).
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=ci-${{ github.sha }}
@@ -349,15 +366,42 @@ jobs:
             -v "$PWD/tools:/tools:ro" \
             --entrypoint bash "$IMAGE" /tools/wine_prefix_smoke.sh
 
-      - name: Vulnerability scan (advisory)
+      # One scan per image. The code-scanning SARIF is rendered from the JSON
+      # report by `trivy convert` instead of walking the same layers a third
+      # time (31 s), and `scanners: vuln` drops the secret scanner: it re-reads
+      # every layer looking for credentials -- pure wall-clock on a server image
+      # -- while the static job already fails on a committed secret.
+      - name: Scan the candidate (JSON, advisory)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}
-          format: sarif
-          output: trivy-results.sarif
-          severity: CRITICAL
+          format: json
+          output: trivy-candidate.json
+          severity: CRITICAL,HIGH
+          scanners: vuln
           ignore-unfixed: true
+          version: v0.77.0
           exit-code: "0"
+
+      - name: Trivy CLI for report rendering
+        uses: aquasecurity/setup-trivy@v0.2.6
+        with:
+          version: v0.77.0
+          cache: true
+
+      - name: Render the code-scanning SARIF from the JSON report
+        run: |
+          set -euo pipefail
+          trivy convert --format sarif --severity CRITICAL \
+            --output trivy-results.sarif trivy-candidate.json
+          python3 - <<'PY'
+          import json
+          report = json.load(open("trivy-results.sarif"))
+          assert report.get("version") == "2.1.0", report.get("version")
+          runs = report.get("runs") or []
+          assert runs, "the rendered SARIF has no run"
+          print("sarif ok:", report["version"], len(runs[0].get("results") or []), "result(s)")
+          PY
 
       - name: Upload scan results
         if: always() && hashFiles('trivy-results.sarif') != ''
@@ -397,17 +441,9 @@ jobs:
           format: json
           output: trivy-baseline.json
           severity: CRITICAL,HIGH
+          scanners: vuln
           ignore-unfixed: true
-          exit-code: "0"
-
-      - name: Scan the candidate (JSON, advisory)
-        uses: aquasecurity/trivy-action@v0.36.0
-        with:
-          image-ref: ${{ env.IMAGE }}
-          format: json
-          output: trivy-candidate.json
-          severity: CRITICAL,HIGH
-          ignore-unfixed: true
+          version: v0.77.0
           exit-code: "0"
 
       - name: Summarise the two scans
@@ -448,33 +484,10 @@ jobs:
             trivy-summary.json
           retention-days: 90
 
-  release-logic:
-    name: Release promotion dry run
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-
-      # Deliberately no setup-buildx-action: its container driver runs
-      # `imagetools` inside a container, where 127.0.0.1 is not the host and the
-      # local registry would be unreachable. The runner's default docker driver
-      # talks to the registry directly, exactly like a workstation.
-      - name: Promotion mechanics against a local registry
-        run: ./tools/release-dry-run.sh
-
-  compose-smoke:
-    name: Entrypoint and compose smoke test
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    needs: [image]
-    steps:
-      - uses: actions/checkout@v6
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Build locally
-        run: docker build --platform linux/amd64 -t conanexileslegacy:local ./src
-
+      # Compose smoke rides in this job on purpose: it needs the image this job
+      # just built, and the old separate job re-ran the same 97 s build from
+      # scratch on a fresh runner. `conanexileslegacy:local` is tagged above, so
+      # Compose resolves that image and never rebuilds it.
       - name: A missing admin password stops the deployment before anything runs
         run: |
           set -euo pipefail
@@ -531,3 +544,18 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.build.yml \
             run --rm --no-deps conan status --no-query || true
           docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
+
+  release-logic:
+    name: Release promotion dry run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      # Deliberately no setup-buildx-action: its container driver runs
+      # `imagetools` inside a container, where 127.0.0.1 is not the host and the
+      # local registry would be unreachable. The runner's default docker driver
+      # talks to the registry directly, exactly like a workstation.
+      - name: Promotion mechanics against a local registry
+        run: ./tools/release-dry-run.sh
+

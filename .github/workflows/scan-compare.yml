@@ -67,7 +67,9 @@ jobs:
           format: json
           output: trivy-baseline.json
           severity: CRITICAL,HIGH,MEDIUM
+          scanners: vuln
           ignore-unfixed: true
+          version: v0.77.0
           exit-code: "0"
 
       - name: Scan the candidate (JSON, advisory)
@@ -77,7 +79,9 @@ jobs:
           format: json
           output: trivy-candidate.json
           severity: CRITICAL,HIGH,MEDIUM
+          scanners: vuln
           ignore-unfixed: true
+          version: v0.77.0
           exit-code: "0"
 
       - name: Summarise the two scans (advisory)

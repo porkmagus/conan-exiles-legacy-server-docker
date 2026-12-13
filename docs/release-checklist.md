@@ -14,12 +14,12 @@ and who has to decide the difference.
 | Documentation links, identity strings, Portainer/README equality | static | green |
 | `.env.example` drift against the runtime | static | green |
 | Workflow structure (no `pull_request_target`, no input interpolation into shell) | static | green |
-| Unit tests (248, Python 3.12) | `unit` | green |
+| Unit tests (728, Python 3.14) | `unit` | green |
 | Release-promotion dry run against a local registry | `release-logic` | green |
 | Image build (`linux/amd64`) | `image` | green on a native amd64 runner |
 | Container integration suite (32 checks) | `image` | green |
 | Advisory vulnerability scan | `image` | green (advisory) |
-| Entrypoint / Compose smoke | `compose-smoke` | green |
+| Entrypoint / Compose smoke | `image` (reuses the built image) | green |
 
 CI never pushes an image. Publishing is the `Release candidate` workflow; moving a
 tag is the `Promote release` workflow. Both sit behind the `release` environment.
