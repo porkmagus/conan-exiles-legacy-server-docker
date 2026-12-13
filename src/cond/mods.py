@@ -34,8 +34,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import WORKSHOP_APP_ID
 from .envcfg import ModSelection, Settings
 from .errors import ModsError, SteamError
+from .fsutil import sha256_file
 from .ini import write_text_atomic
 from .log import Logger
 from .paths import Paths
@@ -57,7 +59,6 @@ ACTION_UNAVAILABLE = "unavailable"
 ACTION_SKIPPED = "skipped"
 
 FileIdentity = tuple[int, int, int, int, int]
-VerifiedFiles = dict[tuple[int, str], FileIdentity]
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,10 @@ class ModFile:
     relative_path: str
     sha256: str
     size: int
+
+
+# SHA-256 proofs belong to one operation, one path and one expected manifest entry.
+VerifiedFiles = dict[tuple[Path, ModFile], FileIdentity]
 
 
 @dataclass(frozen=True)
@@ -103,13 +108,9 @@ class Generation:
 
     def items(self) -> dict[int, StagedItem]:
         grouped: dict[int, list[ModFile]] = {}
-        order: list[int] = []
         for item in self.files:
-            if item.mod_id not in grouped:
-                grouped[item.mod_id] = []
-                order.append(item.mod_id)
-            grouped[item.mod_id].append(item)
-        return {mod_id: StagedItem(mod_id, tuple(grouped[mod_id])) for mod_id in order}
+            grouped.setdefault(item.mod_id, []).append(item)
+        return {mod_id: StagedItem(mod_id, tuple(files)) for mod_id, files in grouped.items()}
 
     def items_in_order(self) -> tuple[StagedItem, ...]:
         """Items in this generation's declared load order."""
@@ -397,6 +398,8 @@ def _verify_item(
     """
     root = generation.directory / str(item.mod_id)
     for entry in item.files:
+        if identities is not None and _proof_still_applies(generation.directory, entry, identities):
+            continue
         try:
             source = root / entry.relative_path
             if not _plain_path(source):
@@ -421,16 +424,9 @@ def _verify_item(
                     return f"{entry.relative_path} changed during verification"
             except OSError:
                 return f"{entry.relative_path} disappeared during verification"
-            identities[(item.mod_id, entry.relative_path)] = identity
+            identities[(generation.directory, entry)] = identity
     return None
 
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 def _file_identity(info: os.stat_result) -> FileIdentity:
     """Race-safe identity of one file's bytes: device, inode, size and both clocks.
@@ -442,10 +438,12 @@ def _file_identity(info: os.stat_result) -> FileIdentity:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 def _proof_still_applies(directory: Path, entry: ModFile, identities: VerifiedFiles) -> bool:
-    identity = identities.get((entry.mod_id, entry.relative_path))
+    identity = identities.get((directory, entry))
+    if identity is None:
+        return False
     path = directory / str(entry.mod_id) / entry.relative_path
     try:
-        return identity is not None and _plain_path(path) and _file_identity(path.lstat()) == identity
+        return _plain_path(path) and _file_identity(path.lstat()) == identity
     except OSError:
         return False
 
@@ -825,11 +823,11 @@ class ModManager:
             # unload every mod, not a failed attempt to resolve Workshop items.
             # Keep the existing empty-list semantics and retained cache; the
             # finally block still removes the unused staging directory.
-            if selection.empty and (selection.source == "manual" or self.settings.mod_allow_empty):
-                return self.sync_with_plan(selection)
+            if self._allows_empty(selection):
+                return self._activate_empty(selection)
             if plan.no_work:
                 self._verify_pin(plan.items)
-                store = self._migrate_cache()
+                store = self._migrate_cache(plan.proven)
                 generation = self.active_generation()
                 if (generation is None or generation.items_in_order() != plan.items
                         or not all(_proof_still_applies(generation.directory, entry, plan.proven)
@@ -844,24 +842,7 @@ class ModManager:
                     verification=plan.verification,
                 )
             else:
-                if plan.needs_download:
-                    self.log.info(
-                        "mods: downloading the delta",
-                        items=len(plan.needs_download),
-                        reused=len(plan.items),
-                        requested=plan.requested,
-                    )
-                    failure = self._fetch(plan.needs_download, staging, verify=plan.force)
-                else:
-                    failure = None
-                staged, missing = self._scan_final(selection.ids, staging, plan.items)
-                # Preserve the original precedence: a real Steam failure wins
-                # unless the operator opted into running the usable subset.
-                if failure is not None and not (
-                    missing and self.settings.mod_skip_unavailable and staged
-                ):
-                    raise failure
-                self._apply_stage_policy(missing, staged)
+                staged, missing = self._resolve_stage(plan)
                 generation, change_plan = self._finish(
                     selection,
                     staged,
@@ -910,17 +891,33 @@ class ModManager:
         if not selection.managed:
             self.log.info("mods: MOD_IDS unset, preserving the existing modlist")
             return ModSyncResult(generation=None, selection=selection)
-        if selection.empty and (selection.source == "manual" or self.settings.mod_allow_empty):
-            self._verify_pin(())
-            self._migrate_cache()
-            self._activate([])
-            self.log.info("mods: managed empty list activated (managed mods removed)")
-            generation = Generation("empty", self.paths.gens_dir / "empty", (), ())
-            self._write_state(result="activated", generation=generation, plan=None, selection=selection)
-            return ModSyncResult(generation=generation, selection=selection, state="empty")
+        if self._allows_empty(selection):
+            return self._activate_empty(selection)
+        return self.finish_plan(self.stage(selection, force=force))
 
-        plan = self.stage(selection, force=force)
-        return self.finish_plan(plan)
+    def _allows_empty(self, selection: ModSelection) -> bool:
+        return selection.empty and (selection.source == "manual" or self.settings.mod_allow_empty)
+
+    def _activate_empty(self, selection: ModSelection) -> ModSyncResult:
+        self._verify_pin(())
+        self._migrate_cache()
+        self._activate([])
+        self.log.info("mods: managed empty list activated (managed mods removed)")
+        generation = Generation("empty", self.paths.gens_dir / "empty", (), ())
+        self._write_state(result="activated", generation=generation, plan=None, selection=selection)
+        return ModSyncResult(generation=generation, selection=selection, state="empty")
+
+    def _resolve_stage(self, plan: StagedPlan) -> tuple[tuple[StagedItem, ...], tuple[int, ...]]:
+        failure = None
+        if plan.needs_download:
+            self.log.info("mods: downloading the delta", items=len(plan.needs_download),
+                          reused=len(plan.items), requested=plan.requested)
+            failure = self._fetch(plan.needs_download, plan.staging, verify=plan.force)
+        staged, missing = self._scan_final(plan.selection.ids, plan.staging, plan.items)
+        if failure is not None and not (missing and self.settings.mod_skip_unavailable and staged):
+            raise failure
+        self._apply_stage_policy(missing, staged)
+        return staged, missing
 
     def plan(self, selection: ModSelection) -> ModPlan:
         """Stage the requested set and return the change plan without activating it.
@@ -933,25 +930,13 @@ class ModManager:
                 "no managed mod selection to plan",
                 hint="set MOD_IDS or MOD_COLLECTION_ID first",
             )
-        if selection.empty and (selection.source == "manual" or self.settings.mod_allow_empty):
+        if self._allows_empty(selection):
             self._verify_pin(())
             return build_plan(self.active_generation(), (), source=selection.source,
                               collection_id=selection.collection_id)
         staged_plan = self.stage(selection)
         try:
-            failure = (
-                self._fetch(staged_plan.needs_download, staged_plan.staging)
-                if staged_plan.needs_download
-                else None
-            )
-            staged, skipped = self._scan_final(
-                selection.ids, staged_plan.staging, staged_plan.items
-            )
-            if failure is not None and not (
-                skipped and self.settings.mod_skip_unavailable and staged
-            ):
-                raise failure
-            self._apply_stage_policy(skipped, staged)
+            staged, skipped = self._resolve_stage(staged_plan)
             active = self.active_generation()
             return build_plan(
                 active,
@@ -963,25 +948,9 @@ class ModManager:
         finally:
             shutil.rmtree(staged_plan.staging, ignore_errors=True)
 
-    def local_resolution(self, selection: ModSelection) -> StagedPlan:
-        """What :meth:`stage` would reuse, without leaving anything on disk.
-
-        Used by read-only surfaces (``mods status``, the startup stage line). It
-        hashes the same sources the sync will hash, so the numbers an operator
-        reads are the ones the sync will act on.
-        """
-        plan = self.stage(selection)
-        shutil.rmtree(plan.staging, ignore_errors=True)
-        return plan
-
     def active_generation(self) -> Generation | None:
         """Read back the generation referenced by the live modlist, if any."""
         return read_active_generation(self.paths, require_exact=True)
-
-    def fingerprint(self, ids: tuple[int, ...], staging: Path) -> str:
-        """Identity of the mod set staged on disk, without materialising it."""
-        staged, _skipped = self.scan_staging(ids, staging)
-        return _generation_id(staged)
 
     def prepare(
         self,
@@ -1061,7 +1030,7 @@ class ModManager:
         that are not regular files (symlinks, devices) are not paks and are
         never staged.
         """
-        content_root = staging / "steamapps" / "workshop" / "content" / "440900"
+        content_root = staging / "steamapps" / "workshop" / "content" / str(WORKSHOP_APP_ID)
         items: list[StagedItem] = []
         missing: list[int] = []
         for mod_id in ids:
@@ -1286,15 +1255,16 @@ class ModManager:
             collection_id=selection.collection_id,
             skipped=skipped,
         )
-        store = self._migrate_cache()
+        proofs = {} if proven_files is None else proven_files
+        store = self._migrate_cache(proofs)
         generation = self._materialise(
-            staged, staging, source_dirs=source_dirs, proven_files=proven_files
+            staged, staging, source_dirs=source_dirs, proven_files=proofs
         )
         self._retain_items(store, generation, staged, source_dirs=source_dirs,
                            cache_repairs=cache_repairs)
         self._activate(generation.modlist_lines())
         self._record_cache(generation)
-        self._prune(store)
+        self._prune(store, proofs)
         return generation, plan
 
     def _retain_items(
@@ -1314,13 +1284,13 @@ class ModManager:
             raise ModsError(f"cannot retain Workshop content: {error}",
                             hint="check available disk space and cache permissions") from error
 
-    def _migrate_cache(self) -> WorkshopStore:
+    def _migrate_cache(self, proofs: VerifiedFiles | None = None) -> WorkshopStore:
         from .modcache import WorkshopStore
 
         store = WorkshopStore(self.paths, self.log)
         try:
             if not store.migrated:
-                store.migrate(_local_sources(self.paths, self.active_generation()))
+                store.migrate(_local_sources(self.paths, self.active_generation()), proofs=proofs)
         except OSError as error:
             raise ModsError(f"cannot retain legacy Workshop content: {error}",
                             hint="check available disk space and cache permissions") from error
@@ -1392,6 +1362,7 @@ class ModManager:
         parents: set[Path] = set()
         sources = source_dirs or {}
         proven = proven_files or {}
+        content_root = staging / "steamapps" / "workshop" / "content" / str(WORKSHOP_APP_ID)
         for item in items:
             retained = sources.get(item.mod_id)
             if retained == directory and all(_proof_still_applies(directory, entry, proven) for entry in item.files):
@@ -1408,15 +1379,7 @@ class ModManager:
                     parents.add(target.parent)
                 if _verified_target(target, entry):
                     continue
-                source = (
-                    staging
-                    / "steamapps"
-                    / "workshop"
-                    / "content"
-                    / "440900"
-                    / str(item.mod_id)
-                    / entry.relative_path
-                )
+                source = content_root / str(item.mod_id) / entry.relative_path
                 if not source.is_file() or source.is_symlink():
                     retained = sources.get(item.mod_id)
                     source = (
@@ -1448,7 +1411,7 @@ class ModManager:
         body = "".join(f"{line}\n" for line in lines)
         _write_text_if_changed(self.paths.modlist, body, mode=0o640)
 
-    def _prune(self, store: WorkshopStore) -> None:
+    def _prune(self, store: WorkshopStore, proofs: VerifiedFiles) -> None:
         """Delete old generations, keeping the newest ``MOD_KEEP_GENERATIONS``.
 
         A generation referenced by a retained lockfile is never pruned: it is
@@ -1478,7 +1441,7 @@ class ModManager:
         for path in entries:
             if path in retained or path.name in pinned:
                 continue
-            if not store.can_discard_path(path, checked, commit=True):
+            if not store.can_discard_path(path, checked, commit=True, proofs=proofs):
                 self.log.warn("mods: retaining generation without a verified Workshop cache replacement",
                               generation=path.name)
                 continue

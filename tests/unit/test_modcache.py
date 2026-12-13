@@ -15,6 +15,7 @@ import shutil
 import pytest
 from conftest import FakeSteam
 
+from cond import mods as mods_module
 from cond.envcfg import ModSelection, Settings
 from cond.errors import ModsError
 from cond.log import Logger
@@ -37,6 +38,46 @@ def _settings(**overrides) -> Settings:
 
 def _manager(paths: Paths, steam: FakeSteam, log: Logger, settings: Settings | None = None) -> ModManager:
     return ModManager(settings or _settings(), paths, steam, log)
+
+
+@pytest.mark.parametrize("mutate_before_cleanup", [False, True])
+def test_generation_prune_rechecks_the_identity_of_already_verified_cache_bytes(
+    paths, fake_steam, log, monkeypatch, mutate_before_cleanup,
+):
+    fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
+    manager = _manager(paths, fake_steam, log, _settings(keep_generations=1))
+    previous = manager.sync(ModSelection(managed=True, ids=(111, 222)))
+    damaged = previous.directory / "111" / "a.pak"
+    damaged.write_bytes(b"?" * damaged.stat().st_size)
+    store = WorkshopStore(paths, log)
+    cache, item = store.lookup(111)
+    pak = cache.directory / "111" / "a.pak"
+    hashes = []
+    hash_stable = mods_module._hash_stable
+
+    def observe_hash(path):
+        if path == pak:
+            hashes.append(path)
+        return hash_stable(path)
+
+    activate = manager._activate
+
+    def activate_then_edit(lines):
+        activate(lines)
+        if mutate_before_cleanup:
+            info = pak.stat()
+            pak.write_bytes(b"!" * info.st_size)
+            os.utime(pak, ns=(info.st_atime_ns, info.st_mtime_ns))
+
+    monkeypatch.setattr(mods_module, "_hash_stable", observe_hash)
+    monkeypatch.setattr(manager, "_activate", activate_then_edit)
+    result = manager.sync(ModSelection(managed=True, ids=(111,)))
+
+    assert result.ids == (111,)
+    assert sha256_file(result.directory / "111" / "a.pak") == item.files[0].sha256
+    assert fake_steam.workshop_calls == [(111, 222)]
+    assert len(hashes) == (2 if mutate_before_cleanup else 1)
+    assert previous.directory.is_dir() == mutate_before_cleanup
 
 
 def test_index_is_written_after_activation_and_round_trips(

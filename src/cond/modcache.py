@@ -495,7 +495,7 @@ class WorkshopStore:
         except OSError:
             return False
 
-    def migrate(self, generations: list[Generation]) -> None:
+    def migrate(self, generations: list[Generation], *, proofs: VerifiedFiles | None = None) -> None:
         """Adopt surviving generations before pruning rollback history."""
         marker = self.migration_marker
         if not _plain_path(marker):
@@ -517,13 +517,13 @@ class WorkshopStore:
                         expected[mod_id] = StagedItem(mod_id, known.files)
                     else:
                         expected[mod_id] = item
-                    if current is not None and _verify_item(*current) is None:
+                    if current is not None and _verify_item(*current, identities=proofs) is None:
                         _sync_directory(self._record(mod_id).parent)
                         complete.add(mod_id)
                         continue
                 if item != expected[mod_id]:
                     continue
-                reason = _verify_item(generation, item)
+                reason = _verify_item(generation, item, identities=proofs)
                 if reason is not None:
                     self.log.warn("mods: skipping damaged legacy cache source", mod_id=mod_id, reason=reason)
                     continue
@@ -537,7 +537,7 @@ class WorkshopStore:
 
     def can_discard_path(
         self, directory: Path, checked: dict[int, tuple[Generation, VerifiedFiles] | None],
-        *, commit: bool = False,
+        *, commit: bool = False, proofs: VerifiedFiles | None = None,
     ) -> bool:
         manifest = directory / "manifest.json"
         generation = read_generation(directory)
@@ -545,18 +545,18 @@ class WorkshopStore:
             # A missing or damaged manifest must not silently turn an actual
             # managed generation into disposable untracked bytes.
             return not (manifest.exists() or manifest.is_symlink() or re.fullmatch(r"[0-9a-f]{12}", directory.name))
-        return self.can_discard_generation(generation, checked, commit=commit)
+        return self.can_discard_generation(generation, checked, commit=commit, proofs=proofs)
 
     def can_discard_generation(
         self, generation: Generation, checked: dict[int, tuple[Generation, VerifiedFiles] | None],
-        *, commit: bool = False,
+        *, commit: bool = False, proofs: VerifiedFiles | None = None,
     ) -> bool:
         """Verify all replacements. Sync their pointers when applying cleanup."""
         for item in generation.items_in_order():
             mod_id = item.mod_id
             if mod_id not in checked:
                 current = self.lookup(mod_id)
-                identities: VerifiedFiles = {}
+                identities = {} if proofs is None else proofs
                 checked[mod_id] = None
                 if current is not None and _verify_item(*current, identities=identities) is None:
                     try:
