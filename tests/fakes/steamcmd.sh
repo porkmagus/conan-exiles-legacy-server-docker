@@ -4,6 +4,7 @@
 Log lines: `metadata app`, `content app BUILD`, `content mod ID`, `offline`.
 """
 import json
+import os
 import shutil
 import sys
 import time
@@ -11,6 +12,8 @@ from pathlib import Path
 
 FIXTURE = Path("/fixture")
 BRANCH = "conan-exiles-legacy"
+UMASK = os.umask(0)
+os.umask(UMASK)
 
 
 def scenario(name, default=""):
@@ -76,6 +79,8 @@ def workshop_items(root, items):
             print(f"ERROR! Download item {item} failed (Failure).")
             continue
         shutil.copytree(source, target, dirs_exist_ok=True)
+        for path in (target, *target.rglob("*")):  # like SteamCMD, obey the umask instead of copying modes
+            path.chmod(0o777 & ~UMASK)
         size = sum(path.stat().st_size for path in target.rglob("*") if path.is_file())
         if item in scenario("truncate_items").split():
             next(target.rglob("*.pak")).write_bytes(b"x")

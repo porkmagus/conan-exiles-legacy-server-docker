@@ -309,9 +309,12 @@ class Ownership(ServerTest):
                          "4321:65532 660\n4321:65532 770\n4321:65532 660\n")
 
     def test_unprivileged_container(self):
-        self.up(["--user", f"{os.getuid()}:{os.getgid()}"], MODS="")
-        self.assertEqual(self.launches()[0]["uid"], os.getuid())
+        self.as_root("chown 1000:1000 /t/server-files /t/wine /t/backups")
+        self.up(["--user", "1000:1000"], MODS="")
+        self.assertEqual(self.as_root("stat -c %u /t/fixture/launches.log").strip(), "1000")
         self.assertEqual(self.stop(), 0)
+        self.create(["--user", "4321:4321"], MODS="")
+        self.wait_log("ERROR: Without root, this image runs only as user 1000:1000")
 
     def test_root_is_refused(self):
         result = self.command("backups", check=False, PUID="0")

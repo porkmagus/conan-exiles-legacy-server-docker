@@ -68,5 +68,6 @@ volumes:
 
 ## Without root
 
-`user: "1000:1000"` in Compose also works. The three folders must then exist and
-belong to that user before the first start, and `fix-permissions` is not available.
+`user: "1000:1000"` in Compose also works, but no other user does. The three folders
+must then exist and belong to that user before the first start, and `fix-permissions`
+is not available.

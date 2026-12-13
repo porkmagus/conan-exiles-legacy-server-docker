@@ -200,6 +200,8 @@ if [[ $(id -u) == 0 && $command != health && $command != status ]]; then
   fi
   exec setpriv --reuid "$PUID" --regid "$PGID" --clear-groups -- "$0" "$@"
 fi
+[[ $(id -u) == 0 || -w $HOME && -w /opt/steamcmd ]] || die "Without root, this image runs only as user 1000:1000." \
+  "Remove 'user:' from the Compose file and set PUID and PGID instead."
 umask 007 # files are for PUID and PGID, and nobody else: several hold passwords
 case $command in
   start) start ;;

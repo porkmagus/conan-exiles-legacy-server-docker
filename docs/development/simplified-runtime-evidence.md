@@ -9,10 +9,10 @@ with disposable worlds and no players. Steam served Legacy build `24269196`.
 
 | | Before | Now |
 | --- | --- | --- |
-| Runtime | 23,374 lines of Python in 43 files, 229 lines of wrappers | 1,092 lines in 7 files (935 without comments and blank lines) |
+| Runtime | 23,374 lines of Python in 43 files, 229 lines of wrappers | 1,094 lines in 7 files (937 without comments and blank lines) |
 | Python packages beyond the standard library | 8 (`boto3`, `prometheus-client` and what they need) | none |
-| Tests | 16,531 lines | 1,148 lines |
-| Documentation | 9,221 lines in 52 files | 1,106 lines in 11 files |
+| Tests | 16,531 lines | 1,156 lines |
+| Documentation | 9,221 lines in 52 files | 1,107 lines in 11 files |
 | `docker-compose.yml` | 503 lines, plus `.env` | 127 lines |
 | Image, unpacked | 2.32 GB | 2.26 GB |
 | Image, compressed | 769 MB | 741 MB |
