@@ -57,7 +57,9 @@ passed static checks, Python 3.14 unit tests, S3 service integration,
 AMD64 build and container smoke, Trivy, and the release promotion dry run.
 Trivy reported zero high or critical findings within the configured
 ignore-unfixed filter on both the audit image and published 1.5.0.
-The filter and advisory mode limit that result. [Hosted run and artifacts](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090674668).
+The filter and advisory mode limit that result. Separately, the corrected
+`python -m pip_audit -r src/requirements.txt` reported no known
+vulnerabilities in the local run. [Hosted run and artifacts](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090674668).
 
 ## Manual gates on a disposable Linux/AMD64 stack
 
