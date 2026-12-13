@@ -572,14 +572,14 @@ class StartupProgress:
         ]
         if self.launch_attempt:
             parts.append(f"launch_attempt={self.launch_attempt}")
-        if self.items_total is not None:
-            parts.append(f"items={self.items_done}/{self.items_total}")
+        if self.requested is not None:
+            parts.append(f"selected={self.requested}")
         if self.transfer_state == "running":
             parts.append(f"transfers={self.transfer_done}/{self.transfer_total}")
         if self.last_activity:
             parts.append(f"last_activity={sanitize(self.last_activity, 80)!r}")
         else:
-            parts.append("last_activity=no output observed")
+            parts.append("last_activity=no stage progress reported")
         if self.retry_at is not None:
             remaining = max(0.0, self.retry_at - self.wall())
             parts.append(f"next_retry_in={format_duration(remaining)}")

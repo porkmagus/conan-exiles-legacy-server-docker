@@ -2158,6 +2158,7 @@ class Daemon:
         self._planned_exit = False
         self._save_confirmed = None
         self.log.info("game process started", pid=self.child.pid())
+        self.progress.activity("game process started; waiting for A2S")
         self.progress.note(
             "STARTUP",
             f"process started (pid {self.child.pid()}) | waiting for game query",

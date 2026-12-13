@@ -140,12 +140,14 @@ def test_progress_is_rate_limited_but_crosses_deciles(progress):
 def test_heartbeat_reports_stage_elapsed_and_last_activity(progress):
     reporter, stream, clock = progress
     reporter.stage("Workshop", "49 requested")
+    reporter.expect_items(49, requested=49)
     reporter.activity("steam: batch running")
     clock.now += 30.0
     assert reporter.tick() is True
     out = message(lines(stream)[-1])
     assert out.startswith("[HEARTBEAT] stage=Workshop")
     assert "elapsed=00:30" in out
+    assert "selected=49" in out
     assert "last_activity='steam: batch running'" in out
     assert reporter.tick() is False, "a heartbeat is rate limited"
 
