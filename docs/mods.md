@@ -161,9 +161,9 @@ reuse. It asks SteamCMD for items with no verified local candidate.
 The startup line states what was proven rather than what SteamCMD was asked:
 `Workshop | 50 requested | 49 locally verified | 1 needs download`, then
 `[WORKSHOP] 50/50 verified | 1 newly fetched | 49 reused locally | 0 failed |
-generation <id> activated`. Every file is hash-verified before it is reused, so
-a same-size edit, a symlink or a half-written pak is downloaded again instead of
-being trusted.
+generation <id> activated`. Every reused file is hash-verified. If a PAK is
+missing or changed, an equivalent verified local copy repairs it. SteamCMD
+fetches the item when no verified local source matches the expected version.
 
 `SteamCMD`'s `validate` argument is only sent on an explicit refresh: it
 re-checksums the whole item and re-fetches whatever does not match, which is the
@@ -175,10 +175,16 @@ The durable store lives under
 record binding the Workshop app and ID to ordered relative PAK names, sizes and
 SHA-256 digests, with local provenance. The existing index supplies metadata
 hints for polling. Deleting or corrupting that index has no effect on the
-durable item records. A corrupt item record can be recovered from surviving
-generations or fetched again when required. A local hash proves that the
-recorded bytes are intact. Collection resolution and forced checks still use
-Steam.
+durable item records. Normal reuse starts with the active version for an
+active item and the durable current version for an inactive one. Recovery
+uses another local source only if its ordered names, sizes and digests
+match that identity. If an inactive item's record is missing or unreadable,
+the last selected identity in the index or the newest surviving manifest
+can identify the expected version. Missing metadata and missing PAKs can
+still require SteamCMD. A successful local repair preserves existing
+provenance and supplies no new upstream freshness evidence. Collection
+resolution and forced checks still use Steam, and the configured lockfile
+is checked before activation.
 
 `MOD_KEEP_GENERATIONS` controls only rollback history. The cache has no
 automatic age or size eviction. File placement uses a verified copy or a
@@ -192,7 +198,12 @@ preserved. Unchanged warm starts hash the active PAKs and copy zero PAKs.
 Use the read-only inventory before cleaning up. The prune command takes the
 server volume's lifecycle lock and removes only superseded object versions
 whose current replacement still verifies. It preserves current items,
-including deselected ones, and leaves damaged slots for recovery.
+including deselected ones, and preserves object versions referenced by the
+active generation or a saved local mod lock. If the current record or its
+PAKs fail verification, every object in that slot is kept for recovery.
+Automatic pruning during activation also keeps rollback generations when a
+durable replacement cannot be verified. After repair the rollback budget
+applies again.
 
 ```bash
 docker compose exec conan conand mods cache
@@ -223,8 +234,11 @@ and can count shared reflink extents more than once.
   `docker compose run --rm --no-deps conan mods apply --force`.
 
 An existing volume seeds the store from surviving verified generations before
-the first managed activation. Interrupted seeding is retryable and leaves the
-rollback sources in place. Already pruned bytes cannot be recovered locally.
+the first managed activation. The recovery update repeats this scan once
+on volumes marked migrated by older builds. That scan can read the retained
+PAKs and repair the store, including when the selection is unchanged or
+explicitly empty. Interrupted seeding is retryable and leaves rollback
+sources in place. Already pruned bytes require another verified source.
 Older runtimes can launch the existing generation layout after downgrade.
 They ignore the durable cache and may re-download items pruned from rollback
 history. Keep the cache directory so an upgrade can reuse it again.

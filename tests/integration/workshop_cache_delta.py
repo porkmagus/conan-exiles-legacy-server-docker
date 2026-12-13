@@ -172,7 +172,9 @@ def run(harness: Harness) -> list[Evidence]:
 
     cache_index = harness.paths.mod_cache_index
     cache_existed = cache_index.is_file()
-    cache_index.unlink(missing_ok=True)  # exactly what an upgraded volume looks like
+    cache_index.unlink(missing_ok=True)
+    store = WorkshopStore(harness.paths, harness.logger())
+    shutil.rmtree(store.root)  # emulate a legacy volume with only rollback generations
     harness.reset_ledger()
     began = time.monotonic()
     warm = harness.manager().sync_with_plan(selection)
@@ -188,10 +190,12 @@ def run(harness: Harness) -> list[Evidence]:
                 and warm.generation is not None
                 and warm.generation.generation_id == generation
                 and cache_existed
+                and store.migrated
+                and all(store.lookup(mod_id) is not None for mod_id in BASE_IDS)
             )
             else "FAIL",
-            "cold start fetched every item; deleting the reuse index (an upgraded "
-            "volume) still reused the retained generation with no SteamCMD call",
+            "cold start fetched every item; an upgraded volume with only retained "
+            "generations rebuilt the durable store with no SteamCMD call",
             {
                 "cold": cold_measured,
                 "warm": warm_measured,
