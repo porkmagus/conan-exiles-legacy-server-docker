@@ -135,11 +135,11 @@ def main() -> int:
         outputs(version=version, ci_run_id=source_ci(revision))
     else:
         label = "candidate" if is_candidate else "release"
-        fields = dict(
-            image=IMAGE, version=version, revision=revision,
-            digest=match(DIGEST, env["DIGEST"], "invalid build digest"),
-            ci_run_id=int(match(RUN_ID, env["CI_RUN_ID"], "invalid CI run ID")),
-        )
+        fields = {
+            "image": IMAGE, "version": version, "revision": revision,
+            "digest": match(DIGEST, env["DIGEST"], "invalid build digest"),
+            "ci_run_id": int(match(RUN_ID, env["CI_RUN_ID"], "invalid CI run ID")),
+        }
         if not is_candidate:
             fields.update(exact_image_smoke=True, latest=env["PUBLISH_LATEST"] == "true")
         write_record(label, **fields)
