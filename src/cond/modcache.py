@@ -500,6 +500,7 @@ class WorkshopStore:
         marker = self.migration_marker
         if not _plain_path(marker):
             raise ModsError("unsafe Workshop cache path")
+        hints = ModCache(self.paths, self.log).load(bootstrap=False)
         expected: dict[int, StagedItem] = {}
         complete: set[int] = set()
         for generation in generations:
@@ -509,7 +510,13 @@ class WorkshopStore:
                     continue
                 if mod_id not in expected:
                     current = self.lookup(mod_id)
-                    expected[mod_id] = current[1] if current is not None else item
+                    known = hints.get(mod_id)
+                    if current is not None:
+                        expected[mod_id] = current[1]
+                    elif known is not None:
+                        expected[mod_id] = StagedItem(mod_id, known.files)
+                    else:
+                        expected[mod_id] = item
                     if current is not None and _verify_item(*current) is None:
                         _sync_directory(self._record(mod_id).parent)
                         complete.add(mod_id)

@@ -289,6 +289,12 @@ def test_damaged_new_current_is_not_replaced_with_a_different_rollback_version(
     shutil.rmtree(newer.directory)
     assert older.directory.is_dir()
     assert item == newer.items()[111]
+    store.migration_marker.unlink()
+    manager.sync(ModSelection(managed=True, ids=()))
+    if pointer_present:
+        assert store.lookup(111)[1] == item
+    else:
+        assert store.lookup(111) is None
 
     restored = _manager(paths, fake_steam, log).sync(selected)
     assert restored.files == newer.files
