@@ -226,9 +226,10 @@ def main() -> None:
         manager = BackupManager(SimpleNamespace(backup_compression_level=9), SimpleNamespace(), log)
         for name, path in fixtures.items():
             payload = work / f"payload-{name}"
-            payload.mkdir()
-            shutil.copyfile(path, payload / path.name)
-            entry = {"path": path.name, "sha256": "0" * 64, "size": path.stat().st_size}
+            saved = payload / "Saved"
+            saved.mkdir(parents=True)
+            shutil.copyfile(path, saved / path.name)
+            entry = {"path": f"Saved/{path.name}", "sha256": sha256_file(path), "size": path.stat().st_size}
             manifest = {"schema": 1, "created_at": "2026-01-01T00:00:00Z", "reason": "bench", "files": [entry]}
             (payload / "manifest.json").write_text(json.dumps(manifest) + "\n")
             for level in (1, 3, 6, 9):
