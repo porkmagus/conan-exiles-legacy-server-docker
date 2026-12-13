@@ -31,7 +31,7 @@ useful: cleanup reads that directory and will not delete a generation it pins.
   "schema": 1,
   "kind": "conand-mod-lock",
   "created_at": "2026-12-12T02:00:00Z",
-  "runtime_version": "1.3.0",
+  "runtime_version": "1.4.0",
   "game_build": "1234567",
   "generation": "9f1c2ab34d56",
   "source": { "kind": "collection", "collection_id": 3051482503 },

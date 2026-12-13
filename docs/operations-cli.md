@@ -40,7 +40,7 @@ installed — not a problem). The JSON schema:
 ```json
 {
   "schema": 1,
-  "version": "1.2.0",
+  "version": "1.4.0",
   "generated_at": 1797034492.69,
   "exit_code": 0,
   "summary": {"pass": 12, "warn": 1, "fail": 0, "unknown": 1, "n/a": 6},

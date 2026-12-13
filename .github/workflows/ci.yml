@@ -361,14 +361,34 @@ jobs:
           sarif_file: trivy-results.sarif
 
       # Comparative evidence, same scanner and database date for both images.
-      # The published v1.2 artifact is public, so this needs no credentials.
-      - name: Pull the published v1.2 baseline for comparison
-        run: docker pull --platform linux/amd64 ghcr.io/porkmagus/conanexileslegacy:1.2.0
+      # The baseline is the newest *published* release, resolved from the public
+      # GHCR tag list at run time. A literal here is guaranteed to rot: CI was
+      # still scanning 1.2.0 two releases after 1.4.0 shipped. Nothing is
+      # guessed either -- if the registry cannot be read, the comparison is
+      # skipped and the warning says so instead of scanning a stale image.
+      - name: Resolve the newest published baseline
+        id: baseline
+        run: |
+          set -euo pipefail
+          ref="$(python3 tools/published_baseline.py)" || ref=""
+          if [[ -z "$ref" ]]; then
+            echo "::warning::could not resolve a published baseline; the comparative scan is skipped"
+          else
+            echo "published baseline: $ref"
+          fi
+          echo "image-ref=$ref" >> "$GITHUB_OUTPUT"
 
-      - name: Scan the published v1.2 baseline (JSON, advisory)
+      - name: Pull the published baseline for comparison
+        if: steps.baseline.outputs.image-ref != ''
+        env:
+          BASELINE_REF: ${{ steps.baseline.outputs.image-ref }}
+        run: docker pull --platform linux/amd64 "$BASELINE_REF"
+
+      - name: Scan the published baseline (JSON, advisory)
+        if: steps.baseline.outputs.image-ref != ''
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: ghcr.io/porkmagus/conanexileslegacy:1.2.0
+          image-ref: ${{ steps.baseline.outputs.image-ref }}
           format: json
           output: trivy-baseline.json
           severity: CRITICAL,HIGH
@@ -386,6 +406,7 @@ jobs:
           exit-code: "0"
 
       - name: Summarise the two scans
+        if: hashFiles('trivy-baseline.json') != '' && hashFiles('trivy-candidate.json') != ''
         run: |
           set -euo pipefail
           python3 - <<'PY'

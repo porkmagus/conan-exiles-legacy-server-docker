@@ -12,7 +12,7 @@
 <p align="center">
   <a href="https://github.com/porkmagus/conanexileslegacy/actions/workflows/ci.yml"><img src="https://github.com/porkmagus/conanexileslegacy/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
   <a href="https://github.com/porkmagus/conanexileslegacy/pkgs/container/conanexileslegacy"><img src="https://img.shields.io/badge/image-ghcr.io%2Fporkmagus%2Fconanexileslegacy%3Alatest-C98A3C?logo=docker&logoColor=white" alt="Container image: ghcr.io/porkmagus/conanexileslegacy:latest"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/published-1.2.0-C98A3C" alt="Published image: 1.2.0"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/published-1.4.0-C98A3C" alt="Published image: 1.4.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-E7DCC7" alt="License: MIT"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/platform-linux%2Famd64-2A3038" alt="Platform: linux/amd64"></a>
   <a href="https://github.com/porkmagus/conanexileslegacy/issues"><img src="https://img.shields.io/badge/support-issues-E7DCC7" alt="Support: GitHub issues"></a>
@@ -37,11 +37,15 @@
 > will not quietly install Enhanced if the branch is unavailable.
 
 > [!NOTE]
-> **Release status.** `:latest` and `:1.2.0` are the same tested digest
-> (`sha256:450d4e3b90db…`, promoted byte-for-byte on 2026-12-12); `:1.1.0` and
-> `:1.0.0` are still pullable. **v1.3 is merged but not released** — no
-> candidate, tag or GitHub Release exists yet, and nothing is claimed as verified
-> beyond the [v1.3 evidence log](docs/development/v1.3-evidence.md).
+> **Release status.** `:latest` and `:1.4.0` are the same published digest
+> (`sha256:59364e3fafd2…`); `:1.3.0`, `:1.2.0`, `:1.1.0` and `:1.0.0` are still
+> pullable. The badge above names the newest release published *as of this
+> commit* — CI does not trust a literal: it resolves the newest published tag
+> from the registry's public tag list (`python3 tools/published_baseline.py`)
+> and compares the candidate against that, so the comparative scan can never
+> silently point at an older release again. What each candidate changed is in
+> [CHANGELOG.md](CHANGELOG.md), and nothing is claimed as verified beyond the
+> evidence logs under [docs/development/](docs/development/).
 
 ## Start here
 
@@ -65,7 +69,7 @@ this, add `ADMIN_PASSWORD` under **Environment variables**, deploy.
 # Conan Exiles Legacy — paste-ready Portainer stack (Docker Standalone only).
 # Setup steps are in the README, under "Portainer".
 #
-# `latest` is the moving release tag. Pin a version tag such as :1.3.0 for a
+# `latest` is the moving release tag. Pin a version tag such as :1.4.0 for a
 # reproducible deployment, or keep :latest to follow releases automatically.
 #
 # Everything here is optional except ADMIN_PASSWORD. Edit values directly in
@@ -131,7 +135,7 @@ docker compose up -d
 docker compose logs -f conan
 ```
 
-That pulls `:latest`. To pin, use `image: ghcr.io/porkmagus/conanexileslegacy:1.3.0`.
+That pulls `:latest`. To pin, use `image: ghcr.io/porkmagus/conanexileslegacy:1.4.0`.
 To build from source: `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`.
 
 [`docker-compose.yml`](docker-compose.yml) is the whole deployment: one
@@ -409,7 +413,8 @@ Development evidence, the v1.3 handoff and design history:
 
 ## Project
 
-**v1.2.0 is the current release; v1.3.0 is merged and unreleased.** v1.1 was
+**v1.4.0 is the current release; `:1.3.0`, `:1.2.0`, `:1.1.0` and `:1.0.0` remain
+pullable.** v1.1 was
 exercised against the real Legacy depot on a native AMD64 host (install, config,
 Workshop, restart, crash recovery, save-on-stop, backup/restore); v1.2 added
 encrypted offsite backups, remote restore, metrics and storage management. v1.3
