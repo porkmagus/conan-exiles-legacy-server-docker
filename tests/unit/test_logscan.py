@@ -317,7 +317,127 @@ def test_a_fatal_message_about_a_missing_package_is_fatal_evidence():
         "LogWindows: Error: Couldn't find file for package /Game/Mods/Example/UI/WBP_Panel",
     ])
     assert summary["missing_package_events"] == 0
+    assert summary["missing_package_evidence"] == []
     assert summary["fatal_events"] == 1
     assert summary["fatal_signatures"][0]["message"] == (
         "Couldn't find file for package /Game/Mods/Example/UI/WBP_Panel"
     )
+
+
+def test_missing_package_evidence_keeps_each_dependent_separate_from_the_missing_asset():
+    summary = summarise([
+        "LogStreaming: Error: Couldn't find file for package /Game/Mods/Source/UI/Missing "
+        "requested by '/Game/Mods/Example/UI/Panel', /Game/ModsShared/Example/UI/Layout, and /Script/Core.Object",
+        "LogStreaming: Error: Missing Dependency: /Game/Mods/Other/UI/Import",
+        "LogStreaming: Error: Dependent package: /Game/Mods/Third/UI/Widget",
+        "LogStreaming: Error: Dependent linker: /Engine/BasicShapes/Cube",
+        "LogStreaming: Error: Found 2 dependent packages...",
+        "LogStreaming: Error: /Game/Mods/Example/UI/Panel",
+        "LogStreaming: Error: '/Game/ModsShared/List/UI/Style'",
+        "LogStreaming: Error: /Game/Mods/Unrelated/UI/Unassociated",
+        "LogStreaming: Error: Couldn't find file for package /Game/Mods/Source/UI/Missing "
+        "requested by async loading code. NameToLoad: /Game/Mods/Unrelated/UI/NameToLoad",
+        "LogLinker: Error: requested by: BlueprintGeneratedClass'/Game/Mods/Last/UI/Final.Final_C'",
+    ])
+
+    assert summary["missing_package_events"] == 2
+    assert summary["missing_package_mapped"] == 2
+    assert summary["missing_package_unmapped"] is None
+    assert [(group["namespace"], group["count"]) for group in summary["namespaces"]] == [("Source", 2)]
+    assert summary["shared_namespaces"] == []
+    assert summary["mod_mapping"] == "unknown"
+    assert summary["missing_package_evidence"] == [
+        {
+            "missing_package": {"path": "/Game/Mods/Source/UI/Missing", "namespace": "Source", "kind": "mod"},
+            "dependents": [
+                {"path": "/Game/Mods/Example/UI/Panel", "namespace": "Example", "kind": "mod"},
+                {"path": "/Game/ModsShared/Example/UI/Layout", "namespace": "Example", "kind": "shared"},
+                {"path": "/Script/Core.Object", "namespace": None, "kind": "unknown"},
+                {"path": "/Game/Mods/Third/UI/Widget", "namespace": "Third", "kind": "mod"},
+                {"path": "/Engine/BasicShapes/Cube", "namespace": None, "kind": "unknown"},
+                {"path": "/Game/ModsShared/List/UI/Style", "namespace": "List", "kind": "shared"},
+                {"path": None, "namespace": None, "kind": "unknown"},
+                {"path": "/Game/Mods/Last/UI/Final.Final_C", "namespace": "Last", "kind": "mod"},
+            ],
+            "count": 2,
+            "dependents_truncated": False,
+        }
+    ]
+
+
+def test_missing_package_evidence_keeps_unknown_packages_distinct():
+    summary = summarise([
+        "LogStreaming: Error: Failed to find file for package <unknown> requested by /Game/Mods/A/UI/One",
+        "LogStreaming: Error: Failed to find file for package <unknown> requested by /Game/ModsShared/B/UI/Two",
+        "LogStreaming: Error: Failed to find file for package /Engine/Fonts/Roboto",
+        "LogStreaming: Error: Found 2 dependent packages...",
+        "LogStreaming: Error: <unknown>",
+        "LogStreaming: Error: /ExamplePlugin/UI/Panel",
+        "LogStreaming: Error: Dependent linker: /Game/Mods/Client/UI/Widget",
+    ])
+
+    first, second, engine = summary["missing_package_evidence"]
+    for event in (first, second):
+        assert event["count"] == 1
+        assert event["missing_package"] == {"path": None, "namespace": None, "kind": "unknown"}
+    assert [ref["namespace"] for ref in first["dependents"]] == ["A"]
+    assert [ref["namespace"] for ref in second["dependents"]] == ["B"]
+    assert engine["missing_package"] == {"path": "/Engine/Fonts/Roboto", "namespace": None, "kind": "unknown"}
+    assert [ref["path"] for ref in engine["dependents"]] == [None, "/ExamplePlugin/UI/Panel", "/Game/Mods/Client/UI/Widget"]
+    assert summary["missing_package_unmapped"] == 1
+
+
+def test_missing_package_evidence_is_bounded_while_legacy_counts_stay_exact():
+    classifier, _stream, _clock = build()
+    warning = "LogStreaming: Error: Could not find file for package /Game/Mods/Source/UI/Panel"
+    classifier.feed(warning)
+    for index in range(100):
+        classifier.feed(f"LogStreaming: Error: Dependent package: /Game/ModsShared/Mod{index}/UI/Panel")
+        classifier.feed(f"{warning}{index}")
+    classifier.feed(warning)
+
+    summary = classifier.summary()
+    evidence = summary["missing_package_evidence"]
+    assert len(evidence) == 40
+    assert summary["missing_package_evidence_dropped_events"] == 61
+    assert summary["missing_package_events"] == 102
+    assert summary["missing_package_mapped"] == 102
+    assert evidence[0]["count"] == 2
+    assert sum(event["count"] for event in evidence) + summary["missing_package_evidence_dropped_events"] == 102
+
+    classifier.feed("LogStreaming: Error: Found 20 dependent packages...")
+    for index in range(20):
+        classifier.feed(f"LogStreaming: Error: /Game/ModsShared/Namespace{index}/UI/Panel")
+    retained = classifier.summary()["missing_package_evidence"][0]
+    assert [ref["namespace"] for ref in retained["dependents"]] == ["Mod0", *[f"Namespace{i}" for i in range(11)]]
+    assert retained["dependents_truncated"] is True
+    assert evidence[0]["dependents_truncated"] is False
+
+
+def test_missing_package_evidence_does_not_link_across_flush_or_reset():
+    classifier, _stream, _clock = build()
+    classifier.feed("LogStreaming: Error: Couldn't find file for package /Game/ModsShared/Example/UI/Missing")
+    snapshot = classifier.summary()["missing_package_evidence"][0]
+    classifier.feed("LogStreaming: Error: Dependent package: /Game/Mods/Observed/UI/Panel")
+    classifier.flush()
+    classifier.feed("LogStreaming: Error: Dependent package: /Game/Mods/Unassociated/UI/Panel")
+    assert snapshot["dependents"] == []
+    assert [ref["namespace"] for ref in classifier.summary()["missing_package_evidence"][0]["dependents"]] == ["Observed"]
+    classifier.reset()
+    assert classifier.summary()["missing_package_evidence"] == []
+    assert classifier.summary()["missing_package_evidence_dropped_events"] == 0
+
+
+def test_overlong_package_paths_do_not_alias_or_change_legacy_grouping():
+    prefix = "/Game/Mods/Source/UI/" + "A" * 200
+    summary = summarise([
+        f"LogStreaming: Error: Couldn't find file for package {prefix}1 requested by {prefix}2",
+        f"LogStreaming: Error: Couldn't find file for package {prefix}3 requested by /Game/Mods/Client/UI/Panel",
+    ])
+
+    assert summary["missing_package_mapped"] == 2
+    first, second = summary["missing_package_evidence"]
+    assert first["missing_package"]["path"] is None
+    assert first["dependents"][0]["path"] is None
+    assert second["missing_package"]["path"] is None
+    assert second["dependents"][0]["path"] == "/Game/Mods/Client/UI/Panel"

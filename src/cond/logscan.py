@@ -2,6 +2,7 @@
 
 Missing packages are counted by the namespace of the missing asset or its
 requester. The engine can emit these warnings during a successful start.
+Structured evidence records the missing package and its observed dependents.
 A fatal block records the crash message, source, dependency chain and explicit
 thread evidence separately. Namespace paths cannot establish Workshop IDs.
 """
@@ -29,6 +30,16 @@ _DEPENDENCY_RE = re.compile(r"^(Missing dependency|Dependent package|Dependent l
 _DUMP_RE = re.compile(r"^\*+DumpDependencies\b", re.IGNORECASE)
 _DUMP_ENTRY_RE = re.compile(r"^(?:(?:Export\s+\d+|Dep\s+\S+\s+(?:Import|Export)\s+\d+)\b|Missing Dependency,)", re.IGNORECASE)
 _DEPENDENT_LIST_RE = re.compile(r"^Found (\d{1,7}) dependent packages?\b", re.IGNORECASE)
+_DEPENDENCY_CATEGORIES = frozenset(("LogStreaming", "LogLinker", "LogAsyncLoading", None))
+_REQUESTED_BY_RE = re.compile(r"\srequested by\b:?\s*", re.IGNORECASE)
+_DEPENDENT_FIELD_RE = re.compile(r"^(?:Dependent packages?|Dependent linkers?|requested by)\b[:\s]*", re.IGNORECASE)
+_PACKAGE_REFERENCE_RE = re.compile(
+    r"(?:(?:[A-Za-z_][A-Za-z0-9_]*)?['\"])?"
+    r"(?:(?P<path>/[\w.+-]+(?:/[\w.+-]+)+(?::[\w.+-]+)?)|<unknown>|\b(?:unknown|none)\b)"
+    r"['\"]?",
+    re.IGNORECASE,
+)
+_PACKAGE_SEPARATOR_RE = re.compile(r"\s*(?:[,;]\s*(?:and\b)?|\band\b)\s*", re.IGNORECASE)
 _CRITICAL_RE = re.compile(r"^(?:===\s*)?Critical error\b", re.IGNORECASE)
 _FATAL_HEADER_RE = re.compile(r"^(?:Fatal error|LowLevelFatalError)\b:?\s*|^Fatal:\s*", re.IGNORECASE)
 _FATAL_DETAIL_RE = re.compile(r"^(?:Assertion failed|Unhandled Exception|SIGSEGV)\b", re.IGNORECASE)
@@ -49,6 +60,9 @@ _SUPERSTRUCT_RE = re.compile(
 )
 
 _MAX_GROUPS = 40
+_MAX_MISSING_EVIDENCE = 40
+_MAX_DEPENDENTS = 12
+_MAX_PACKAGE_PATH = 200
 _MAX_SIGNATURES = 20
 _MAX_THREADS = 20
 _SAMPLE_LIMIT = 3
@@ -91,6 +105,50 @@ class MissingGroup:
             "attribution": self.attribution,
             "count": self.count,
             "samples": list(self.samples),
+        }
+
+
+def _package_path(match: re.Match[str] | None) -> str | None:
+    if match:
+        start, end = match.span("path")
+        if start >= 0 and end - start <= _MAX_PACKAGE_PATH:
+            return match["path"].rstrip(".")
+    return None
+
+
+def _package_reference(path: str | None) -> dict[str, str | None]:
+    match = _MOD_PATH_RE.match(path or "")
+    namespace, kind = _namespace(match) if match else (None, "unknown")
+    return {"path": path, "namespace": namespace, "kind": "mod" if kind == "owner" else kind}
+
+
+@dataclass
+class _MissingEvidence:
+    package: str | None
+    count: int = 0
+    dependents: list[str | None] = field(default_factory=list)
+    dependents_truncated: bool = False
+
+    def observe_dependents(self, text: str, start: int) -> None:
+        while not self.dependents_truncated:
+            match = _PACKAGE_REFERENCE_RE.match(text, start)
+            path = _package_path(match)
+            if path not in self.dependents:
+                if len(self.dependents) == _MAX_DEPENDENTS:
+                    self.dependents_truncated = True
+                    return
+                self.dependents.append(path)
+            separator = _PACKAGE_SEPARATOR_RE.match(text, match.end()) if match else None
+            if not separator:
+                return
+            start = separator.end()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "missing_package": _package_reference(self.package),
+            "dependents": [_package_reference(path) for path in self.dependents],
+            "count": self.count,
+            "dependents_truncated": self.dependents_truncated,
         }
 
 
@@ -294,6 +352,7 @@ class GameLogClassifier:
 
     def _missing(self, text: str, line: str) -> None:
         self._clear_missing()
+        self._start_missing_evidence(text)
         sample = _sample(line, 200)
         path, _, requester = text.partition(" requested by ")
         owner = _MOD_PATH_RE.match(path.lstrip("\"'"))
@@ -321,9 +380,20 @@ class GameLogClassifier:
         return group
 
     def _continue_missing(self, body: str, category: str | None) -> bool:
+        grouped = self._continue_missing_group(body, category)
+        if self._active_missing_evidence is None:
+            return grouped
+        if not self._continue_missing_evidence(body, category):
+            self._active_missing_evidence = None
+            return grouped
+        if not grouped:
+            self._clear_missing_group()
+        return True
+
+    def _continue_missing_group(self, body: str, category: str | None) -> bool:
         if not (self._last_missing_sample or self._last_missing_group):
             return False
-        if category not in ("LogStreaming", "LogLinker", "LogAsyncLoading", None):
+        if category not in _DEPENDENCY_CATEGORIES:
             return False
         dependent_list = _DEPENDENT_LIST_RE.match(body)
         if dependent_list:
@@ -349,10 +419,66 @@ class GameLogClassifier:
             group.add_sample(_sample(body, 200))
         return True
 
-    def _clear_missing(self) -> None:
+    def _start_missing_evidence(self, text: str) -> None:
+        match = _PACKAGE_REFERENCE_RE.match(text)
+        path = _package_path(match)
+        # A headline with no identifiable path is a separate observation.
+        key = path if path is not None else len(self._missing_evidence)
+        evidence = self._missing_evidence.get(key)
+        if evidence is None:
+            if len(self._missing_evidence) == _MAX_MISSING_EVIDENCE:
+                self._missing_evidence_dropped_events += 1
+                return
+            evidence = self._missing_evidence[key] = _MissingEvidence(path)
+        evidence.count += 1
+        self._active_missing_evidence = evidence
+        requester = _REQUESTED_BY_RE.search(text, match.end() if match else 0)
+        if requester:
+            evidence.observe_dependents(text, requester.end())
+
+    def _continue_missing_evidence(self, body: str, category: str | None) -> bool:
+        if category not in _DEPENDENCY_CATEGORIES:
+            return False
+        evidence = self._active_missing_evidence
+        assert evidence is not None
+        dependent_list = _DEPENDENT_LIST_RE.match(body)
+        if dependent_list:
+            self._evidence_dependents_left = int(dependent_list[1])
+            return True
+        dependent = _DEPENDENT_FIELD_RE.match(body)
+        if dependent:
+            evidence.observe_dependents(body, dependent.end())
+            return True
+        if self._evidence_dependents_left and _PACKAGE_REFERENCE_RE.match(body):
+            self._evidence_dependents_left -= 1
+            evidence.observe_dependents(body, 0)
+            return True
+        return _DEPENDENCY_RE.match(body) is not None
+
+    def _clear_missing_group(self) -> None:
         self._last_missing_group: MissingGroup | None = None
         self._last_missing_sample = ""
         self._remaining_dependents = 0
+
+    def _clear_missing(self) -> None:
+        self._clear_missing_group()
+        self._active_missing_evidence: _MissingEvidence | None = None
+        self._evidence_dependents_left = 0
+        # reset() zeros the line count before clearing missing-package state.
+        if self.lines == 0:
+            self._missing_evidence: dict[str | int, _MissingEvidence] = {}
+            self._missing_evidence_dropped_events = 0
+
+    def _missing_evidence_summary(self) -> dict[str, Any]:
+        """Snapshot up to 40 records and 12 distinct dependents per record.
+
+        Paths over 200 characters are unknown. The dropped-event count covers
+        warnings outside the retained records.
+        """
+        return {
+            "missing_package_evidence": [item.as_dict() for item in self._missing_evidence.values()],
+            "missing_package_evidence_dropped_events": self._missing_evidence_dropped_events,
+        }
 
     def flush(self) -> None:
         """Finish classification after the game output stream has been drained."""
@@ -363,7 +489,7 @@ class GameLogClassifier:
     def summary(self) -> dict[str, Any]:
         """Return a snapshot including any fatal block still being read."""
         with self._lock:
-            return self._summary(include_pending=True)
+            return {**self._summary(include_pending=True), **self._missing_evidence_summary()}
 
     def _summary(self, *, include_pending: bool) -> dict[str, Any]:
         mapped = sum(group.count for group in self.groups.values())
