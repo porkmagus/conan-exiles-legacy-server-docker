@@ -5,8 +5,13 @@ image="${1:?pass a local runtime image}"
 fixture="$(mktemp -d)"
 uid=37121
 gid=37122
+volume="conand-entrypoint-${fixture##*/}"
+volume_created=0
 
 cleanup() {
+    if [ "$volume_created" = 1 ]; then
+        docker volume rm "$volume" >/dev/null
+    fi
     docker run --rm --network none --entrypoint /bin/bash         --mount "type=bind,src=$fixture,dst=/fixture" "$image"         -c 'find /fixture -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +' >/dev/null
     rmdir "$fixture"
 }
@@ -44,4 +49,15 @@ test -L "$fixture/server/conand/ownership.txt"
 test -L "$fixture/server/conand/ownership.txt.tmp"
 test -f "$fixture/server/hardlink"
 docker run --rm --network none "${mounts[@]}" "${env_args[@]}" -e SKIP_OWNERSHIP_FIX=true     "$image" config > /dev/null
+# A new named volume must keep its durable content through a new container.
+docker volume create "$volume" >/dev/null
+volume_created=1
+named_mount=(--mount "type=volume,src=$volume,dst=/conanexiles")
+docker run --rm --network none "${named_mount[@]}" "${env_args[@]}" "$image" config > /dev/null
+docker run --rm --network none "${named_mount[@]}" --user "$uid:$gid" \
+    --entrypoint /bin/bash "$image" -ec '
+    test -r /conanexiles/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
+    test -O /conanexiles/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
+    test -d /conanexiles/conand
+'
 printf 'Entry point ownership, opt-out, legacy adoption and nonroot config passed\n'
