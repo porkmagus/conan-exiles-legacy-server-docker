@@ -1,0 +1,3 @@
+# The image and its tests are Linux programs: keep LF on every checkout.
+* text=auto eol=lf
+*.png binary

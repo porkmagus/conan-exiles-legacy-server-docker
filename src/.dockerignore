@@ -1,7 +1,3 @@
-# Docker files
-.dockerignore
-Dockerfile
-
-# Host-side bytecode from tests and compileall is rebuilt inside the image.
+*
+!runtime/**
 **/__pycache__
-**/*.pyc

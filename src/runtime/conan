@@ -1,0 +1,215 @@
+#!/bin/bash
+# Conan Exiles Legacy server: container entrypoint and admin command.
+#
+#   start              check the server and every mod for updates, then run (default)
+#   backup             back up the running or stopped world now
+#   backups            list the backups
+#   verify ARCHIVE     check a backup without touching the world
+#   restore ARCHIVE    put a backup back (server stopped)
+#   status             query the running server
+#   fix-permissions    give all files back to PUID:PGID
+# shellcheck disable=SC2034
+set -uo pipefail
+for part in common config server mods backup; do
+  # shellcheck source=/dev/null
+  source "/opt/conan/$part.sh"
+done
+
+# ---- as root: become PUID:PGID ------------------------------------------------
+as_service() { setpriv --reuid "$PUID" --regid "$PGID" --clear-groups -- "$@"; }
+
+# Change only what is wrong; stay on this mount, never follow or re-own links.
+take_ownership() {
+  find -P "$1" -xdev -depth \( -type d -o -type f -links 1 \) \( ! -uid "$PUID" -o ! -gid "$PGID" \) \
+    -execdir chown -h "$PUID:$PGID" {} +
+  helper own-links "$1" | xargs -0r chown -h "$PUID:$PGID"
+}
+
+prepare_user() {
+  local path
+  integer PUID 1000 1 2147483646
+  integer PGID 1000 1 2147483646
+  sed -i "s/^steam:x:[0-9]*:[0-9]*:/steam:x:$PUID:$PGID:/" /etc/passwd
+  sed -i "s/^steam:x:[0-9]*:/steam:x:$PGID:/" /etc/group
+  find /home/steam /opt/steamcmd -xdev -path "$GAME" -prune -o ! -uid "$PUID" -exec chown -h "$PUID:$PGID" {} +
+  for path in "$GAME" /wine /backups; do
+    [[ -d $path && ! -L $path ]] || die "$path must be a directory, not a link"
+    if ! as_service test -w "$path"; then
+      log "Giving $path to $PUID:$PGID (new folder or changed PUID)."
+      take_ownership "$path"
+      as_service test -w "$path" || die "$path is not writable for $PUID:$PGID. Change its owner on the host, or set PUID/PGID to its owner."
+    elif [[ $(stat -c %g "$path") != "$PGID" ]]; then
+      log "Note: $path belongs to group $(stat -c %g "$path"), not PGID $PGID. If that is not intended, run fix-permissions."
+    fi
+  done
+}
+
+fix_permissions() {
+  [[ $(id -u) == 0 ]] || die "fix-permissions must start as root; do not set 'user:' for it"
+  local path shared
+  for path in "$GAME" /wine /backups; do
+    log "Giving every file in $path to $PUID:$PGID, readable and writable for both."
+    take_ownership "$path"
+    find -P "$path" -xdev \( -type d -o -type f -links 1 \) ! -perm -ug+rw -execdir chmod ug+rwX {} +
+    helper own-links "$path" | xargs -0r chmod ug+rw
+    shared=$(find -P "$path" -xdev -type f -links +1 ! -uid "$PUID" | wc -l)
+    ((shared == 0)) || warn "$shared hard-linked file(s) in $path were skipped; they also exist outside this folder."
+  done
+}
+
+# ---- the server's life ---------------------------------------------------------
+on_stop() {
+  STOPPING=1 SIGNALED=1
+}
+
+start() {
+  local started=$SECONDS
+  RETRY_DELAY=30
+  trap on_stop TERM INT
+  trap cleanup EXIT
+  check_mounts
+  check_settings
+  check_retired_settings
+  exec 9>"$GAME/.lock" || die "Cannot write $GAME as uid $(id -u):$(id -g)"
+  flock -n 9 || die "Another container is already running this server from the same folder."
+  [[ ! -e $GAME/.restore-incomplete ]] || die "A restore was interrupted. Run it again before starting the server (docs/backups.md)."
+
+  check_server
+  sync_mods
+  apply_config
+  [[ ! $STOPPING ]] || stop_early
+  launch
+  supervise "$started"
+}
+
+check_mounts() {
+  local old
+  if mountpoint -q /conanexiles || [[ -n $(ls -A /conanexiles 2>/dev/null) ]]; then
+    [[ -e $MANIFEST ]] || die "The game folder moved inside the container. Change the Compose volume" \
+      "'./server-files:/conanexiles' to './server-files:$GAME' and deploy again. Your files stay where they are (docs/upgrading.md)."
+  fi
+  for old in "$GAME"/{,.}conand/{world-apply,portable-import}.json; do
+    [[ ! -e $old ]] || die "The previous image left an unfinished world restore ($old). Finish it with that image first."
+  done
+}
+
+launch() {
+  export WINEPREFIX=/wine WINEARCH=win64 WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml=' DISPLAY=:99
+  ! grep -qs '^#arch=win32' /wine/system.reg || die "/wine is a 32-bit Wine prefix. Move it away; a new one is created automatically."
+  [[ -e /wine/system.reg ]] || log "Wine: creating a new prefix; this first launch takes longer."
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 # a killed container leaves these behind
+  set -m
+  Xvfb :99 -screen 0 1024x768x24 -nolisten tcp </dev/null >/dev/null 2>&1 9>&- &
+  XVFB=$!
+  set +m
+  for _ in {1..50}; do
+    [[ ! -S /tmp/.X11-unix/X99 ]] || break
+    sleep 0.2
+  done
+  [[ -S /tmp/.X11-unix/X99 ]] || die "The virtual display did not start."
+
+  log "Launching the Legacy server on UDP $GAME_PORT (query $QUERY_PORT, $MAX_PLAYERS players)."
+  cd "$GAME" || die "Cannot enter $GAME"
+  set -m
+  wine "$EXE" -nosteamclient -game -server -log \
+    "-Port=$GAME_PORT" "-QueryPort=$QUERY_PORT" "-MaxPlayers=$MAX_PLAYERS" </dev/null 9>&- &
+  SERVER=$!
+  set +m
+}
+
+supervise() { # START_SECONDS
+  local ready='' answer pause status next_backup=0 next_note=$((SECONDS + 180))
+  while [[ ! $STOPPING ]] && kill -0 "$SERVER" 2>/dev/null; do
+    if [[ ! $ready ]]; then
+      if answer=$(helper a2s "$QUERY_PORT" "${SERVER_NAME:-}" 2>&1); then
+        ready=1 next_backup=$((SECONDS + BACKUP_INTERVAL))
+        log "READY after $((SECONDS - $1))s: $answer"
+      elif ((SECONDS >= next_note)); then
+        next_note=$((SECONDS + 180))
+        log "Still loading; the query port does not answer yet ($answer)."
+      fi
+    fi
+    if [[ $ready ]] && ((SECONDS >= next_backup)) && is_true BACKUP_ENABLED; then
+      next_backup=$((SECONDS + BACKUP_INTERVAL))
+      nice -n 10 ionice -c 3 /opt/conan/conan backup-periodic 9>&- &
+      BACKUP=$!
+    fi
+    sleep $((ready ? 25 : 5)) &
+    pause=$!
+    wait -n "$SERVER" "$pause"
+    kill "$pause" 2>/dev/null
+  done
+  if [[ $STOPPING ]]; then
+    stop_server
+  else
+    wait "$SERVER"
+    status=$?
+    log "ERROR: the game server ended by itself (exit status $status). Docker's restart policy decides what happens next."
+    exit $((status ? status : 1))
+  fi
+}
+
+# Docker allows 180 seconds (stop_grace_period) for all of this.
+stop_server() {
+  local begin=$SECONDS before status forced='' left
+  before=$(world_state)
+  log "Stopping: asking the server to save the world and exit."
+  if ! end_group "$SERVER" INT 110; then
+    warn "The server did not exit within 110 seconds; terminating it."
+    forced=1
+    end_group "$SERVER" TERM 15 || end_group "$SERVER" KILL 5
+  fi
+  wait "$SERVER"
+  status=$?
+  if [[ ! $forced && $status == 0 && $(world_state) != "$before" ]]; then
+    log "Stopping: the world was saved and the server exited cleanly after $((SECONDS - begin))s."
+  else
+    warn "Stopping: a final world save could NOT be confirmed (exit status $status)."
+  fi
+  cleanup
+  if is_true BACKUP_ENABLED; then
+    left=$((170 - (SECONDS - begin)))
+    timeout -k 2 "$left" /opt/conan/conan backup-shutdown || warn "The shutdown backup was not made."
+  fi
+  log "Stopped."
+  [[ ! $forced ]] || exit 1
+  exit 0
+}
+
+world_state() { stat -c '%n %y %s' "$SAVED"/*.db* 2>/dev/null; }
+
+# Leave no game, Wine, Xvfb or backup process behind.
+cleanup() {
+  [[ ! ${BACKUP:-} ]] || kill "$BACKUP" 2>/dev/null
+  if [[ ${SERVER:-} ]]; then
+    kill -KILL -- "-$SERVER" 2>/dev/null
+    timeout -k 1 15 wineserver -k
+    SERVER=''
+  fi
+  [[ ! ${XVFB:-} ]] || end_group "$XVFB" TERM 3 || end_group "$XVFB" KILL 2
+  XVFB=''
+}
+
+# ---- command line ----------------------------------------------------------------
+command=${1:-start}
+if [[ $(id -u) == 0 && $command != health && $command != status ]]; then
+  prepare_user
+  if [[ $command == fix-permissions ]]; then
+    fix_permissions
+    exit
+  fi
+  exec setpriv --reuid "$PUID" --regid "$PGID" --clear-groups -- "$0" "$@"
+fi
+umask 007 # files are for PUID and PGID, and nobody else: several hold passwords
+case $command in
+  start) start ;;
+  backup) make_backup manual ;;
+  backup-periodic | backup-shutdown) make_backup "${command#backup-}" ;;
+  backups) list_backups ;;
+  verify) verify_backup "/backups/$(basename "${2:?ARCHIVE is missing}")" && log "$2 is intact." ;;
+  restore) restore_backup "${2:-}" ;;
+  status) helper a2s "${QUERY_PORT:-27015}" ;;
+  health) helper a2s "${QUERY_PORT:-27015}" "${SERVER_NAME:-}" ;;
+  fix-permissions) fix_permissions ;;
+  *) sed -n '4,10s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
