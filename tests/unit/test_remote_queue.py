@@ -91,18 +91,21 @@ def test_backlog_limit_is_visible_and_refuses_new_work(paths, queue, tmp_path):
 
 def test_running_operations_are_recovered_not_lost(queue, archive):
     op = queue.enqueue(op_for(archive))
-    queue.mark_running(op.op_id)
+    with remotequeue_module.file_lock(queue.transfer_lock):
+        assert queue.claim_due(time.time()).op_id == op.op_id
     assert queue.stats()["running"] == 1
-    assert queue.reconcile() == 1
-    recovered = queue.load()[0]
-    assert recovered.state == STATE_PENDING
-    assert recovered.attempts == 1
+    with remotequeue_module.file_lock(queue.transfer_lock):
+        recovered = queue.claim_due(time.time())
+    assert recovered.op_id == op.op_id
+    assert recovered.state == STATE_RUNNING
+    assert recovered.attempts == 2
 
 
 def test_failed_operations_need_an_explicit_retry(queue, archive):
     op = queue.enqueue(op_for(archive))
-    queue.mark_running(op.op_id)
-    queue.mark_failed(op.op_id, "network down")
+    with remotequeue_module.file_lock(queue.transfer_lock):
+        assert queue.claim_due(time.time()).op_id == op.op_id
+        queue.mark_failed(op.op_id, "network down")
     stats = queue.stats()
     assert stats["failed"] == 1 and stats["last_error"] == "network down"
 
@@ -125,7 +128,10 @@ def test_history_is_trimmed(paths, log, tmp_path):
         path = tmp_path / f"a{index}.tar.gz"
         path.write_bytes(f"payload-{index}".encode())
         op = queue.enqueue(op_for(path, serial=index + 1))
-        queue.mark_uploaded(op.op_id, key="k", sha256="0" * 64, size=1, encryption=None)
+        with remotequeue_module.file_lock(queue.transfer_lock):
+            assert queue.claim_due(time.time()).op_id == op.op_id
+            queue.mark_uploaded(op.op_id, key="k", sha256="0" * 64, size=1, encryption=None)
+        path.unlink()
     assert len([op for op in queue.load() if op.state == STATE_UPLOADED]) == 2
 
 
@@ -133,7 +139,7 @@ def test_corrupt_journal_is_quarantined_not_trusted(paths, log):
     paths.remote_queue.parent.mkdir(parents=True, exist_ok=True)
     paths.remote_queue.write_text("{not json", encoding="utf-8")
     queue = RemoteQueue(paths.remote_queue, log)
-    assert queue.load() == []
+    assert queue.load(quarantine=True) == []
     assert list(paths.state_dir.glob("remote-queue.json.corrupt-*"))
 
 
@@ -367,6 +373,8 @@ def test_view_methods_do_not_write_on_a_corrupt_journal(paths, log, archive):
     paths.remote_queue.write_text("{broken", encoding="utf-8")
     queue = RemoteQueue(paths.remote_queue, log)
     assert queue.stats()["depth"] == 0
+    assert queue.stats()["journal_ok"] is False
+    assert "unreadable" in queue.stats()["last_error"]
     assert queue.protected_paths() == set()
     assert paths.remote_queue.read_text(encoding="utf-8") == "{broken"
 
@@ -443,9 +451,222 @@ def test_a_killed_transfer_completes_after_restart(paths, log, queue, archive):
     client = FakeS3Client()
     _uploader, _events, _statuses = build_uploader(paths, log, queue, client)
     op = queue.enqueue(op_for(archive))
-    queue.mark_running(op.op_id)  # the transfer died with the process
-
+    with remotequeue_module.file_lock(queue.transfer_lock):
+        assert queue.claim_due(time.time()).op_id == op.op_id
+    # Only the durable state survived the previous owner.
     restarted, _events2, _statuses2 = build_uploader(paths, log, queue, client)
-    assert queue.reconcile() == 1
     assert restarted.tick() is True
     assert queue.load()[0].state == STATE_UPLOADED
+
+
+@pytest.fixture
+def upload_cipher(tmp_path, log):
+    import shutil
+    import subprocess
+
+    if shutil.which("age") is None or shutil.which("age-keygen") is None:
+        pytest.skip("age and age-keygen are required")
+    identity = tmp_path / "test.age-key"
+    subprocess.run(["age-keygen", "-o", str(identity)], check=True, capture_output=True)
+    recipient = subprocess.check_output(["age-keygen", "-y", str(identity)], text=True).strip()
+    return AgeCipher(EncryptionSettings(enabled=True, recipient=recipient), log)
+
+
+@pytest.mark.parametrize("manifest_accepted", [False, True], ids=["object-only", "lost-manifest-ack"])
+def test_encrypted_partial_commit_retries_exactly_after_restart(
+    paths, log, queue, archive, upload_cipher, manifest_accepted,
+):
+    from cond.errors import RemoteError
+
+    class InterruptManifestStore(S3Store):
+        def put_manifest(self, manifest, **kwargs):
+            if manifest_accepted:
+                super().put_manifest(manifest, **kwargs)
+            raise RemoteError("simulated connection loss at manifest PUT")
+
+    settings = remote_settings()
+    client = FakeS3Client()
+    interrupted = InterruptManifestStore(settings, log, client=client)
+    op = queue.enqueue(op_for(archive))
+    assert RemoteUploader(settings, paths, log, queue, interrupted, upload_cipher).tick()
+    first_key = interrupted.key(op.backup_id, f"{op.backup_id}-{archive.name}.age")
+    ciphertext = client.data(first_key)
+    assert ciphertext != archive.read_bytes()
+    assert queue.load()[0].state == STATE_PENDING
+
+    restarted_queue = RemoteQueue(paths.remote_queue, log)
+    restarted_store = S3Store(settings, log, client=client)
+    restarted = RemoteUploader(settings, paths, log, restarted_queue, restarted_store, upload_cipher)
+    assert restarted.tick(time.time() + 10_000)
+    assert restarted_queue.load()[0].state == STATE_UPLOADED
+    assert client.data(first_key) == ciphertext
+    manifest = restarted_store.read_manifest(op.backup_id)
+    assert manifest is not None
+    assert manifest.stored_sha256 == hashlib.sha256(ciphertext).hexdigest()
+    assert sorted(client.keys()) == sorted([first_key, restarted_store.manifest_key(op.backup_id)])
+
+
+def test_a_worker_cannot_reclaim_a_job_completed_while_it_waited_for_the_transfer_lock(
+    paths, log, queue, archive, monkeypatch,
+):
+    import contextlib
+
+    client = FakeS3Client()
+    competitor_queue = RemoteQueue(paths.remote_queue, log)
+    competitor, _, _ = build_uploader(paths, log, competitor_queue, client)
+    uploader, _, _ = build_uploader(paths, log, queue, client)
+    queue.enqueue(op_for(archive))
+    real_lock = remotequeue_module.file_lock
+    ran = False
+
+    @contextlib.contextmanager
+    def overlapped(path, **kwargs):
+        nonlocal ran
+        if path.name == "remote.lock" and not ran:
+            ran = True
+            assert competitor.tick()
+        with real_lock(path, **kwargs):
+            yield
+
+    monkeypatch.setattr(remotequeue_module, "file_lock", overlapped)
+    assert uploader.tick() is False
+    op = queue.load()[0]
+    assert op.state == STATE_UPLOADED
+    assert op.attempts == 1
+    assert client.calls.count("put_object") == 2
+
+
+def test_sync_rediscovers_verified_local_archives_and_remembers_surviving_receipts(
+    paths, log, make_settings,
+):
+    import sqlite3
+
+    from cond.backup import BackupManager
+
+    manager = BackupManager(make_settings(), paths, log)
+    paths.saved_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(paths.saved_dir / "game.db") as conn:
+        conn.execute("CREATE TABLE demo (value INTEGER)")
+        conn.execute("INSERT INTO demo VALUES (42)")
+
+    first = manager.create(reason="manual")
+    second = manager.create(reason="manual")
+    invalid = manager.create(reason="scheduled")
+    local_only = manager.create(reason="pre-restore")
+    assert first and second and invalid and local_only
+    assert first.path != second.path
+    invalid.path.with_suffix(".gz.sha256").write_text("0" * 64)
+    queue = RemoteQueue(paths.remote_queue, log, history_limit=1)
+    client = FakeS3Client()
+    uploader, _, _ = build_uploader(paths, log, queue, client)
+    assert uploader.recover_local(manager) == 2
+    assert uploader.drain() == 2
+    assert {op.backup_id for op in queue.load()} == {first.backup_id, second.backup_id}
+    assert uploader.recover_local(manager) == 0
+    # A deleted remote recovery point must not be recreated by sync while
+    # its local archive and a completed upload receipt still exist.
+    for key in list(client.objects):
+        if f"/{first.backup_id}/" in key:
+            client.objects.pop(key)
+    assert uploader.recover_local(manager) == 0
+    assert uploader.drain() == 0
+    assert len(client.keys()) == 2
+
+
+@pytest.mark.parametrize("remote_intact", [True, False])
+def test_replay_uses_matching_remote_archive_or_refuses_damaged_ciphertext(
+    paths, log, queue, archive, upload_cipher, remote_intact,
+):
+    from cond.errors import RemoteError
+
+    class InterruptManifestStore(S3Store):
+        def put_manifest(self, manifest, **kwargs):
+            raise RemoteError("simulated connection loss")
+
+    settings = remote_settings()
+    client = FakeS3Client()
+    store = InterruptManifestStore(settings, log, client=client)
+    op = queue.enqueue(op_for(archive))
+    assert RemoteUploader(settings, paths, log, queue, store, upload_cipher).tick()
+    staged = paths.remote_work / f"upload-{op.op_id}.age"
+    assert staged.stat().st_mode & 0o077 == 0
+    staged.write_bytes(b"x" * staged.stat().st_size)
+    if not remote_intact:
+        client.objects.clear()
+    restarted = RemoteUploader(settings, paths, log, queue, S3Store(settings, log, client=client), upload_cipher)
+    assert restarted.tick(time.time() + 10_000)
+    assert queue.load()[0].state == (STATE_UPLOADED if remote_intact else STATE_FAILED)
+    assert staged.exists() != remote_intact
+    assert len(client.keys()) == (2 if remote_intact else 0)
+
+
+def test_encrypted_retry_exhaustion_keeps_receipt_and_sync_resumes(
+    paths, log, queue, archive, upload_cipher,
+):
+    from cond.errors import RemoteError
+
+    class InterruptManifestStore(S3Store):
+        def put_manifest(self, manifest, **kwargs):
+            raise RemoteError("simulated connection loss")
+
+    settings = remote_settings()
+    client = FakeS3Client()
+    store = InterruptManifestStore(settings, log, client=client)
+    op = queue.enqueue(op_for(archive))
+    uploader = RemoteUploader(settings, paths, log, queue, store, upload_cipher)
+    for _ in range(MAX_ATTEMPTS):
+        assert uploader.tick(time.time() + 10_000)
+    staged = paths.remote_work / f"upload-{op.op_id}.age"
+    prior = staged.read_bytes()
+    assert queue.load()[0].state == STATE_FAILED
+    assert queue.protected_paths(strict=True) == {archive}
+    assert queue.retry_failed() == 1
+    store = S3Store(settings, log, client=client)
+    restarted = RemoteUploader(settings, paths, log, queue, store, upload_cipher)
+    assert restarted.tick(time.time() + 10_000)
+    assert queue.load()[0].state == STATE_UPLOADED
+    key = queue.load()[0].stored_key
+    assert client.data(key) == prior
+    assert not staged.exists()
+
+
+def test_prepared_journal_failure_prevents_any_remote_writes(
+    paths, log, queue, archive, upload_cipher, monkeypatch,
+):
+    settings = remote_settings()
+    client = FakeS3Client()
+    store = S3Store(settings, log, client=client)
+    op = queue.enqueue(op_for(archive))
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "could not commit prepared record")
+
+    monkeypatch.setattr(queue, "mark_prepared", fail)
+    assert RemoteUploader(settings, paths, log, queue, store, upload_cipher).tick()
+    assert queue.load()[0].state == STATE_FAILED
+    assert client.keys() == []
+    assert (paths.remote_work / f"upload-{op.op_id}.age").is_file()
+
+
+def test_low_disk_space_allows_a_prepared_archive_to_finish_and_release_staging(
+    paths, log, queue, archive, upload_cipher,
+):
+    from cond.errors import RemoteError
+
+    class InterruptManifestStore(S3Store):
+        def put_manifest(self, manifest, **kwargs):
+            raise RemoteError("simulated connection loss")
+
+    settings = remote_settings()
+    client = FakeS3Client()
+    assert queue.enqueue(op_for(archive))
+    interrupted = RemoteUploader(
+        settings, paths, log, queue, InterruptManifestStore(settings, log, client=client), upload_cipher,
+    )
+    assert interrupted.tick()
+    assert queue.load()[0].prepared is not None
+    constrained = remote_settings(min_free_gb=10**9)
+    resumed = RemoteUploader(constrained, paths, log, queue, S3Store(constrained, log, client=client), upload_cipher)
+    assert resumed.tick(time.time() + 10_000)
+    assert queue.load()[0].state == STATE_UPLOADED
+    assert not list(paths.remote_work.glob("upload-*.age"))

@@ -19,9 +19,14 @@ key is idempotent in the object store (see :mod:`cond.remote`).
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import random
+import re
+import stat
+import tarfile
+import tempfile
 import threading
 import time
 import uuid
@@ -30,14 +35,14 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from .backup import ArchiveInfo
+from .backup import ARCHIVE_RE, ArchiveInfo, BackupManager
 from .encryption import AgeCipher, recipient_fingerprint
 from .envcfg import RemoteSettings
 from .errors import ConanError, EncryptionError, RemoteError
 from .fsutil import file_lock, free_gb
 from .log import Logger
 from .paths import Paths
-from .remote import MANIFEST_NAME, RemoteManifest, S3Store, sha256_file
+from .remote import MANIFEST_NAME, RemoteManifest, S3Store, archive_check, sha256_file
 
 SCHEMA = 1
 STATE_PENDING = "pending"
@@ -45,6 +50,17 @@ STATE_RUNNING = "running"
 STATE_UPLOADED = "uploaded"
 STATE_FAILED = "failed"
 ACTIVE_STATES = (STATE_PENDING, STATE_RUNNING, STATE_FAILED)
+TRANSFER_TIMEOUT = 0.5
+_OP_ID = re.compile(r"[0-9a-f]{32}")
+
+
+def _sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
 
 class _PermanentFailure(Exception):
     """A local input problem that retrying cannot fix."""
@@ -66,6 +82,7 @@ class RemoteOp:
     sha256: str
     size: int
     created_at: float
+    archive_created_at: str = ""
     state: str = STATE_PENDING
     attempts: int = 0
     next_attempt_at: float = 0.0
@@ -80,6 +97,10 @@ class RemoteOp:
     # written by older versions, which fall back to reading the archive.
     build: str | None = None
     mod_ids: tuple[int, ...] = ()
+    # Frozen before the first remote write. An encrypted operation owns the
+    # exact ciphertext in remote_work until the uploaded state is durable.
+    prepared: RemoteManifest | None = None
+    destination: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -88,15 +109,23 @@ class RemoteOp:
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> RemoteOp:
+        plan = payload.get("prepared")
+        op_id = str(payload["op_id"])
+        if not _OP_ID.fullmatch(op_id):
+            raise ValueError("invalid remote operation identity")
+        state = payload.get("state") or STATE_PENDING
+        if state not in (*ACTIVE_STATES, STATE_UPLOADED):
+            raise ValueError("invalid remote operation state")
         return cls(
-            op_id=str(payload["op_id"]),
+            op_id=op_id,
             backup_id=str(payload["backup_id"]),
             archive=str(payload["archive"]),
             reason=str(payload.get("reason") or "manual"),
             sha256=str(payload["sha256"]),
             size=int(payload["size"]),
             created_at=float(payload.get("created_at") or 0.0),
-            state=str(payload.get("state") or STATE_PENDING),
+            archive_created_at=str(payload.get("archive_created_at") or ""),
+            state=state,
             attempts=int(payload.get("attempts") or 0),
             next_attempt_at=float(payload.get("next_attempt_at") or 0.0),
             last_error=str(payload.get("last_error") or "")[:400],
@@ -107,6 +136,8 @@ class RemoteOp:
             completed_at=float(payload["completed_at"]) if payload.get("completed_at") else None,
             build=str(payload["build"]) if payload.get("build") else None,
             mod_ids=tuple(int(item) for item in payload.get("mod_ids") or ()),
+            prepared=RemoteManifest.from_json(json.dumps(plan).encode()) if plan is not None else None,
+            destination=str(payload.get("destination") or ""),
         )
 
     @property
@@ -138,6 +169,10 @@ class RemoteQueue:
     def lock_path(self) -> Path:
         return self.path.with_name(self.path.name + ".lock")
 
+    @property
+    def transfer_lock(self) -> Path:
+        return self.path.parent / "locks" / "remote.lock"
+
     @contextlib.contextmanager
     def _locked(self):
         with self._thread_lock, file_lock(self.lock_path, timeout=LOCK_TIMEOUT):
@@ -150,71 +185,78 @@ class RemoteQueue:
             return {"schema": SCHEMA, "ops": []}
         except (OSError, ValueError) as error:
             raise RemoteError(f"the remote queue journal is unreadable: {error}") from None
-        if not isinstance(data, dict) or int(data.get("schema", 0)) != SCHEMA:
+        if not isinstance(data, dict) or data.get("schema") != SCHEMA:
             raise RemoteError("the remote queue journal has an unsupported schema")
         ops = data.get("ops")
         if not isinstance(ops, list):
             raise RemoteError("the remote queue journal is malformed")
         return data
 
-    def _write(self, data: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f".{self.path.name}.{uuid.uuid4().hex}.tmp")
-        payload = json.dumps(data, indent=2, sort_keys=True) + "\n"
+    def _read_ops(self) -> list[RemoteOp]:
         try:
-            with open(temporary, "w", encoding="utf-8") as handle:
-                handle.write(payload)
+            return [RemoteOp.from_dict(item) for item in self._read()["ops"]]
+        except (KeyError, TypeError, ValueError, OverflowError, AttributeError):
+            raise RemoteError("the remote queue journal contains an invalid operation") from None
+
+    def _write(self, ops: list[RemoteOp]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary: Path | None = None
+        payload = json.dumps({"schema": SCHEMA, "ops": [op.as_dict() for op in ops]}, indent=2, sort_keys=True)
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp",
+                delete=False, encoding="utf-8",
+            ) as handle:
+                temporary = Path(handle.name)
+                handle.write(payload + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(temporary, 0o600)
             os.replace(temporary, self.path)
-        except BaseException:
-            # An ENOSPC here must not strand a temp file on the data volume.
-            with contextlib.suppress(OSError):
-                temporary.unlink()
-            raise
+            _sync_directory(self.path.parent)
+        finally:
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
 
-    def load(self, *, quarantine: bool = True) -> list[RemoteOp]:
-        """Load and, if needed, quarantine a corrupt journal. Never raises.
-
-        ``quarantine=False`` keeps the call strictly read-only: the journal is
-        left exactly as it is and the caller sees an empty queue. View methods
-        must use it so a status or list command never writes state.
-        """
-        with self._thread_lock:
+    def load(self, *, quarantine: bool = False) -> list[RemoteOp]:
+        """Load the queue for reporting. Safety decisions use a strict read."""
+        try:
+            return self._read_ops()
+        except RemoteError as error:
+            if not quarantine:
+                self.log.error("remote queue journal is unreadable", reason=error.message)
+                return []
+        with self._locked():
             try:
-                data = self._read()
+                return self._read_ops()
             except RemoteError as error:
-                if not quarantine:
-                    self.log.error(
-                        "remote queue journal is unreadable",
-                        reason=error.message,
-                        hint="run `conand backups remote sync` (or restart conand) to quarantine it",
-                    )
-                    return []
                 self.log.error(
-                    "remote queue journal is corrupt; starting a new one",
+                    "remote queue journal is corrupt; preserving it separately",
                     reason=error.message,
-                    hint="pending uploads are lost, but the local archives are untouched",
+                    hint="preserve the old journal and staging when recovering interrupted encrypted uploads",
                 )
-                corrupt = self.path.with_name(f"{self.path.name}.corrupt-{int(self.clock())}")
+                corrupt = self.path.with_name(f"{self.path.name}.corrupt-{uuid.uuid4().hex}")
                 with contextlib.suppress(OSError):
                     os.replace(self.path, corrupt)
+                    _sync_directory(self.path.parent)
                 return []
-            return [RemoteOp.from_dict(item) for item in data["ops"] if isinstance(item, dict)]
 
-    def ops(self) -> list[RemoteOp]:
-        return self.load()
+    def protected_ids(self) -> set[str]:
+        """Strict, read-only snapshot for remote deletion planning."""
+        return {op.backup_id for op in self._read_ops() if op.active}
+
+    @contextlib.contextmanager
+    def protect_active(self):
+        """Hold enqueue exclusion across a single backup's remote deletion."""
+        with self._locked():
+            yield self.protected_ids()
 
     # ---- mutations ------------------------------------------------------
     def _mutate(self, change: Callable[[list[RemoteOp]], Any]) -> Any:
         with self._locked():
-            data = self._read()
-            ops = [RemoteOp.from_dict(item) for item in data["ops"] if isinstance(item, dict)]
+            ops = self._read_ops()
             result = change(ops)
-            data["ops"] = [op.as_dict() for op in self._trim(ops)]
-            data["schema"] = SCHEMA
-            self._write(data)
+            self._write(self._trim(ops))
             return result
 
     def _trim(self, ops: list[RemoteOp]) -> list[RemoteOp]:
@@ -222,7 +264,9 @@ class RemoteQueue:
         if len(completed) <= self.history_limit:
             return ops
         keep = {op.op_id for op in sorted(completed, key=lambda op: op.completed_at or 0, reverse=True)[: self.history_limit]}
-        return [op for op in ops if op.state != STATE_UPLOADED or op.op_id in keep]
+        # Keep receipts for archives still on disk so sync does not recreate
+        # intentionally pruned remote backups when history ages out.
+        return [op for op in ops if op.state != STATE_UPLOADED or op.op_id in keep or Path(op.archive).is_file()]
 
     def enqueue(self, info: ArchiveInfo) -> RemoteOp | None:
         """Queue one finalized archive. Returns None when the backlog is full."""
@@ -234,11 +278,9 @@ class RemoteQueue:
         def change(ops: list[RemoteOp]) -> RemoteOp | None:
             for op in ops:
                 same_content = op.sha256 == info.sha256 and op.size == info.size
-                if (op.backup_id == backup_id or same_content) and op.state in (
-                    STATE_PENDING,
-                    STATE_RUNNING,
-                    STATE_UPLOADED,
-                ):
+                if op.backup_id == backup_id and not same_content:
+                    raise RemoteError(f"backup {backup_id} already belongs to different local bytes")
+                if op.backup_id == backup_id or same_content:
                     return op
             backlog = [op for op in ops if op.active]
             if len(backlog) >= self.max_backlog:
@@ -251,6 +293,7 @@ class RemoteQueue:
                 sha256=info.sha256,
                 size=info.size,
                 created_at=self.clock(),
+                archive_created_at=info.created_at,
                 next_attempt_at=self.clock(),
                 build=info.build,
                 mod_ids=tuple(info.mod_ids),
@@ -274,30 +317,43 @@ class RemoteQueue:
         self.log.info("remote upload queued", backup=backup_id, archive=info.path.name, reason=info.reason)
         return op
 
-    def next_due(self, now: float) -> RemoteOp | None:
-        ops = self.load()
-        due = [op for op in ops if op.state == STATE_PENDING and op.next_attempt_at <= now]
-        if not due:
-            return None
-        return sorted(due, key=lambda op: (op.created_at, op.op_id))[0]
+    def claim_due(self, now: float, *, prepared_only: bool = False) -> RemoteOp | None:
+        """Claim a due job while the caller owns the transfer lock.
 
-    def mark_running(self, op_id: str) -> int:
-        """Move one operation to running and return its attempt number."""
+        A running job seen under that lock has lost its previous owner.
+        """
+        with self._locked():
+            ops = self._read_ops()
+            due = [
+                op for op in ops
+                if (op.state == STATE_RUNNING or (op.state == STATE_PENDING and op.next_attempt_at <= now))
+                and (not prepared_only or op.prepared is not None)
+            ]
+            if not due:
+                return None
+            op = min(due, key=lambda item: (item.created_at, item.op_id))
+            if op.state == STATE_RUNNING:
+                self.log.warn("recovering an interrupted remote upload", backup=op.backup_id)
+            op.state = STATE_RUNNING
+            op.attempts += 1
+            self._write(ops)
+            return op
 
-        def change(ops: list[RemoteOp]) -> int:
+    def mark_prepared(self, op_id: str, manifest: RemoteManifest, destination: str) -> None:
+        def change(ops: list[RemoteOp]) -> None:
             for op in ops:
-                if op.op_id == op_id:
-                    op.state = STATE_RUNNING
-                    op.attempts += 1
-                    return op.attempts
-            return 0
+                if op.op_id == op_id and op.state == STATE_RUNNING and op.prepared is None:
+                    op.prepared = manifest
+                    op.destination = destination
+                    return
+            raise RemoteError("could not freeze the upload record before writing to remote storage")
 
-        return self._mutate(change)
+        self._mutate(change)
 
     def mark_uploaded(self, op_id: str, *, key: str, sha256: str, size: int, encryption: str | None) -> None:
         def change(ops: list[RemoteOp]) -> None:
             for op in ops:
-                if op.op_id == op_id:
+                if op.op_id == op_id and op.state == STATE_RUNNING:
                     op.state = STATE_UPLOADED
                     op.stored_key = key
                     op.stored_sha256 = sha256
@@ -305,13 +361,17 @@ class RemoteQueue:
                     op.encryption = encryption
                     op.completed_at = self.clock()
                     op.last_error = ""
+                    op.prepared = None
+                    op.destination = ""
+                    return
+            raise RemoteError("could not mark the active upload complete")
 
         self._mutate(change)
 
     def mark_failed(self, op_id: str, message: str, *, retry_in: float | None = None) -> RemoteOp | None:
         def change(ops: list[RemoteOp]) -> RemoteOp | None:
             for op in ops:
-                if op.op_id == op_id:
+                if op.op_id == op_id and op.state == STATE_RUNNING:
                     op.last_error = message[:400]
                     if retry_in is None:
                         op.state = STATE_FAILED
@@ -338,28 +398,15 @@ class RemoteQueue:
 
         return self._mutate(change)
 
-    def reconcile(self) -> int:
-        """A transfer that was interrupted is pending again, not lost."""
-        now = self.clock()
-
-        def change(ops: list[RemoteOp]) -> int:
-            count = 0
-            for op in ops:
-                if op.state == STATE_RUNNING:
-                    op.state = STATE_PENDING
-                    op.next_attempt_at = now
-                    count += 1
-            return count
-
-        count = self._mutate(change)
-        if count:
-            self.log.warn("recovering interrupted remote uploads", operations=count)
-        return count
-
     # ---- reporting ------------------------------------------------------
     def stats(self, now: float | None = None) -> dict[str, Any]:
         now = self.clock() if now is None else now
-        ops = self.load(quarantine=False)
+        failure = ""
+        try:
+            ops = self._read_ops()
+        except RemoteError as error:
+            ops = []
+            failure = error.message
         pending = [op for op in ops if op.state == STATE_PENDING]
         running = [op for op in ops if op.state == STATE_RUNNING]
         failed = [op for op in ops if op.state == STATE_FAILED]
@@ -374,17 +421,19 @@ class RemoteQueue:
             "depth": len(pending) + len(running),
             "oldest_pending_age": round(now - oldest, 1) if oldest is not None else None,
             "last_success_at": last,
-            "last_error": failed[-1].last_error if failed else "",
+            "journal_ok": not failure,
+            "last_error": failed[-1].last_error if failed else failure,
         }
 
-    def protected_paths(self) -> set[Path]:
-        return {Path(op.archive) for op in self.load(quarantine=False) if op.active}
+    def protected_paths(self, *, strict: bool = False) -> set[Path]:
+        ops = self._read_ops() if strict else self.load(quarantine=False)
+        return {Path(op.archive) for op in ops if op.active}
 
 
 def retry_delay(attempts: int, *, rng: Callable[[], float] = random.random) -> float:
     """Exponential backoff with jitter, bounded by RETRY_MAX."""
-    base = min(RETRY_MAX, RETRY_BASE * (2 ** max(0, attempts - 1)))
-    return round(base * (0.5 + rng()), 2)
+    base = min(RETRY_MAX, RETRY_BASE * (2 ** min(MAX_ATTEMPTS, max(0, attempts - 1))))
+    return round(min(RETRY_MAX, base * (0.5 + rng())), 2)
 
 
 class RemoteUploader:
@@ -420,13 +469,14 @@ class RemoteUploader:
         self._thread: threading.Thread | None = None
         self._last_disk_warning = 0.0
         self._last_status = 0.0
+        self._checked_staging = False
 
     # ---- lifecycle ------------------------------------------------------
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
-        self.queue.reconcile()
         self._stop.clear()
+        self._checked_staging = False
         self._thread = threading.Thread(target=self._run, name="remote-uploader", daemon=True)
         self._thread.start()
         self.log.info(
@@ -451,7 +501,7 @@ class RemoteUploader:
             )
         else:
             self.log.info("remote uploader stopped")
-        self._thread = None
+            self._thread = None
         self._publish_status()
 
     def _run(self) -> None:
@@ -471,49 +521,42 @@ class RemoteUploader:
         now = self.clock() if now is None else now
         if not self.settings.configured:
             return False
-        if self.settings.min_free_gb and free_gb(self.paths.backups) < self.settings.min_free_gb:
-            if now - self._last_disk_warning > 900:
+        low_space = False
+        if self.settings.min_free_gb:
+            available = free_gb(self.paths.backups)
+            low_space = available < self.settings.min_free_gb
+            if low_space and now - self._last_disk_warning > 900:
                 self._last_disk_warning = now
                 self.log.error(
-                    "remote uploads paused: the backups volume is below BACKUP_REMOTE_MIN_FREE_GB",
-                    free_gib=round(free_gb(self.paths.backups), 2),
+                    "new remote uploads paused: the backups volume is below BACKUP_REMOTE_MIN_FREE_GB",
+                    free_gib=round(available, 2),
                     required=self.settings.min_free_gb,
-                    hint="free space or move /backups; pending uploads are kept, nothing is deleted",
+                    hint="free space or move /backups; prepared uploads can still finish",
                 )
                 self.on_event(
                     "resource",
-                    "Remote uploads paused",
-                    "The backups volume is below BACKUP_REMOTE_MIN_FREE_GB; uploads stay queued.",
+                    "New remote uploads paused",
+                    "The backups volume is below BACKUP_REMOTE_MIN_FREE_GB; new uploads stay queued.",
                 )
-            return False
-        op = self.queue.next_due(now)
-        if op is None:
-            return False
-        # One transfer at a time across processes: the daemon and a manual
-        # `conand backups remote sync` must never race on the same object.
+        # Once the transfer lock is held, only this worker can claim a
+        # due job or recover one left running by an exited process.
         try:
-            with file_lock(self.paths.locks_dir / "remote.lock", timeout=0.5):
+            with file_lock(self.queue.transfer_lock, timeout=TRANSFER_TIMEOUT):
                 try:
-                    op.attempts = self.queue.mark_running(op.op_id)
+                    if not self._checked_staging:
+                        self._cleanup_completed()
+                        self._checked_staging = True
+                    op = self.queue.claim_due(now, prepared_only=low_space)
                 except (ConanError, OSError) as error:
-                    self.log.debug("could not claim the upload", reason=str(error))
+                    self.log.error("could not claim an upload", reason=str(error))
+                    return False
+                if op is None:
                     return False
                 try:
                     self._upload(op)
-                except EncryptionError as error:
-                    # Fail closed: the archive is never uploaded in plaintext.
+                except (EncryptionError, TimeoutError, RemoteError) as error:
                     self._fail(op, error, retry=True)
-                except _PermanentFailure as error:
-                    self._fail(op, error, retry=False)
-                except TimeoutError as error:
-                    # A lock or socket timeout is transient: the operation is
-                    # queued again instead of being failed permanently.
-                    self._fail(op, error, retry=True)
-                except RemoteError as error:
-                    self._fail(op, error, retry=True)
-                except (OSError, ValueError) as error:
-                    self._fail(op, error, retry=False)
-                except Exception as error:  # defensive: never leave an operation "running"
+                except Exception as error:
                     self._fail(op, error, retry=False)
         except TimeoutError:
             self.log.debug("another process owns the remote transfer lock")
@@ -529,93 +572,180 @@ class RemoteUploader:
             processed += 1
         return processed
 
-    def _upload(self, op: RemoteOp) -> None:
+    def recover_local(self, backups: BackupManager) -> int:
+        """Requeue verified, eligible local archives missed by the enqueue path."""
+        count = 0
+        with file_lock(self.paths.locks_dir / "backup.lock", timeout=LOCK_TIMEOUT):
+            known = {(Path(op.archive), op.sha256) for op in self.queue._read_ops()}
+            for archive in backups.archives():
+                match = ARCHIVE_RE.fullmatch(archive.name)
+                if match is None or archive.is_symlink():
+                    continue
+                reason = match["reason"]
+                if not self.settings.queues(reason):
+                    original, _, suffix = reason.rpartition("-")
+                    if not suffix.isdecimal() or not self.settings.queues(original):
+                        continue
+                    reason = original
+                sidecar = archive.with_suffix(archive.suffix + ".sha256")
+                if not sidecar.is_file() or sidecar.is_symlink():
+                    continue
+                try:
+                    with sidecar.open("rb") as handle:
+                        digest, *_ = handle.read(128).decode("ascii").split()
+                    if (archive, digest) in known:
+                        continue
+                    info = backups.verify(archive)
+                except (ConanError, OSError, ValueError, TypeError, tarfile.TarError) as error:
+                    self.log.warn("cannot recover a missed offsite upload", archive=archive.name, reason=str(error))
+                    continue
+                info.reason = reason
+                if self.queue.enqueue(info) is None:
+                    break
+                known.add((archive, digest))
+                count += 1
+        return count
+
+    def _work_file(self, op: RemoteOp) -> Path:
+        return self.paths.remote_work / f"upload-{op.op_id}.age"
+
+    def _local_source(self, op: RemoteOp) -> Path:
         archive = Path(op.archive)
         if not archive.is_file():
-            raise _PermanentFailure(
-                f"the local archive for {op.backup_id} is gone; it was pruned before upload"
-            )
-        actual = sha256_file(archive)
-        if actual != op.sha256:
+            raise _PermanentFailure(f"the local archive for {op.backup_id} is missing")
+        if archive.stat().st_size != op.size or sha256_file(archive) != op.sha256:
             raise _PermanentFailure(f"{archive.name} changed after it was queued")
-        if archive.stat().st_size != op.size:
-            raise _PermanentFailure(f"{archive.name} changed size after it was queued")
+        return archive
 
-        work = self.paths.remote_work
+    def _prepare(self, op: RemoteOp, destination: str) -> tuple[RemoteManifest, Path]:
+        archive = self._local_source(op)
         upload_path = archive
         stored_sha = op.sha256
-        encryption: str | None = None
-        cipher_info = None
-        created_dir = False
-        try:
-            if self.cipher is not None and self.cipher.enabled:
-                work.mkdir(parents=True, exist_ok=True, mode=0o700)
-                created_dir = True
-                if work.stat().st_mode & 0o077:
-                    os.chmod(work, 0o700)
-                upload_path = work / f"{op.backup_id}-{archive.name}.age"
-                with contextlib.suppress(FileNotFoundError):
-                    upload_path.unlink()
-                self.cipher.encrypt(archive, upload_path)
-                stored_sha = sha256_file(upload_path)
-                encryption = "age-x25519"
-                cipher_info = self.cipher.info()
-            key = self.store.key(op.backup_id, upload_path.name)
-            self.store.put_file(key, upload_path, sha256=stored_sha, backup_id=op.backup_id)
-            if op.build is not None or op.mod_ids:
-                build, mod_ids = op.build, tuple(op.mod_ids)
-            else:
-                # Journals written before the facts were recorded: read them
-                # from the archive manifest (one decompression pass).
-                build, mod_ids = _archive_facts(archive)
-            manifest = RemoteManifest(
-                backup_id=op.backup_id,
-                created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(op.created_at)),
-                reason=op.reason,
-                archive_name=upload_path.name,
-                archive_sha256=op.sha256,
-                archive_size=op.size,
-                stored_sha256=stored_sha,
-                stored_size=upload_path.stat().st_size,
-                encryption=(
-                    {
-                        "scheme": "age-x25519",
-                        "recipient": cipher_info.recipient if cipher_info else "",
-                        "fingerprint": recipient_fingerprint(cipher_info.recipient) if cipher_info else "",
-                    }
-                    if encryption
-                    else None
-                ),
-                build=build,
-                mod_ids=mod_ids,
-            )
+        encryption = None
+        archive_name = archive.name
+        if self.cipher is not None and self.cipher.enabled:
+            upload_path = self._work_file(op)
+            work = upload_path.parent
+            work.mkdir(mode=0o700, exist_ok=True)
+            if not stat.S_ISDIR(work.lstat().st_mode):
+                raise _PermanentFailure("offsite staging must be a directory on the backup volume")
+            work.chmod(0o700)
+            # Without a prepared journal entry no remote write could have
+            # started. Discard any incomplete or unjournaled encryption.
+            upload_path.unlink(missing_ok=True)
+            self.cipher.encrypt(archive, upload_path)
+            with upload_path.open("rb") as handle:
+                os.fsync(handle.fileno())
+            _sync_directory(work)
+            _sync_directory(work.parent)
+            stored_sha = sha256_file(upload_path)
+            recipient = self.cipher.info().recipient
+            encryption = {
+                "scheme": "age-x25519",
+                "recipient": recipient,
+                "fingerprint": recipient_fingerprint(recipient),
+            }
+            archive_name = f"{op.backup_id}-{archive.name}.age"
+        if op.build is not None or op.mod_ids:
+            build, mod_ids = op.build, op.mod_ids
+        else:
+            build, mod_ids = _archive_facts(archive)
+        manifest = RemoteManifest(
+            backup_id=op.backup_id,
+            created_at=op.archive_created_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(op.created_at)),
+            reason=op.reason,
+            archive_name=archive_name,
+            archive_sha256=op.sha256,
+            archive_size=op.size,
+            stored_sha256=stored_sha,
+            stored_size=upload_path.stat().st_size,
+            encryption=encryption,
+            build=build,
+            mod_ids=mod_ids,
+        )
+        self.queue.mark_prepared(op.op_id, manifest, destination)
+        return manifest, upload_path
+
+    def _confirm_commit(self, op: RemoteOp, manifest: RemoteManifest) -> None:
+        archive = Path(op.archive)
+        expected_name = f"{op.backup_id}-{archive.name}.age" if manifest.encrypted else archive.name
+        if (
+            manifest.backup_id != op.backup_id
+            or manifest.archive_name != expected_name
+            or manifest.archive_sha256 != op.sha256
+            or manifest.archive_size != op.size
+            or (op.prepared is not None and manifest != op.prepared)
+        ):
+            raise _PermanentFailure("the remote completion manifest conflicts with the queued backup")
+        if self.cipher and self.cipher.enabled and not manifest.encrypted:
+            raise _PermanentFailure("an existing plaintext completion manifest conflicts with encryption policy")
+
+    def _upload(self, op: RemoteOp) -> None:
+        config = self.store.settings
+        destination = hashlib.sha256(json.dumps([config.endpoint, config.bucket, config.prefix]).encode()).hexdigest()
+        manifest = op.prepared
+        if manifest is not None:
+            if op.destination != destination:
+                raise _PermanentFailure("remote destination changed; restore the upload's original configuration to retry")
+            self._confirm_commit(op, manifest)
+        committed = self.store.read_manifest(op.backup_id, required=False)
+        if committed is not None:
+            self._confirm_commit(op, committed)
+            manifest = committed
+            if self.store.verify_manifest(manifest)["checksum"] != "metadata":
+                raise RemoteError("the completed archive has no remote checksum; refusing to acknowledge the upload")
+        else:
+            upload_path = None
+            if manifest is None:
+                manifest, upload_path = self._prepare(op, destination)
+            key = self.store.key(manifest.backup_id, manifest.archive_name)
+            if upload_path is None:
+                remote = self.store.head(key)
+                check, detail = archive_check(manifest, remote)
+                if remote is not None and check != "metadata":
+                    raise _PermanentFailure(f"{detail}; refusing to overwrite it")
+                if remote is None:
+                    if manifest.encrypted:
+                        upload_path = self._work_file(op)
+                        if (
+                            not stat.S_ISDIR(upload_path.parent.lstat().st_mode)
+                            or not upload_path.is_file()
+                            or upload_path.is_symlink()
+                            or upload_path.stat().st_size != manifest.stored_size
+                            or sha256_file(upload_path) != manifest.stored_sha256
+                        ):
+                            raise _PermanentFailure("prepared ciphertext is missing or damaged; preserve the journal and stage")
+                    else:
+                        upload_path = self._local_source(op)
+            if upload_path is not None:
+                self.store.put_file(key, upload_path, sha256=manifest.stored_sha256, backup_id=op.backup_id)
             self.store.put_manifest(manifest)
-            self.queue.mark_uploaded(
-                op.op_id,
-                key=key,
-                sha256=stored_sha,
-                size=manifest.stored_size,
-                encryption=encryption,
-            )
-            self.log.info(
-                "remote backup complete",
-                backup=op.backup_id,
-                key=key,
-                bytes=manifest.stored_size,
-                encrypted=bool(encryption),
-            )
-            self.on_event(
-                "remote",
-                "Offsite backup uploaded",
-                f"Backup {op.backup_id} is verified in remote storage.",
-            )
-        finally:
-            if encryption and upload_path != archive:
-                with contextlib.suppress(OSError):
-                    upload_path.unlink()
-            if created_dir:
-                with contextlib.suppress(OSError):
-                    work.rmdir()
+
+        key = self.store.key(manifest.backup_id, manifest.archive_name)
+        self.queue.mark_uploaded(
+            op.op_id, key=key, sha256=manifest.stored_sha256, size=manifest.stored_size,
+            encryption="age-x25519" if manifest.encrypted else None,
+        )
+        if manifest.encrypted:
+            self._remove_ciphertext(op)
+        self.log.info(
+            "remote backup complete", backup=op.backup_id, key=key, bytes=manifest.stored_size,
+            encrypted=manifest.encrypted,
+        )
+        self.on_event("remote", "Offsite backup uploaded", f"Backup {op.backup_id} is verified in remote storage.")
+
+    def _remove_ciphertext(self, op: RemoteOp) -> None:
+        with contextlib.suppress(OSError):
+            target = self._work_file(op)
+            if stat.S_ISDIR(target.parent.lstat().st_mode):
+                target.unlink(missing_ok=True)
+
+    def _cleanup_completed(self) -> None:
+        if not self.paths.remote_work.is_dir():
+            return
+        for op in self.queue._read_ops():
+            if op.state == STATE_UPLOADED and op.encryption is not None:
+                self._remove_ciphertext(op)
 
     def _fail(self, op: RemoteOp, error: Exception, *, retry: bool) -> None:
         message = getattr(error, "message", None) or str(error)
@@ -623,13 +753,10 @@ class RemoteUploader:
         retrying = bool(retry and op.attempts < MAX_ATTEMPTS)
         delay = retry_delay(op.attempts, rng=self.rng) if retrying else 0.0
         try:
-            if retrying:
-                self.queue.mark_failed(op.op_id, message, retry_in=delay)
-            else:
-                self.queue.mark_failed(op.op_id, message)
+            if self.queue.mark_failed(op.op_id, message, retry_in=delay if retrying else None) is None:
+                return
         except (ConanError, OSError) as record_error:
-            # Recording the failure must never crash the worker; the startup
-            # reconcile moves the operation out of "running" eventually.
+            # A later transfer owner recovers the durable running operation.
             self.log.error(
                 "could not record the upload failure in the journal",
                 backup=op.backup_id,
@@ -708,9 +835,6 @@ class RemoteUploader:
 def _archive_facts(archive: Path) -> tuple[str | None, tuple[int, ...]]:
     """Read build and mod ids from the archive manifest without extracting it."""
     try:
-        import tarfile
-        from tarfile import TarError
-
         with tarfile.open(archive, "r:gz") as tar:
             handle = tar.extractfile(MANIFEST_NAME)
             if handle is None:
@@ -719,5 +843,5 @@ def _archive_facts(archive: Path) -> tuple[str | None, tuple[int, ...]]:
             build = payload.get("build")
             mods = tuple(int(item) for item in payload.get("mod_ids") or [])
             return (str(build) if build else None), mods
-    except (OSError, ValueError, KeyError, TypeError, TarError):
+    except (OSError, ValueError, KeyError, TypeError, tarfile.TarError):
         return None, ()
