@@ -63,7 +63,9 @@ jobs:
           format: sarif
           output: freshness.sarif
           severity: CRITICAL,HIGH
+          scanners: vuln
           ignore-unfixed: true
+          version: v0.77.0
           exit-code: "0"
 
       - name: Upload scan results

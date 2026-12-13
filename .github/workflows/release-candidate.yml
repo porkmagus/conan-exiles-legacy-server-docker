@@ -119,7 +119,9 @@ jobs:
           image-ref: ${{ env.IMAGE }}:${{ env.VERSION }}
           format: table
           severity: CRITICAL,HIGH
+          scanners: vuln
           ignore-unfixed: true
+          version: v0.77.0
           exit-code: "0"
           output: trivy.txt
 
