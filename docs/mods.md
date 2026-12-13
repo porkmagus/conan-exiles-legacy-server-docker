@@ -218,19 +218,23 @@ and can count shared reflink extents more than once.
 
 ### Polling
 
-Workshop update checks follow the game's update policy: one switch
-(`AUTO_UPDATE`) and one cadence (`UPDATE_INTERVAL`).
+Workshop updates are checked **when the server starts or restarts**, never in
+the background, and a mod update never restarts the server by itself.
 
-* Start-up reuses locally verified bytes and costs no bandwidth when nothing
-  changed. Locally verified means "these are the bytes that were verified",
-  not "these are the newest upstream bytes".
-* With `AUTO_UPDATE` true (the default), every `UPDATE_INTERVAL` seconds Steam's
-  public metadata is asked for each managed item's `time_updated` and compared
-  with the record from the last check; a collection's membership is compared
-  too. Only items whose hint moved are fetched; everything else keeps its
-  verified local bytes. This is a change *hint*, not proof: the content hashes
-  still decide what activates. A real change is applied with an immediate
-  restart, as a game update is.
+* Every start counts: `docker restart` / `docker compose restart conan`,
+  `docker compose up` (including a recreate), `conand maintenance request`, a
+  scheduled restart, and a game-update restart.
+* At each start (with `AUTO_UPDATE` true, the default), one request to Steam's
+  public metadata compares each managed item's `time_updated` with the value
+  recorded when its bytes were verified. Only items whose date moved are
+  downloaded; everything else is reused from the verified cache. The date is a
+  change *hint*, not proof: the content hashes still decide what activates.
+  A collection's membership is resolved from Steam at every start as well.
+* While the server runs, nothing is checked. Players keep playing on the
+  verified mods until the next restart. To pick up a mod update now, restart
+  the container: `docker compose restart conan`.
+* If the updated item cannot be downloaded or verified, the server starts on the
+  verified version it already has, logs a warning, and tries again next start.
 * `AUTO_UPDATE: "false"` freezes the game and the managed mods together. A
   `MOD_LOCK_FILE` is never checked or updated: take a new lock to move it.
 * `MOD_UPDATE_CHECK` and `MOD_CHECK_INTERVAL` were retired and are ignored with

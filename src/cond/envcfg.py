@@ -641,7 +641,7 @@ def _resource_settings(reader: _Reader) -> ResourceSettings:
 # Settings removed from the contract. A deployment that still sets one keeps
 # starting; every start logs what replaced it. None of them can loosen a
 # safety rule any more: unavailable or empty sources fail closed, retention is
-# fixed, and Workshop update checks follow AUTO_UPDATE and UPDATE_INTERVAL.
+# fixed, and Workshop items are checked for updates when the server starts.
 RETIRED_SETTINGS: dict[str, str] = {
     "MOD_SKIP_UNAVAILABLE": (
         "an unavailable Workshop item now always stops the change and keeps the active "
@@ -652,12 +652,13 @@ RETIRED_SETTINGS: dict[str, str] = {
         'set MOD_IDS: "" to run vanilla deliberately'
     ),
     "MOD_UPDATE_CHECK": (
-        "managed Workshop items are checked with the game when AUTO_UPDATE is true, "
-        "every UPDATE_INTERVAL seconds; pin a MOD_LOCK_FILE to freeze them"
+        "managed Workshop items are checked for updates whenever the server starts or "
+        "restarts (with AUTO_UPDATE true, the default); nothing polls in the background. "
+        "Pin a MOD_LOCK_FILE or set AUTO_UPDATE false to freeze them"
     ),
     "MOD_CHECK_INTERVAL": (
-        "managed Workshop items are checked every UPDATE_INTERVAL seconds when "
-        "AUTO_UPDATE is true"
+        "Workshop items are only checked when the server starts or restarts; there is "
+        "no background interval any more"
     ),
     "MOD_KEEP_GENERATIONS": (
         "the active and one previous verified mod generation are kept; lock-pinned "

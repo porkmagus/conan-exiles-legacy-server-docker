@@ -108,8 +108,8 @@ Compose file and `.env` when you see the warning.
 | --- | --- | --- |
 | `MOD_SKIP_UNAVAILABLE` | An item that cannot be downloaded stops the change and keeps the active mods. Items with exact, locally verified bytes are never re-downloaded. | Remove the unavailable id from `MOD_IDS` or the collection. |
 | `MOD_ALLOW_EMPTY` | A collection or lockfile that resolves to no items stops the change. | Set `MOD_IDS: ""` to run vanilla deliberately. |
-| `MOD_UPDATE_CHECK` | With `AUTO_UPDATE` true (the default), managed `MOD_IDS` and `MOD_COLLECTION_ID` items are checked with the game every `UPDATE_INTERVAL` seconds and a change restarts the server immediately, like a game update. | To keep mods frozen, pin them with `MOD_LOCK_FILE` (`conand mods lock`), or set `AUTO_UPDATE: "false"` to freeze game and mods together. |
-| `MOD_CHECK_INTERVAL` | Mod checks use `UPDATE_INTERVAL`. | Set `UPDATE_INTERVAL` to the cadence you want for both. |
+| `MOD_UPDATE_CHECK` | Managed `MOD_IDS` and `MOD_COLLECTION_ID` items are checked for updates whenever the server starts or restarts (with `AUTO_UPDATE` true, the default). Nothing polls in the background, and a mod update never restarts the server by itself. | Restart the container (`docker compose restart conan`) to pick up a mod update. To keep mods frozen, pin them with `MOD_LOCK_FILE` (`conand mods lock`), or set `AUTO_UPDATE: "false"` to freeze game and mods together. |
+| `MOD_CHECK_INTERVAL` | There is no background mod check any more. | Restarts, scheduled with `RESTART_SCHEDULE` if you like, are when mods update. |
 | `MOD_KEEP_GENERATIONS` | The active and one previous verified generation are kept; generations referenced by a lockfile stay protected. A value above 2 (up to the old maximum of 10) is still honoured, with a deprecation warning, so the upgrade prunes no history. | Take a lock (`conand mods lock`) of any generation you want to keep, then remove the setting. |
 
 `CONANEXILES_MODS` (for `MOD_IDS`) and `CRAFTING_COST_MULTIPLIER` (for
@@ -303,8 +303,8 @@ Workshop content for a later re-add.
 
 Locally verified bytes are reused without a download: the hashes prove the files
 are the ones that were verified, not that they are the newest upstream version.
-With `AUTO_UPDATE` on, Steam's public metadata is checked every
-`UPDATE_INTERVAL` and only changed items are fetched. With the server stopped,
+With `AUTO_UPDATE` on, Steam's public metadata is checked at every start or
+restart and only changed items are fetched. With the server stopped,
 `conand mods apply --force` re-fetches and SteamCMD-validates every selected
 item deliberately; `conand mods cache` reports the durable cache and its damaged
 or superseded entries. See [mods.md](mods.md#polling).

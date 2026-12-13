@@ -35,10 +35,14 @@ All notable changes to this project are documented here. Format loosely follows
   (deprecated) so an upgrade never prunes rollback history. Unavailable items
   and empty collections or lockfiles always fail closed; `MOD_IDS: ""` is the
   only way to run vanilla.
-- **Behaviour change:** with `AUTO_UPDATE` on (the default), managed `MOD_IDS`
-  and collection items are checked every `UPDATE_INTERVAL` and a changed item
-  restarts the server immediately, as a game update does. Pin mods with
-  `MOD_LOCK_FILE` or set `AUTO_UPDATE: "false"` to keep them frozen.
+- Workshop updates are checked whenever the server starts, including a plain
+  `docker restart`, and at scheduled or game-update restarts, downloading only
+  the items Steam reports as changed. Previously a restart reused the local
+  copies without asking Steam. There is no
+  background mod polling, and a mod update never restarts the server by
+  itself. If an update cannot be downloaded, the server starts on the verified
+  version it already has. `AUTO_UPDATE: "false"` or a `MOD_LOCK_FILE` keeps
+  mods frozen.
 
 ### Deployment and runtime simplification
 

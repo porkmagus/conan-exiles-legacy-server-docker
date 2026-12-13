@@ -65,10 +65,11 @@ that digest plus this prefix copy is your rollback.
   `MOD_UPDATE_CHECK`, `MOD_CHECK_INTERVAL` and `MOD_KEEP_GENERATIONS` from the
   Compose file and `.env`. They are ignored with a warning; the
   [retired settings table](configuration.md#retired-settings) says what replaced
-  each one. If you had `MOD_UPDATE_CHECK=false` and want mods frozen, either
-  pin them with a lockfile (`conand mods lock`, then `MOD_LOCK_FILE`) or set
-  `AUTO_UPDATE: "false"`; otherwise mod updates now restart the server
-  automatically, like game updates. If you set `MOD_KEEP_GENERATIONS` above 2, that
+  each one. Mods are no longer polled: they are checked for updates each
+  time the server starts or restarts, and a mod update never restarts the
+  server by itself. To keep mods frozen even across restarts, pin them with a
+  lockfile (`conand mods lock`, then `MOD_LOCK_FILE`) or set
+  `AUTO_UPDATE: "false"`. If you set `MOD_KEEP_GENERATIONS` above 2, that
   retention is still honoured (with a warning) until you remove it: lock the
   generations you need first.
 * Remove any `build:` section or `WINE32` / `WINE_FLAVOR` build argument;

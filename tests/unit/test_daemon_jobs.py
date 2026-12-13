@@ -7,10 +7,8 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from cond.daemon import BACKUP, MODS_CHECK, REASON_GAME_UPDATE, REASON_MODS, STEAM_CHECK, Daemon, ModCheckResult, State
-from cond.envcfg import ModSelection
+from cond.daemon import BACKUP, REASON_GAME_UPDATE, STEAM_CHECK, Daemon, State
 from cond.jobs import JobResult
-from cond.mods import PreparedMods
 
 
 def _daemon(make_settings, paths, fake_steam, log, **overrides) -> Daemon:
@@ -78,108 +76,6 @@ def test_steam_check_failure_does_not_raise(make_settings, paths, fake_steam, lo
     assert resumed
 
 
-def test_changed_manual_mods_stage_a_prepared_candidate(make_settings, paths, fake_steam, log, monkeypatch, tmp_path) -> None:
-    daemon = _daemon(make_settings, paths, fake_steam, log)
-    staging = tmp_path / "prepared"
-    staging.mkdir()
-    prepared = PreparedMods(
-        staging=staging,
-        ids=(111,),
-        fingerprint="abc",
-        items=(),
-        skipped=(),
-        build="100",
-        created_at=time.time(),
-    )
-    plans: list[tuple] = []
-    monkeypatch.setattr(daemon, "_request_maintenance", lambda reasons, **kwargs: plans.append((reasons, kwargs)))
-
-    daemon._apply_mod_check(JobResult(MODS_CHECK, True, value=ModCheckResult("manual", True, prepared=prepared)))
-
-    assert daemon.prepared_mods is prepared
-    assert plans and plans[0][0] == [REASON_MODS]
-
-
-def test_unchanged_mods_do_nothing(make_settings, paths, fake_steam, log, monkeypatch) -> None:
-    daemon = _daemon(make_settings, paths, fake_steam, log)
-    plans: list[tuple] = []
-    monkeypatch.setattr(daemon, "_request_maintenance", lambda reasons, **kwargs: plans.append((reasons, kwargs)))
-    daemon._apply_mod_check(JobResult(MODS_CHECK, True, value=ModCheckResult("manual", False)))
-    assert plans == []
-    assert daemon.prepared_mods is None
-
-
-def test_prepared_candidate_is_activated_without_downloading(make_settings, paths, fake_steam, log, monkeypatch, tmp_path) -> None:
-    settings = make_settings(mods=ModSelection(managed=True, ids=(111,)))
-    daemon = Daemon(settings, paths, log, steam=fake_steam, run_forever=False)
-    staging = tmp_path / "prepared"
-    staging.mkdir()
-    prepared = PreparedMods(
-        staging=staging,
-        ids=(111,),
-        fingerprint="abc",
-        items=(),
-        skipped=(),
-        build="100",
-        created_at=time.time(),
-    )
-    daemon.prepared_mods = prepared
-    calls: list[str] = []
-    monkeypatch.setattr(daemon.mod_manager, "sync_prepared", lambda selection, candidate: calls.append("prepared") or SimpleNamespace(generation="gen"))
-    monkeypatch.setattr(daemon.mod_manager, "sync_with_plan", lambda selection: (_ for _ in ()).throw(AssertionError("must not download")))
-    monkeypatch.setattr(daemon, "_mods_applied", lambda result: calls.append("applied"))
-
-    assert daemon._prepare_mods() == "gen"
-    assert calls == ["prepared", "applied"]
-    assert not staging.exists(), "the staging copy is removed after activation"
-
-
-def test_prepared_candidate_is_rejected_when_the_build_changed(make_settings, paths, fake_steam, log, tmp_path) -> None:
-    daemon = _daemon(make_settings, paths, fake_steam, log)
-    staging = tmp_path / "prepared"
-    staging.mkdir()
-    prepared = PreparedMods(staging=staging, ids=(111,), fingerprint="abc", items=(), skipped=(), build="100", created_at=time.time())
-    selection = ModSelection(managed=True, ids=(111,))
-
-    assert daemon._prepared_rejection(prepared, selection, "100") is None
-    assert daemon._prepared_rejection(prepared, selection, "101") == "the selection or game build changed"
-    assert daemon._prepared_rejection(prepared, ModSelection(managed=True, ids=(222,)), "100") is not None
-
-    stale = PreparedMods(staging=staging, ids=(111,), fingerprint="abc", items=(), skipped=(), build="100", created_at=1.0)
-    assert "old" in (daemon._prepared_rejection(stale, selection, "100") or "")
-
-
-def test_mod_check_follows_auto_update_and_its_interval(make_settings, paths, fake_steam, log) -> None:
-    settings = make_settings(
-        mods=ModSelection(managed=True, ids=(111,)),
-        auto_update=True,
-        update_interval=1800,
-    )
-    daemon = Daemon(settings, paths, log, steam=fake_steam, run_forever=False)
-    daemon.worker.start()
-    try:
-        now = daemon.timing.now_delay()
-        assert daemon._maybe_start_mod_check(now) is True
-        assert daemon.next_mod_check == now + 1800
-
-        def check(**overrides) -> bool:
-            overrides.setdefault("auto_update", True)
-            other = Daemon(make_settings(**overrides), paths, log, steam=fake_steam, run_forever=False)
-            return other._mods_follow_updates()
-
-        # A collection follows the same cadence; there is no separate interval.
-        assert check(mods=ModSelection(managed=True, source="collection", collection_id=1)) is True
-        # AUTO_UPDATE=false freezes the game and the managed mods together.
-        assert check(mods=ModSelection(managed=True, ids=(111,)), auto_update=False) is False
-        # A lockfile is a pin and an explicit empty list has nothing to check.
-        assert check(mods=ModSelection(managed=True, ids=(111,), source="lock")) is False
-        assert check(mods=ModSelection(managed=True)) is False
-        # An unset selection preserves a hand-managed modlist untouched.
-        assert check(mods=ModSelection(managed=False)) is False
-    finally:
-        daemon.worker.wait_idle(2.0)
-        daemon.worker.stop(2.0)
-
 
 def test_maintenance_waits_for_a_running_backup(make_settings, paths, fake_steam, log) -> None:
     daemon = _daemon(make_settings, paths, fake_steam, log)
@@ -192,43 +88,6 @@ def test_maintenance_waits_for_a_running_backup(make_settings, paths, fake_steam
     assert called == [], "maintenance must not start while the backup writer is active"
     assert daemon._backup_deferred_since == 1000.0
 
-
-def _prepared(staging: Path) -> PreparedMods:
-    staging.mkdir(parents=True, exist_ok=True)
-    return PreparedMods(
-        staging=staging,
-        ids=(111,),
-        fingerprint="abc",
-        items=(),
-        skipped=(),
-        build="100",
-        created_at=time.time(),
-    )
-
-
-def test_dropped_results_release_their_staging(make_settings, paths, fake_steam, log, tmp_path) -> None:
-    daemon = _daemon(make_settings, paths, fake_steam, log)
-    staging = tmp_path / "prepared-drop"
-    result = JobResult(MODS_CHECK, True, value=ModCheckResult("manual", True, prepared=_prepared(staging)))
-
-    on_drop = daemon.worker._on_drop
-    assert on_drop is not None, "the daemon must hook result eviction"
-    on_drop(result)
-    assert not staging.exists(), "an evicted candidate must not leak its staging copy"
-
-
-def test_results_pending_at_shutdown_release_their_staging(make_settings, paths, fake_steam, log, tmp_path) -> None:
-    daemon = _daemon(make_settings, paths, fake_steam, log)
-    staging = tmp_path / "prepared-pending"
-    prepared = _prepared(staging)
-    daemon.worker.start()
-    try:
-        assert daemon.worker.submit(MODS_CHECK, lambda: ModCheckResult("manual", True, prepared=prepared)) is True
-        assert daemon.worker.wait_idle(2.0) is True
-    finally:
-        daemon._cleanup()
-    assert not staging.exists(), "a result nobody applied must still release its staging copy"
-    assert daemon.worker.poll() == [], "the pending result is drained exactly once"
 
 
 def test_a_busy_worker_delays_but_never_drops_a_scheduled_backup(

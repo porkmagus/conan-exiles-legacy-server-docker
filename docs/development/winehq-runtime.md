@@ -211,6 +211,8 @@ integrity check and exit code is from the runtime's log or the host.
 | F4 | `MOD_IDS=880454836` again | restored from the verified cache: `fetched=0 reused=1`, 0.1 s; ready; save confirmed |
 | F5 | `conand backup` while running, then stop, damage the world, then `conand restore <archive> --yes` offline | manual archive created; 9.5 s graceful stop with save confirmed; before restore, `PRAGMA integrity_check` = `ok`; a probe table added to `game.db` was gone after the checksum-verified restore; integrity `ok` |
 | F6 | Recreate the container on the restored world | ready in 67 s; save confirmed; integrity `ok` |
+| M1 | Plain `docker restart` with `MOD_IDS=880454836` and nothing changed upstream (rebuilt candidate with start-time mod checks) | one Steam metadata request: `no Workshop update on Steam`; Pippi reused locally, 0 transfers |
+| M2 | Pippi's recorded `time_updated` rewound to simulate an upstream update, then a plain `docker restart` | world saved; on start, `Workshop update found items=880454836`; only Pippi re-downloaded (about 6 s); verified and activated; ready **85 s** after `docker restart`; Steam's date recorded, so the next start does not download it again |
 | R1 | Candidate on a **copy** of the distro-Wine prefix (still modded from F4) | prefix updated on first start; ready; save confirmed; the updated prefix was archived |
 | R2 | **Rollback**: published `1.5.0-rc.1` digest (distro Wine 10) with the saved distro-Wine prefix and the world just written under WineHQ | ready in 154.6 s; save confirmed; `game.db` integrity `ok` |
 | R3 | Informational only: the published Wine 10 image on the prefix that WineHQ 11 had updated | it started, answered A2S and saved, in one run. This is **not** a supported path: Wine makes no promise about running a prefix that a newer Wine has updated. The documented rollback is R2. |
@@ -278,7 +280,7 @@ The test runner was a disposable `python:3.14-slim` container.
 
 | Gate | Result |
 | --- | --- |
-| Unit suite (`pytest -n 4`) | 872 passed |
+| Unit suite (`pytest -n 4`) | 869 passed (after the mod-check rework) |
 | Ruff, `compileall`, `bash -n`, ShellCheck `--severity=warning` | clean |
 | `check_workflows`, `check_docs`, `check_base_labels`, `check_tracked_files`, `check_compose_settings` (91 supported settings) | pass |
 | `tools/check_compose.sh` | 35 passed, 0 failed, including the reference scenarios below |

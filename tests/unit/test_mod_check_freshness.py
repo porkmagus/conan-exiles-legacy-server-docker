@@ -1,9 +1,10 @@
-"""The change check must not download the pack to find out nothing changed.
+"""The Workshop update check must not download the pack to find out nothing changed.
 
-The Workshop update check (now driven by ``AUTO_UPDATE``) once meant "download all 49
-items on every poll", which is the same incident as a start that re-downloads
-everything. The metadata path is now: verify what is on disk, ask Steam whether
-each item's ``time_updated`` moved, download only the items whose hint moved.
+Every server start (and every maintenance restart) checks the managed items
+against Steam; there is no background polling. A check once meant "download all
+49 items", which is the same incident as a start that re-downloads everything.
+The metadata path is: verify what is on disk, ask Steam whether each item's
+``time_updated`` moved, download only the items whose hint moved.
 
 These tests pin that contract, including the two cases that must never cost a
 transfer: an index with no recorded hint yet (an upgraded volume) and a Steam
@@ -139,38 +140,76 @@ def test_unavailable_metadata_preserves_local_bytes_and_says_unknown(
     assert workshop.calls == 1
 
 
-def test_the_check_job_transfers_nothing_when_steam_agrees(
-    paths: Paths, fake_steam: FakeSteam, log: Logger
-) -> None:
-    manager = _prepare(paths, fake_steam, log)
-    fake_steam.workshop_calls.clear()
-    from cond.daemon import Daemon, ModCheckResult
-
-    workshop = StubWorkshop(stamps={111: 1000, 222: 2000})
-    bare = _Bare(manager, workshop, log)
-    # Prime the baseline, then run the real job twice.
-    Daemon._stale_items(bare, (111, 222), ModCache(paths, log).load(), ModCache(paths, log))  # type: ignore[arg-type]
-    for _ in range(2):
-        result = Daemon._mods_check_job(bare)  # type: ignore[arg-type]
-        assert isinstance(result, ModCheckResult)
-        assert result.changed is False
-        assert result.freshness == "metadata"
-    assert fake_steam.workshop_calls == [], "no SteamCMD download for an unchanged set"
-
-
-def test_delta_prepares_complete_candidate_and_commits_hint_at_activation(paths, fake_steam, log):
+def _daemon(paths: Paths, fake_steam: FakeSteam, log: Logger, make_settings, workshop: StubWorkshop, **overrides):
     from cond.daemon import Daemon
 
-    manager = _prepare(paths, fake_steam, log)
-    _stale(paths, manager, StubWorkshop(stamps={111: 1000, 222: 2000}), log)
-    bare = _Bare(manager, StubWorkshop(stamps={111: 1000, 222: 2999}), log)
+    fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
+    overrides.setdefault("mods", ModSelection(managed=True, ids=(111, 222)))
+    overrides.setdefault("auto_update", True)
+    daemon = Daemon(make_settings(**overrides), paths, log, steam=fake_steam, run_forever=False)
+    daemon.workshop = workshop
+    return daemon
+
+
+def test_a_start_transfers_nothing_when_steam_agrees(paths, fake_steam, log, make_settings) -> None:
+    daemon = _daemon(paths, fake_steam, log, make_settings, StubWorkshop(stamps={111: 1000, 222: 2000}))
+    selection = daemon.settings.mods
+    daemon.mod_manager.sync(selection)
+    fake_steam.workshop_calls.clear()
+    for _ in range(2):  # the first start adopts the baseline, the second compares against it
+        assert daemon._apply_upstream_changes(selection) is None
+    assert fake_steam.workshop_calls == [], "no SteamCMD download for an unchanged set"
+    assert daemon.mod_freshness_label() == "metadata"
+
+
+def test_a_start_fetches_only_the_items_steam_updated(paths, fake_steam, log, make_settings) -> None:
+    daemon = _daemon(paths, fake_steam, log, make_settings, StubWorkshop(stamps={111: 1000, 222: 2000}))
+    selection = daemon.settings.mods
+    daemon.mod_manager.sync(selection)
+    assert daemon._apply_upstream_changes(selection) is None  # baseline recorded
+    daemon.workshop = StubWorkshop(stamps={111: 1000, 222: 2999})
     fake_steam.workshop_files[222] = ["b-new.pak"]
-    result = Daemon._mods_check_job(bare)
-    assert fake_steam.workshop_calls == [(111, 222), (222,)]
-    assert result.changed and result.prepared is not None
-    assert ModCache(paths, log).load().items[222].time_updated == 2000
-    assert manager.active_generation().items()[222].names == ("b.pak",)
-    applied = manager.sync_prepared(manager.settings.mods, result.prepared)
-    assert (applied.reused, applied.fetched) == (1, 1)
-    assert applied.generation.items()[222].names == ("b-new.pak",)
+    fake_steam.workshop_calls.clear()
+
+    generation = daemon._apply_upstream_changes(selection)
+
+    assert fake_steam.workshop_calls == [(222,)], "only the item Steam updated is transferred"
+    assert generation is not None and generation.items()[222].names == ("b-new.pak",)
+    assert generation.items()[111].names == ("a.pak",)
+    assert daemon.mod_manager.active_generation().generation_id == generation.generation_id
     assert ModCache(paths, log).load().items[222].time_updated == 2999
+
+
+def test_a_failed_update_starts_the_verified_installed_version(paths, fake_steam, log, make_settings) -> None:
+    daemon = _daemon(paths, fake_steam, log, make_settings, StubWorkshop(stamps={111: 1000, 222: 2000}))
+    selection = daemon.settings.mods
+    before = daemon.mod_manager.sync(selection)
+    assert daemon._apply_upstream_changes(selection) is None
+    daemon.workshop = StubWorkshop(stamps={111: 1000, 222: 2999})
+    fake_steam.workshop_files[222] = []  # the update download produces no PAK
+
+    assert daemon._apply_upstream_changes(selection) is None, "the caller starts the verified local bytes"
+    assert daemon.mod_manager.active_generation().generation_id == before.generation_id
+    # The new hint is not recorded, so the next start tries the update again.
+    assert ModCache(paths, log).load().items[222].time_updated == 2000
+    assert daemon.mod_freshness_label() == "unknown"
+
+
+def test_a_lockfile_is_never_checked_against_steam(paths, fake_steam, log, make_settings) -> None:
+    workshop = StubWorkshop(stamps={111: 1000, 222: 2999})
+    lock = ModSelection(managed=True, ids=(111, 222), source="lock")
+    daemon = _daemon(paths, fake_steam, log, make_settings, workshop, mods=lock)
+    assert daemon._apply_upstream_changes(lock) is None
+    assert workshop.calls == 0
+    assert daemon._mods_check_upstream() is False
+    assert _daemon(paths, fake_steam, log, make_settings, workshop)._mods_check_upstream() is True
+    assert _daemon(paths, fake_steam, log, make_settings, workshop, mods=ModSelection(managed=True))._mods_check_upstream() is False
+
+
+def test_auto_update_false_freezes_the_mods_too(paths, fake_steam, log, make_settings) -> None:
+    workshop = StubWorkshop(stamps={111: 1000, 222: 2999})
+    daemon = _daemon(paths, fake_steam, log, make_settings, workshop, auto_update=False)
+    daemon.mod_manager.sync(daemon.settings.mods)
+    assert daemon._apply_upstream_changes(daemon.settings.mods) is None
+    assert workshop.calls == 0
+    assert daemon._mods_check_upstream() is False

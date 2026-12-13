@@ -649,6 +649,26 @@ def test_planned_maintenance_stop_is_not_counted_as_a_crash(
     assert daemon.brake.current().crashes == []
 
 
+def test_a_manual_restart_rechecks_managed_mods(prepared, make_settings, log, fake_steam, monkeypatch):
+    """There is no background Workshop polling: every restart is the update check."""
+    from cond.maintenance import REASON_MANUAL
+
+    daemon = build_daemon(prepared, make_settings(), log, fake_steam)
+    thread = start(daemon)
+    wait_for(prepared, lambda value: value.state == State.READY.value)
+    calls: list[str] = []
+    daemon.settings.mods = ModSelection(managed=True, ids=(111,))
+    monkeypatch.setattr(daemon, "_prepare_mods", lambda **kwargs: calls.append("prepared"))
+    daemon._request_maintenance([REASON_MANUAL], due_at=daemon.timing.wall(), policy=POLICY_IMMEDIATE)
+    wait_for(
+        prepared,
+        lambda value: value.maintenance and value.maintenance.get("state") == "done",
+        timeout=15,
+    )
+    stop(daemon, thread, paths=prepared)
+    assert calls == ["prepared"], "a manual restart must prepare (and so re-check) the managed mods"
+
+
 def test_crash_recovery_refuses_to_relaunch_an_unverified_install(
     prepared, make_settings, log, fake_steam, monkeypatch
 ):

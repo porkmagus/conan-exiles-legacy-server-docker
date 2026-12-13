@@ -196,14 +196,18 @@ services:
       # Updates and scheduled restarts
       # ======================================================================
 
-      # Check Steam for new Legacy builds and, for MOD_IDS or
-      # MOD_COLLECTION_ID, for changed Workshop items. A change is applied
-      # with an immediate restart (backup first), even with players online,
-      # so clients and server stay on matching versions. false freezes the
-      # game and the managed mods. A MOD_LOCK_FILE is never updated.
-      # Default: true.
+      # Game: check Steam for a new Legacy build at start and every
+      # UPDATE_INTERVAL; a new build is installed with an immediate restart
+      # (backup first), even with players online, because clients on the new
+      # build cannot join an old server.
+      # Mods (MOD_IDS, MOD_COLLECTION_ID): checked every time the server
+      # starts, e.g. `docker compose restart conan`, and at scheduled or
+      # game-update restarts; only changed items are downloaded. Mod updates
+      # never restart the server by themselves. A MOD_LOCK_FILE is
+      # never updated. false freezes the game and the mods. Default: true.
       # AUTO_UPDATE: "true"
-      # Seconds between those checks. Range: 60-604800. Default: 1800.
+      # Seconds between game build checks while running. Range: 60-604800.
+      # Default: 1800.
       # UPDATE_INTERVAL: "1800"
       # Daily restart times, 24-hour HH:MM in TZ, comma-separated. Empty or
       # unset disables scheduled restarts. Default: unset.

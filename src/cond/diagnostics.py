@@ -204,7 +204,6 @@ def _status_view(paths: Paths) -> dict[str, Any]:
         "generation",
         "next_update_check",
         "next_backup",
-        "next_mod_check",
         "next_restart",
         "next_restart_local",
         "crashes",
