@@ -1,0 +1,181 @@
+name: Publish release
+
+# The release environment must allow only the protected main branch.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Stable version, e.g. 1.6.0 (no leading v)"
+        required: true
+        type: string
+      publish_latest:
+        description: "Also point latest at this release"
+        required: false
+        type: boolean
+        default: true
+      confirm:
+        description: 'Type "publish" to confirm'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-publish
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/porkmagus/conan-exiles-legacy-server-docker
+
+jobs:
+  source:
+    name: Authorize the source revision
+    if: github.repository == 'porkmagus/conan-exiles-legacy-server-docker' && github.ref == 'refs/heads/main' && inputs.confirm == 'publish'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.source.outputs.version }}
+      ci_run_id: ${{ steps.source.outputs.ci_run_id }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Require stable version and successful CI on this main commit
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: python3 tools/release_policy.py stable-source
+
+  build:
+    name: Build, test and publish stable release
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.source.outputs.version }}
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Record build timestamp
+        run: |
+          echo "CREATED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          echo "STAGING=staging-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+      - name: Install skopeo
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq skopeo
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Refuse to overwrite an existing version tag
+        run: |
+          tools/release-registry.sh vacant "${IMAGE}:${VERSION}"
+          tools/release-registry.sh vacant "${IMAGE}:${STAGING}"
+      - name: Build and push an isolated staging image
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: ./src
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE }}:${{ env.STAGING }}
+          build-args: |
+            VERSION=${{ env.VERSION }}
+            REVISION=${{ github.sha }}
+            CREATED=${{ env.CREATED }}
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.VERSION }}
+            org.opencontainers.image.created=${{ env.CREATED }}
+          provenance: mode=max,version=v1
+          sbom: true
+      - name: Test the exact built digest before publishing stable
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          tools/release-registry.sh verify "${IMAGE}:${STAGING}" "$DIGEST"
+          reference="${IMAGE}@${DIGEST}"
+          docker pull --platform linux/amd64 "$reference"
+          [[ "$(docker image inspect --format '{{.Architecture}}' "$reference")" == amd64 ]]
+          [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$reference")" == "$REVISION" ]]
+          [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$reference")" == "$VERSION" ]]
+          docker buildx imagetools inspect "$reference" \
+            --format '{"provenance":{{json .Provenance.SLSA}},"sbom":{{json .SBOM.SPDX}}}' | \
+            python3 tools/release_policy.py verify-build-metadata
+          python3 tools/check_image_cli.py "$reference"
+          tests/integration/entrypoint-ownership.sh "$reference"
+          docker run --rm --platform linux/amd64 --entrypoint bash \
+            -v "$PWD/tests:/tests:ro" "$reference" /tests/integration/run.sh
+          docker run --rm --platform linux/amd64 --entrypoint bash \
+            -v "$PWD/tools:/tools:ro" "$reference" /tools/wine_prefix_smoke.sh
+      - name: Scan the tested digest (findings advisory)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+          format: table
+          severity: CRITICAL,HIGH
+          scanners: vuln
+          ignore-unfixed: true
+          version: v0.77.0
+          exit-code: "0"
+          output: trivy.txt
+      - name: Publish the tested digest under the immutable version
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          test -s trivy.txt
+          tools/release-registry.sh verify "${IMAGE}:${STAGING}" "$DIGEST"
+          tools/release-registry.sh vacant "${IMAGE}:${VERSION}"
+          tools/release-registry.sh copy "${IMAGE}:${VERSION}" "${IMAGE}@${DIGEST}"
+      - name: Point latest at the same tested digest
+        if: inputs.publish_latest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: tools/release-registry.sh copy "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+      - name: Record published version
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          CI_RUN_ID: ${{ needs.source.outputs.ci_run_id }}
+          PUBLISH_LATEST: ${{ inputs.publish_latest }}
+        run: |
+          set -euo pipefail
+          python3 tools/release_policy.py record-release
+          {
+            printf '### Release published\n'
+            printf 'Version: `%s:%s`\n\n' "$IMAGE" "$VERSION"
+            printf 'Digest: `%s`\n\n' "$DIGEST"
+            printf 'Exact-image smoke checks and metadata verification passed.\n\n'
+            printf 'Native gameplay was not tested by this workflow.\n\n'
+            printf 'Latest requested: %s\n\n' "$PUBLISH_LATEST"
+            printf 'Staging tag: `%s`\n\n' "$STAGING"
+            printf '#### Advisory vulnerability scan\n'
+            printf '\x60\x60\x60\n'
+            head -40 trivy.txt
+            printf '\x60\x60\x60\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload publication metadata
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: release-${{ env.VERSION }}-${{ github.run_attempt }}
+          path: release/release.json
+          if-no-files-found: error
+          retention-days: 90

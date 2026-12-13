@@ -1,5 +1,9 @@
 # PR #24 remediation and verification
 
+> Historical audit evidence. The later simplified publication workflow supersedes
+> the manual acceptance and promotion requirements below. See the current
+> [release runbook](../release-runbook.md).
+
 The starting draft was `78afb199e630f3a32a6d0585a871513f578f8abc` on
 `audit/legacy-runtime-hardening`. Its base was
 `a336c7539b21dfc2cb34a06beca519ea0b9c2fa3`, the merged explicit-empty-selection

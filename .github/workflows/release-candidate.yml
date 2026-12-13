@@ -108,7 +108,7 @@ jobs:
             printf '### Candidate published\n\n'
             printf 'Image `%s@%s`\n\n' "$IMAGE" "$DIGEST"
             printf 'Candidate run ID `%s`\n\n' "$GITHUB_RUN_ID"
-            printf 'Complete the short checks in the release runbook before dispatching **Accept release artifact**.\n'
+            printf 'Optional candidate for manual testing. Use Publish release for a stable build from main.\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload candidate evidence
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

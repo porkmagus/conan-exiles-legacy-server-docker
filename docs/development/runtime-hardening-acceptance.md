@@ -1,5 +1,9 @@
 # Runtime hardening acceptance
 
+> Historical native test checklist. Native gameplay remains owner-managed;
+> these checks are not mandatory attestations for the current
+> [publication workflow](../release-runbook.md).
+
 Candidate version suggestion is **v1.6.0**, for the intentional fail-closed
 selection change, offline CLI mutation rule, and durable storage semantics.
 Use the [PR #24 remediation report](pr24-remediation.md) for the current

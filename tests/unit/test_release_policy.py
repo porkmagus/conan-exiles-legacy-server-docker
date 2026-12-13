@@ -1,9 +1,6 @@
 from __future__ import annotations
 
-import hashlib
-import io
 import json
-import zipfile
 
 import pytest
 from tools import release_policy as policy
@@ -11,7 +8,6 @@ from tools import release_policy as policy
 DIGEST = "sha256:" + "a" * 64
 REVISION = "b" * 40
 REPOSITORY = "porkmagus/conan-exiles-legacy-server-docker"
-IMAGE = f"ghcr.io/{REPOSITORY}"
 OLD_REPOSITORY = "porkmagus/conanexileslegacy"
 
 
@@ -28,52 +24,6 @@ def run(run_id: int, workflow: str, *, event: str = "workflow_dispatch", attempt
         "conclusion": "success",
         "run_attempt": attempt,
     }
-
-
-@pytest.fixture
-def evidence(monkeypatch):
-    github = {}
-    artifact_identity = {"image": IMAGE, "digest": DIGEST, "revision": REVISION, "version": "1.6.0-rc.2"}
-    runs = {
-        10: run(10, policy.CANDIDATE, attempt=2),
-        20: run(20, policy.ACCEPTANCE),
-        30: run(30, "ci.yml", event="push"),
-    }
-    records = {
-        10: dict(schema=1, run_id=10, run_attempt=2, ci_run_id=30, **artifact_identity),
-        20: dict(schema=1, run_id=20, run_attempt=1, candidate_run_id=10, candidate_run_attempt=2,
-                 exact_image_smoke=True, functional_checks=dict.fromkeys(policy.FUNCTIONAL_CHECKS, True),
-                 functional_evidence="https://example.com/candidate-acceptance#short-tests", **artifact_identity),
-    }
-    modifications = {}
-
-    def mock_api(path):
-        for run_id, name in ((10, "candidate"), (20, "acceptance")):
-            attempt = records[run_id]["run_attempt"]
-            label = f"{name}-{attempt}"
-            artifact_id = run_id * 100
-            stream = io.BytesIO()
-            with zipfile.ZipFile(stream, "w") as archive:
-                archive.writestr(f"{name}.json", json.dumps(records[run_id]))
-            raw = stream.getvalue()
-            metadata = {
-                "id": artifact_id, "name": label, "expired": False,
-                "size_in_bytes": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest(),
-                "workflow_run": {"id": run_id, "head_sha": runs[run_id]["head_sha"]},
-            }
-            metadata.update(modifications.get(run_id, {}))
-            github[f"actions/artifacts/{artifact_id}/zip"] = raw
-            github[f"actions/runs/{run_id}/artifacts?name={label}"] = json.dumps({"artifacts": [metadata]}).encode()
-        for run_id, data in runs.items():
-            github[f"actions/runs/{run_id}"] = json.dumps(data).encode()
-        if path.startswith("actions/workflows/ci.yml/runs?"):
-            return json.dumps({"workflow_runs": [runs[30]]}).encode()
-        if path.endswith(("-1", "-2", "-3")) and path not in github:
-            return b'{"artifacts":[]}'
-        return github[path]
-
-    monkeypatch.setattr(policy, "api", mock_api)
-    return runs, records, modifications
 
 
 @pytest.mark.parametrize("ref", ["refs/heads/feature", "refs/tags/v1.6.0-rc.1", "refs/pull/24/merge"])
@@ -107,72 +57,73 @@ def test_candidate_entry_point_rejects_version(monkeypatch, version):
         policy.main()
 
 
-def test_authorizes_successful_exact_candidate_and_matching_stable_retag(evidence):
-    assert policy.source_ci(REVISION) == "30"
-    assert policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")["digest"] == DIGEST
-    assert policy.authorization("20", "1.6.0", DIGEST, None)["digest"] == DIGEST
+@pytest.fixture
+def dispatch(monkeypatch, tmp_path):
+    output = tmp_path / "output"
+    for key, value in {
+        "GITHUB_REPOSITORY": REPOSITORY,
+        "GITHUB_EVENT_NAME": "workflow_dispatch",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_SHA": REVISION,
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+    return output
 
 
-@pytest.mark.parametrize(("run_id", "field", "value", "error"), [
-    (10, "conclusion", "failure", "successful upstream main"),
-    (20, "run_attempt", 2, "evidence artifact"),
-    (20, "event", "pull_request", "successful upstream main"),
-    (20, "path", ".github/workflows/ci.yml", "successful upstream main"),
-    (20, "head_repository", {"full_name": "someone/fork"}, "successful upstream main"),
-    (10, "repository", {"full_name": OLD_REPOSITORY}, "successful upstream main"),
-    (10, "head_branch", "feature", "successful upstream main"),
-    (30, "head_sha", "c" * 40, "different commit"),
+@pytest.mark.parametrize(("step", "version"), [
+    ("stable-source", "1.6.0"), ("candidate-source", "1.6.0-rc.1"),
 ])
-def test_refuses_wrong_or_stale_actions_runs(evidence, run_id, field, value, error):
-    runs, _, _ = evidence
-    runs[run_id][field] = value
-    with pytest.raises(policy.PolicyError, match=error):
-        policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")
+def test_dispatch_requires_exact_source_ci(dispatch, monkeypatch, step, version):
+    monkeypatch.setattr("sys.argv", ["release_policy.py", step])
+    monkeypatch.setenv("VERSION", version)
+    monkeypatch.setattr(policy, "api", lambda path: json.dumps({
+        "workflow_runs": [run(30, "ci.yml", event="push")],
+    }).encode())
+    assert policy.main() == 0
+    assert dispatch.read_text() == f"version={version}\nci_run_id=30\n"
 
 
-@pytest.mark.parametrize(("field", "value", "error"), [
-    ("image", f"ghcr.io/{OLD_REPOSITORY}", "different candidate"),
-    ("digest", "sha256:" + "c" * 64, "different candidate"),
-    ("candidate_run_attempt", 1, "different candidate"),
-    ("exact_image_smoke", False, "exact-image smoke"),
-    ("functional_checks", {"gameplay": True}, "functional acceptance"),
-    ("functional_evidence", "https://user:password@example.com/results", "sanitized HTTPS"),
+@pytest.mark.parametrize("version", ["latest", "v1.6.0", "1.6.0-rc.1", "01.6.0", "1.6.0\nTARGET=other"])
+def test_stable_dispatch_rejects_nonstable_versions(dispatch, monkeypatch, version):
+    monkeypatch.setattr("sys.argv", ["release_policy.py", "stable-source"])
+    monkeypatch.setenv("VERSION", version)
+    with pytest.raises(policy.PolicyError, match="form X"):
+        policy.main()
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("head_sha", "c" * 40), ("conclusion", "failure"), ("event", "pull_request"),
+    ("head_branch", "feature"), ("path", ".github/workflows/freshness.yml"),
+    ("repository", {"full_name": OLD_REPOSITORY}),
 ])
-def test_refuses_mismatched_or_incomplete_acceptance(evidence, field, value, error):
-    _, records, _ = evidence
-    records[20][field] = value
-    with pytest.raises(policy.PolicyError, match=error):
-        policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")
+def test_source_ci_rejects_wrong_run(monkeypatch, field, value):
+    ci = run(30, "ci.yml", event="push")
+    ci[field] = value
+    monkeypatch.setattr(policy, "api", lambda path: json.dumps({"workflow_runs": [ci]}).encode())
+    with pytest.raises(policy.PolicyError):
+        policy.source_ci(REVISION)
 
 
-def test_refuses_candidate_from_previous_package(evidence):
-    _, records, _ = evidence
-    records[10]["image"] = f"ghcr.io/{OLD_REPOSITORY}"
-    with pytest.raises(policy.PolicyError, match="candidate repository"):
-        policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")
+def test_source_ci_rejects_missing_run(monkeypatch):
+    monkeypatch.setattr(policy, "api", lambda path: b'{"workflow_runs":[]}')
+    with pytest.raises(policy.PolicyError, match="post-merge CI"):
+        policy.source_ci(REVISION)
 
 
-@pytest.mark.parametrize(("field", "value", "error"), [
-    ("expired", True, "expired"),
-    ("digest", DIGEST, "checksum mismatch"),
-    ("workflow_run", {"id": 234, "head_sha": REVISION}, "associated with another run"),
+@pytest.mark.parametrize(("source", "digest", "valid"), [
+    ("1.6.0", DIGEST, True), ("1.6.0-rc.1", DIGEST, False),
+    ("latest", DIGEST, False), ("1.6.0", "sha256:bad", False),
 ])
-def test_refuses_unusable_artifact(evidence, field, value, error):
-    _, _, metadata = evidence
-    metadata[20] = {field: value}
-    with pytest.raises(policy.PolicyError, match=error):
-        policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")
-
-
-@pytest.mark.parametrize(("source", "digest", "target", "error"), [
-    ("1.6.0", DIGEST, "1.6.0", "map the accepted candidate"),
-    ("1.6.0-rc.2", DIGEST, "9.9.9", "map the accepted candidate"),
-    ("1.5.0", DIGEST, None, "retag source"),
-    ("1.6.0-rc.2", "sha256:" + "d" * 64, "1.6.0", "digest or revision"),
-])
-def test_refuses_different_tags_or_digest(evidence, source, digest, target, error):
-    with pytest.raises(policy.PolicyError, match=error):
-        policy.authorization("20", source, digest, target)
+def test_retag_source(dispatch, monkeypatch, source, digest, valid):
+    monkeypatch.setattr("sys.argv", ["release_policy.py", "retag-source"])
+    monkeypatch.setenv("SOURCE", source)
+    monkeypatch.setenv("DIGEST", digest)
+    if valid:
+        assert policy.main() == 0
+    else:
+        with pytest.raises(policy.PolicyError):
+            policy.main()
 
 
 @pytest.mark.parametrize(("source", "revision", "packages", "error"), [
