@@ -461,6 +461,14 @@ class StartupProgress:
         self.transfer_state = "running"
         self.steam(SteamEvent("batch", detail=f"batch running | {len(ids)} item(s) requested"))
 
+    def workshop_transfer_finished(self, *, complete: bool) -> None:
+        self.transfer_state = "complete" if complete else "interrupted"
+        self.last_activity = ""
+        self.last_activity_mono = 0.0
+        self._clear_transfer()
+        outcome = "complete" if complete else "ended with errors"
+        self.note("STEAM", f"transfer batch {outcome} | {self.transfer_done}/{self.transfer_total} confirmed")
+
     def steam(self, event: SteamEvent) -> None:
         """Apply one parsed SteamCMD event, honouring the output throttles."""
         now = self.clock()

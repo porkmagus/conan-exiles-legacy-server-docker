@@ -397,9 +397,20 @@ class SteamClient:
         """
         if not ids:
             return
+        reporter = self.reporter
+        scope = reporter.steam_scope() if reporter is not None else None
+        if reporter is not None and scope is not None:
+            reporter.workshop_batch(ids)
+        complete = False
+        try:
+            self._workshop_download(ids, install_dir, verify=verify)
+            complete = True
+        finally:
+            if reporter is not None and scope is not None and reporter.steam_scope() == scope:
+                reporter.workshop_transfer_finished(complete=complete)
+
+    def _workshop_download(self, ids: tuple[int, ...], install_dir: Path, *, verify: bool) -> None:
         suffix = " validate" if verify else ""
-        if self.reporter is not None and self.reporter.steam_scope() is not None:
-            self.reporter.workshop_batch(ids)
         lines = "\n".join(
             f"workshop_download_item {WORKSHOP_APP_ID} {item}{suffix}" for item in ids
         )

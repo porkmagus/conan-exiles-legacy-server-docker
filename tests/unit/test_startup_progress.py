@@ -210,6 +210,8 @@ def test_workshop_delta_preserves_selection_totals_across_steam_retries(
     assert live["local_verified"] == live["cached"] == 2
     assert live["transfer_needed"] == live["downloaded"] == 1
     assert live["failed"] == 0
+    assert live["transfer_total"] == live["transfer_done"] == 1
+    assert live["batch"] is None and live["transfer_state"] == "complete"
     output = read_log(log)
     assert "[STEAM] batch running | 1 item(s) requested" in output
     assert output.count("[WORKSHOP 2/3] Mod 1002 | downloaded") == 1

@@ -1391,6 +1391,7 @@ class Daemon:
         except ConanError as error:
             plan.mark_failed(error.message)
             self.progress.fail(error.message)
+            self.progress.fail(error.message)
             self.log.error("maintenance failed", reason=error.message)
             self._notify(
                 "maintenance-failed",
