@@ -471,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     root = options.keep or Path(tempfile.mkdtemp(prefix="conand-workshop-"))
     if options.keep:
         root.mkdir(parents=True, exist_ok=True)
-    harness = Harness(root, item_bytes=options.item_bytes)
+    harness = Harness(root.resolve(), item_bytes=options.item_bytes)
     started = time.monotonic()
     try:
         results = run(harness)
