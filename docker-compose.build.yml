@@ -1,15 +1,7 @@
-# Local build overlay — development and source builds.
-#
+# Build the image from this checkout instead of pulling it:
 #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-#
-# It reuses everything in docker-compose.yml (env file, ports, volumes, limits)
-# and only replaces the image with a local build.
 services:
   conan:
     image: conan-exiles-legacy-server-docker:local
     build:
       context: ./src
-      args:
-        VERSION: "${CONAND_VERSION:-1.3.0-dev}"
-        REVISION: "${CONAND_REVISION:-local}"
-        CREATED: "${CONAND_CREATED:-unknown}"

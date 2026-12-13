@@ -1,18 +1,11 @@
-# Conan Exiles Legacy Server — paste-ready Portainer stack (Docker Standalone only).
-# Setup steps are in the README, under "Portainer".
-# Named-volume alternative for the web editor. For Arcane's browsable Project
-# Workspace or CLI deployments, use the root docker-compose.yml instead.
+# Conan Exiles Legacy server for Portainer: Stacks -> Add stack -> Web editor.
 #
-# `latest` is the moving release tag. Pin a version tag such as :1.4.0 for a
-# reproducible deployment, or keep :latest to follow releases automatically.
+# The same deployment as docker-compose.yml in the repository, with named
+# volumes instead of folders. Every optional setting is explained there and can
+# be added to `environment:` below unchanged.
 #
-# Everything here is optional except ADMIN_PASSWORD. Edit values directly in
-# this file; Portainer's "Environment variables" panel also works for any name.
-# The root docker-compose.yml lists every supported setting with its default
-# and range; any of them can be added to `environment:` below unchanged.
-#
-# Do not publish port 25575 unless you have enabled RCON with a strong password
-# and restricted it to a private network.
+# Upgrading from an image before 2.0? The game volume now belongs at
+# /home/steam/server-files. Read docs/upgrading.md first.
 services:
   conan:
     image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
@@ -20,35 +13,35 @@ services:
     init: true
     restart: unless-stopped
     stop_grace_period: 180s
-    security_opt:
-      - no-new-privileges:true
     environment:
-      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in this stack's environment variables}"
       SERVER_NAME: "Conan Exiles Legacy"
+      # Password for the in-game admin panel. This takes it from Portainer's
+      # "Environment variables" panel; you can also write it here.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      # Password players need to join. Empty means no password.
+      SERVER_PASSWORD: ""
+      MAX_PLAYERS: "20"
       TZ: "UTC"
+      # Workshop ids in load order. Commented out: your modlist.txt is kept.
+      # MODS: "880454836,1823412793"
+      PUID: "1000"
+      PGID: "1000"
+      # Keep `ports:` equal to GAME_PORT, GAME_PORT + 1 and QUERY_PORT.
       GAME_PORT: "7777"
-      PINGER_PORT: "7778"
       QUERY_PORT: "27015"
-      # Crash recovery. Keep the brake on unless nothing else watches the
-      # container: it persists across restarts, and one command clears it —
-      #   docker exec -it <container> conand crash-brake reset
-      CRASH_BRAKE_ENABLED: "true"
-      CRASH_BRAKE_MAX_CRASHES: "5"
-      CRASH_BRAKE_WINDOW_SECONDS: "1800"
-      # Unattended hosting instead: keep retrying with a bounded backoff.
-      # CRASH_BRAKE_ENABLED: "false"
-      # Commented on purpose: an absent MOD_IDS preserves the volume's modlist.
-      # MOD_IDS: "" runs vanilla (keeping the Workshop cache); remove this line
-      # entirely to use MOD_COLLECTION_ID, MOD_LOCK_FILE or a hand-managed list.
-      # MOD_IDS: "901911361"
     ports:
       - "7777:7777/udp"
       - "7778:7778/udp"
       - "27015:27015/udp"
     volumes:
-      - legacy_data:/conanexiles
+      - legacy_data:/home/steam/server-files
       - legacy_wine:/wine
       - legacy_backups:/backups
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   legacy_data:

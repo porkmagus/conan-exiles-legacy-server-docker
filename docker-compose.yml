@@ -1,502 +1,126 @@
-# Conan Exiles Legacy Server: the deployment and its complete
-# configuration reference in one file. Works with `docker compose up -d` and as
-# an Arcane project without any other file.
+# Conan Exiles Legacy server. This file is the whole deployment and lists every
+# supported setting; no other file is needed.
 #
-# QUICK START
-#   1. Set ADMIN_PASSWORD below (or in the shell / project .env).
-#   2. Change SERVER_NAME and anything else you want; everything else is optional.
-#   3. docker compose up -d     (Arcane: paste this file as a project, deploy)
-#   The first start downloads the Legacy server (several GB) before it is ready.
+#   1. Set SERVER_NAME and ADMIN_PASSWORD below.
+#   2. docker compose up -d        (Arcane: paste this file as a project and deploy)
+#   3. docker compose logs -f      The first start downloads several GB.
 #
-# HOW TO READ AND EDIT THIS FILE
-#   * Active lines are what a fresh vanilla server needs. Every other supported
-#     setting is listed under them as a commented `# NAME: "value"` line.
-#     Commented lines show the built-in default where one exists, so
-#     uncommenting one changes nothing until you edit its value.
-#   * To use a setting, delete the leading `# ` and keep the six-space indent.
-#   * Quote every value. Booleans accept true/false, 1/0, yes/no or on/off.
-#   * Unset is not empty. A commented (absent) setting means "keep what is
-#     there / use the default". An empty value ("") is an explicit request and
-#     for some settings, such as MOD_IDS, an empty value removes things.
-#   * The runtime validates every value at start-up and refuses to start on a
-#     bad one, listing all problems at once (exit code 78).
-#   * Write a literal value directly, e.g. SERVER_NAME: "My Server". A
-#     `${NAME:-fallback}` value is filled in by Compose from the shell, then
-#     the project .env, then the fallback. A literal written here always wins.
-#     In any literal, write `$$` for each `$` so Compose does not interpolate it.
+# Every start and restart checks Steam for a newer Legacy server and for newer
+# versions of all mods in MODS, and downloads only what changed.
 #
-# UPGRADING FROM AN EARLIER VERSION OF THIS FILE
-#   * Keep the three volume paths below: they hold the world, the Wine prefix
-#     and the backups.
-#   * Settings kept in a project .env still apply through `env_file` below.
-#     A value written in this file wins over the same name in .env.
-#   * MOD_IDS stays commented on purpose. If your server's mods came from
-#     MOD_IDS, MOD_COLLECTION_ID or MOD_LOCK_FILE, copy that one setting into
-#     this file (or keep it in .env). Leaving all three unset keeps the current
-#     modlist exactly as it is; it never clears mods.
-#   * Retired settings are listed in docs/migration.md. The server still starts
-#     with them and logs which setting replaced each one; delete them when you
-#     see the warning.
+# Lines starting with "# NAME:" are optional settings: remove the "# " to use
+# one. A setting that stays commented keeps whatever the game's INI files say.
+# In passwords, write $$ for each $.
+#
+# Upgrading from an image before 2.0? Read docs/upgrading.md first: the game
+# folder's path inside the container changed.
 name: conanexileslegacy
 
 services:
   conan:
-    # Published multi-stage image (linux/amd64). `latest` follows releases.
-    # Pin a version tag or a digest for a reproducible deployment, e.g.
-    #   image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z
-    #   image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>
-    # To build from source instead, add the optional overlay:
-    #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+    # Pin a release with :X.Y.Z or @sha256:<digest> instead of :latest if you like.
     image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
-    # The game is a Windows x86-64 build run under WineHQ; amd64 hosts only.
     platform: linux/amd64
-    # A minimal init reaps Wine's helper processes and forwards signals.
     init: true
-    # Restart after a crash or a host reboot, but not after `docker compose stop`.
+    # Restarts after a crash or host reboot, not after `docker compose stop`.
     restart: unless-stopped
-    # How long Docker waits after SIGTERM before SIGKILL. The runtime saves the
-    # world and stops the game within this budget; keep it equal to
-    # STOP_GRACE_SECONDS below. Default 180 seconds.
-    stop_grace_period: "${STOP_GRACE_SECONDS:-180}s"
-    # The runtime drops to PUID/PGID itself; nothing may regain privileges.
-    security_opt:
-      - no-new-privileges:true
-
-    # Optional project .env: injected when it exists, ignored when it does not.
-    # Every variable in it reaches the container, including ones commented out
-    # below, so remove a setting from .env as well when you want it unset.
-    # Values written under `environment:` win over .env.
-    env_file:
-      - path: .env
-        required: false
+    # Time to save the world, stop and back up. Do not lower it.
+    stop_grace_period: 180s
 
     environment:
-      # ======================================================================
-      # Server identity (active)
-      # ======================================================================
+      # ---- Server --------------------------------------------------------------
+      # Name in the server browser.
+      SERVER_NAME: "Conan Exiles Legacy"
+      # Password for the in-game admin panel. Empty keeps the one in the INI file.
+      ADMIN_PASSWORD: ""
+      # Password players need to join. Empty means no password.
+      SERVER_PASSWORD: ""
+      # Player limit, 1-200.
+      MAX_PLAYERS: "20"
+      # Timezone for log times, e.g. "Europe/Berlin".
+      TZ: "UTC"
 
-      # In-game admin password. Required: 8+ characters, not a placeholder such
-      # as "changeme", and different from SERVER_PASSWORD and RCON_PASSWORD.
-      # To write it here, replace the whole value with a single-quoted literal,
-      # e.g. ADMIN_PASSWORD: 'long-unique-password', writing $$ for each $.
-      # Never logged. Default: none (the stack will not render without it).
-      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Set ADMIN_PASSWORD in docker-compose.yml or the project .env}"
-      # Name shown in the server browser and in A2S queries. 1-200 characters;
-      # empty is rejected. Default: Conan Exiles Legacy.
-      SERVER_NAME: "${SERVER_NAME:-Conan Exiles Legacy}"
-      # Password players need to join. Empty means an open server. Written to
-      # Engine.ini on every start while this line is active. Default: empty.
-      SERVER_PASSWORD: "${SERVER_PASSWORD:-}"
-      # Player cap, passed as the -MaxPlayers launch switch (the Engine.ini key
-      # alone is ignored by this build). Range: 1-200 players. Default: 20.
-      MAX_PLAYERS: "${MAX_PLAYERS:-20}"
-      # IANA timezone for logs and RESTART_SCHEDULE, e.g. "Europe/Berlin".
-      # Unknown names are rejected. Default: UTC.
-      TZ: "${TZ:-UTC}"
+      # ---- Mods ----------------------------------------------------------------
+      # Workshop ids in load order, separated by commas. "" runs without mods and
+      # keeps downloaded ones for later. While this line is commented out, the
+      # modlist.txt in ConanSandbox/Mods is yours and is never changed, so an
+      # upgrade cannot switch off the mods of an existing world.
+      # MODS: "880454836,1823412793"
 
-      # ======================================================================
-      # Network ports (active). Keep the `ports:` mappings below in step.
-      # ======================================================================
+      # ---- Files ---------------------------------------------------------------
+      # User and group that own all files and run the server. Use your own
+      # (`id -u`, `id -g`) to edit files on the host. Arcane needs the same user
+      # or the same group: see docs/permissions.md.
+      PUID: "1000"
+      PGID: "1000"
 
-      # Game traffic, UDP. Range: 1-65534. Default: 7777.
-      GAME_PORT: "${GAME_PORT:-7777}"
-      # Server-list pinger, UDP. The game always binds GAME_PORT + 1 itself, so
-      # this must equal GAME_PORT + 1; it exists so a wrong published mapping
-      # is caught at start-up. Default: 7778 (GAME_PORT + 1).
-      PINGER_PORT: "${PINGER_PORT:-7778}"
-      # Steam A2S query port, UDP, used by the server browser and the health
-      # check. Must differ from GAME_PORT and GAME_PORT + 1.
-      # Range: 1-65535. Default: 27015.
-      QUERY_PORT: "${QUERY_PORT:-27015}"
+      # ---- Ports: keep `ports:` below equal to these ---------------------------
+      # Game port (UDP). The game also uses the next one, GAME_PORT + 1.
+      GAME_PORT: "7777"
+      # Steam query port (UDP), used by the server browser and the health check.
+      QUERY_PORT: "27015"
 
-      # ======================================================================
-      # File ownership (active)
-      # ======================================================================
-
-      # Numeric user and group the game runs as; the files in the three volumes
-      # are made to belong to them at start-up. Match your host account
-      # (`id -u`, `id -g`) to edit files on the host. Range: 1-2147483647.
-      # Default: 1000.
-      PUID: "${PUID:-1000}"
-      # Group id; see PUID. Range: 1-2147483647. Default: 1000.
-      PGID: "${PGID:-1000}"
-      # Skip the start-up ownership repair of the volumes, for storage whose
-      # ownership is managed elsewhere (NFS root-squash, some NAS shares). The
-      # volumes must then already be writable by PUID:PGID or start-up fails.
-      # Default: false.
-      # SKIP_OWNERSHIP_FIX: "false"
-
-      # ======================================================================
-      # Workshop mods: choose at most ONE of MOD_IDS, MOD_COLLECTION_ID and
-      # MOD_LOCK_FILE. With none of them set, the existing modlist.txt is kept
-      # exactly as it is (a hand-managed list or a fresh vanilla server).
-      # Requested items that cannot be downloaded stop the change and keep the
-      # active mods; only exact, locally verified copies are reused without a
-      # download. Locally verified does not mean current upstream: run
-      # `conand mods apply --force` to re-fetch everything deliberately.
-      # ======================================================================
-
-      # Ordered, comma-separated Workshop ids such as "111111111,222222222"
-      # (load order = list order; 880454836 is the Pippi mod). An
-      # empty value "" runs vanilla: managed mods are deactivated without
-      # contacting Steam and the verified cache is kept for a later re-add.
-      # Commented by default so an upgrade never clears a hand-managed list.
-      # Default: unset (keep the existing modlist).
-      # MOD_IDS: "880454836"
-      # One public Workshop collection id; resolved in the author's order on
-      # every start without a Steam account. An unusable or empty collection
-      # stops the change. Empty is treated as unset. Default: unset.
-      # MOD_COLLECTION_ID: "3051482503"
-      # Absolute path to a lockfile from `conand mods lock` (inside a mounted
-      # volume). Pins exact bytes: activation fails if they cannot be
-      # reproduced, and a lock is never updated automatically. Default: unset.
-      # MOD_LOCK_FILE: "/conanexiles/conand/mod-locks/example.json"
-
-      # ======================================================================
-      # Gameplay shortcuts. Each writes one ServerSettings.ini key only when
-      # set; commented means the INI value (or the game default) is kept.
-      # ======================================================================
-
-      # Server-browser region: 0 Europe, 1 North America, 2 Asia, 3 Australia,
-      # 4 South America, 5 Japan. Range: 0-5. Default: unset (keep the INI).
-      # SERVER_REGION: "1"
-      # Seed a starting ruleset for keys that are still missing: vanilla,
-      # pve-casual, pve-hardcore, pvp, roleplay or custom. Never overrides a
-      # value already in the INI or set by another variable. See
-      # docs/profiles.md. Default: unset (no profile).
-      # SERVER_PROFILE: "pve-casual"
-      # PvP on or off (PVPEnabled). Boolean. Default: unset (keep the INI).
-      # PVP_ENABLED: "false"
-      # Drop equipped items on death (DropEquipmentOnDeath). Boolean.
-      # Default: unset (keep the INI).
-      # DROP_ON_DEATH: "true"
-      # Player XP rate (PlayerXPRateMultiplier). Range: 0.01-100 (times the
-      # base rate). Default: unset (keep the INI).
-      # XP_MULTIPLIER: "1.5"
-      # Resource harvest amount (HarvestAmountMultiplier). Range: 0.01-100.
-      # Default: unset (keep the INI).
-      # HARVEST_MULTIPLIER: "2.0"
-      # Crafting COST multiplier (CraftingCostMultiplier); below 1 is cheaper.
-      # Range: 0.01-100. Default: unset (keep the INI).
-      # CRAFTING_MULTIPLIER: "0.5"
-
-      # Any other INI key: CONANEXILES_<File>_<Section>_<Key>: "<value>" sets
-      # [<Section>] <Key>=<value> in <File>.ini (Engine, Game, ServerSettings,
-      # GameUserSettings, ...). Applied last, so it wins over the shortcuts
-      # above. A section cannot contain "_"; a key can. Values are written
-      # verbatim; newlines are rejected. It cannot contradict ADMIN_PASSWORD,
-      # SERVER_PASSWORD or RCON_PASSWORD. Default: unset (keep the INI).
-      # Example: largest clan size. Default: unset.
-      # CONANEXILES_ServerSettings_ServerSettings_ClanMaxSize: "12"
-      # Example: [ServerSettings] MaxNudity=2 in ServerSettings.ini.
-      # Default: unset.
-      # CONANEXILES_ServerSettings_ServerSettings_MaxNudity: "2"
-
-      # ======================================================================
-      # Updates and scheduled restarts
-      # ======================================================================
-
-      # Game: check Steam for a new Legacy build at start and every
-      # UPDATE_INTERVAL; a new build is installed with an immediate restart
-      # (backup first), even with players online, because clients on the new
-      # build cannot join an old server.
-      # Mods (MOD_IDS, MOD_COLLECTION_ID): checked every time the server
-      # starts, e.g. `docker compose restart conan`, and at scheduled or
-      # game-update restarts; only changed items are downloaded. Mod updates
-      # never restart the server by themselves. A MOD_LOCK_FILE is
-      # never updated. false freezes the game and the mods. Default: true.
+      # ---- Updates -------------------------------------------------------------
+      # "false" keeps the installed server build and skips its update check. Mods
+      # are still checked. Default "true".
       # AUTO_UPDATE: "true"
-      # Seconds between game build checks while running. Range: 60-604800.
-      # Default: 1800.
-      # UPDATE_INTERVAL: "1800"
-      # Daily restart times, 24-hour HH:MM in TZ, comma-separated. Empty or
-      # unset disables scheduled restarts. Default: unset.
-      # RESTART_SCHEDULE: "04:00"
-      # Weekdays for RESTART_SCHEDULE: mon..sun or 1..7 (1 = Monday),
-      # comma-separated, or "all". Needs RESTART_SCHEDULE. Default: unset
-      # (every day).
-      # RESTART_DAYS: "mon,thu"
-      # Minutes before a scheduled restart to announce it over RCON, in
-      # descending order (each 1-1440). Empty disables announcements. Needs
-      # RCON_ENABLED to reach players. Default: 15,5,1.
-      # MAINTENANCE_WARN_MINUTES: "15,5,1"
-      # When players are online at a scheduled restart: immediate (restart
-      # anyway), empty (wait for an empty server up to
-      # MAINTENANCE_MAX_DEFER_SECONDS, retry once, then skip) or defer (move to
-      # the next slot). Update restarts are always immediate.
-      # Default: immediate.
-      # MAINTENANCE_PLAYER_POLICY: "immediate"
-      # Upper bound for the `empty` policy's wait, in seconds.
-      # Range: 0-604800. Default: 3600.
-      # MAINTENANCE_MAX_DEFER_SECONDS: "3600"
-      # With the `empty` policy, restart at the deadline even if players are
-      # still online. Has no effect with other policies. Default: false.
-      # MAINTENANCE_FORCE_AFTER_DEFER: "false"
 
-      # ======================================================================
-      # Local backups (in ./backups)
-      # ======================================================================
-
-      # Scheduled, consistent world backups. Default: true.
+      # ---- Backups in ./backups ------------------------------------------------
+      # Back up the world regularly, on every normal stop and before an update.
+      # Default "true".
       # BACKUP_ENABLED: "true"
-      # Seconds between scheduled backups. Range: 300-2592000. Default: 21600
-      # (6 hours).
+      # Seconds between regular backups, 300-2592000. Default "21600" (6 hours).
       # BACKUP_INTERVAL: "21600"
-      # Number of local archives to keep; older ones are pruned.
-      # Range: 1-365. Default: 7.
+      # How many of these automatic backups to keep, 1-365. Default "7". Manual
+      # backups are never deleted.
       # BACKUP_RETENTION: "7"
-      # gzip level for new archives; lower uses less CPU for a larger file.
-      # Range: 1-9. Default: 9.
-      # BACKUP_COMPRESSION_LEVEL: "9"
-      # Run the age encryption helper with nice/ionice when available. Never
-      # renices the game itself. Default: false.
-      # BACKUP_LOW_PRIORITY: "false"
 
-      # ======================================================================
-      # Offsite backups to S3-compatible storage (off by default). Needs
-      # BACKUP_ENABLED. See docs/remote-backup.md.
-      # ======================================================================
+      # ---- Gameplay shortcuts --------------------------------------------------
+      # Written to ServerSettings.ini on every start when set. All other game
+      # settings: edit server-files/ConanSandbox/Saved/Config/WindowsServer/ while
+      # the server is stopped.
+      # PvP on or off. "false" is a PvE server.
+      # PVP_ENABLED: "false"
+      # Drop equipment on death, "true" or "false".
+      # DROP_ON_DEATH: "true"
+      # Player XP rate; 1 is normal.
+      # XP_MULTIPLIER: "1.0"
+      # Resources per harvest; 1 is normal.
+      # HARVEST_MULTIPLIER: "1.0"
+      # Crafting COST; below 1 is cheaper.
+      # CRAFTING_MULTIPLIER: "1.0"
+      # Region in the server browser: 0 Europe, 1 North America, 2 Asia,
+      # 3 Australia, 4 South America, 5 Japan.
+      # SERVER_REGION: "0"
 
-      # Master switch for offsite uploads. Needs ENDPOINT, BUCKET and PREFIX.
-      # Default: false.
-      # BACKUP_REMOTE_ENABLED: "false"
-      # Origin only: https://host[:port], no path, query or credentials.
-      # Default: unset (required when enabled).
-      # BACKUP_REMOTE_ENDPOINT: "https://s3.example.com"
-      # Existing bucket name (3-63 lowercase characters); never created.
-      # Default: unset (required when enabled).
-      # BACKUP_REMOTE_BUCKET: "conan-backups"
-      # Key prefix unique to this server, e.g. a/b/c. Default: unset (required
-      # when enabled).
-      # BACKUP_REMOTE_PREFIX: "conan/legacy-main"
-      # Signing region; "auto" is accepted for providers that use it.
-      # Default: us-east-1.
-      # BACKUP_REMOTE_REGION: "us-east-1"
-      # Path-style addressing (most compatible); false for virtual-host style.
-      # Default: true.
-      # BACKUP_REMOTE_PATH_STYLE: "true"
-      # Allow an http:// endpoint, for a trusted local or test store only.
-      # Default: false.
-      # BACKUP_REMOTE_ALLOW_HTTP: "false"
-      # Extra CA bundle file for a private endpoint. Default: unset.
-      # BACKUP_REMOTE_CA_BUNDLE: "/run/secrets/s3-ca.pem"
-      # Connect and read timeout per request, seconds. Range: 5-600.
-      # Default: 30.
-      # BACKUP_REMOTE_TIMEOUT: "30"
-      # Transport retries per request. Range: 0-10. Default: 4.
-      # BACKUP_REMOTE_RETRIES: "4"
-      # Refuse to queue more than this many unfinished uploads. Range: 1-200.
-      # Default: 20.
-      # BACKUP_REMOTE_MAX_BACKLOG: "20"
-      # Pause uploads while ./backups has less free space than this, in GB;
-      # 0 disables the check. Range: 0-1000. Default: 2.
-      # BACKUP_REMOTE_MIN_FREE_GB: "2"
-      # Verified remote backups to keep; unset never prunes remotely.
-      # Range: 1-365. Default: unset (keep all).
-      # BACKUP_REMOTE_RETENTION: "30"
-      # Local backup reasons uploaded automatically, comma-separated from
-      # scheduled, manual, pre-update, pre-restore, shutdown. Empty uploads
-      # nothing automatically. Default: scheduled,manual,pre-update.
-      # BACKUP_REMOTE_QUEUE_REASONS: "scheduled,manual,pre-update"
-      #
-      # Credentials: use EITHER the three mounted files below OR the standard
-      # AWS variables after them, never both. Without either, the AWS SDK's
-      # default provider chain is used.
-      # File holding the access key id (mount it read-only, readable by
-      # PUID). Needs BACKUP_REMOTE_SECRET_KEY_FILE. Default: unset.
-      # BACKUP_REMOTE_ACCESS_KEY_FILE: "/run/secrets/s3-access-key"
-      # File holding the secret access key. Needs the access key file.
-      # Default: unset.
-      # BACKUP_REMOTE_SECRET_KEY_FILE: "/run/secrets/s3-secret-key"
-      # File holding a temporary session token. Needs both key files.
-      # Default: unset.
-      # BACKUP_REMOTE_SESSION_TOKEN_FILE: "/run/secrets/s3-session-token"
-      # Standard AWS access key id, read by the SDK. Visible in
-      # `docker inspect`; prefer the files above. Default: unset.
-      # AWS_ACCESS_KEY_ID: ''
-      # Standard AWS secret access key, used with AWS_ACCESS_KEY_ID.
-      # Default: unset.
-      # AWS_SECRET_ACCESS_KEY: ''
-      # Standard AWS session token for temporary credentials. Default: unset.
-      # AWS_SESSION_TOKEN: ''
-      # Or a mounted AWS shared credentials file (read-only, readable by PUID)
-      # instead of the key variables. Default: unset.
-      # AWS_SHARED_CREDENTIALS_FILE: "/run/secrets/aws-credentials"
-      # Profile to use from that file. Default: unset (the "default" profile).
-      # AWS_PROFILE: "conan-backups"
-
-      # ======================================================================
-      # Encryption of offsite uploads with age (off by default)
-      # ======================================================================
-
-      # Encrypt each archive before upload; fails closed without a recipient.
-      # Only affects remote uploads. Default: false.
-      # BACKUP_ENCRYPTION_ENABLED: "false"
-      # Public age recipient (age1...). Use this or the _FILE form, not both.
-      # Default: unset.
-      # BACKUP_ENCRYPTION_RECIPIENT: ''
-      # File containing the public recipient. Default: unset.
-      # BACKUP_ENCRYPTION_RECIPIENT_FILE: "/run/secrets/age-recipient.txt"
-      # Private age identity, used only to restore an encrypted backup. Keep
-      # it off the server unless you are restoring. Default: unset.
-      # BACKUP_ENCRYPTION_IDENTITY_FILE: "/run/secrets/age-identity.txt"
-
-      # ======================================================================
-      # RCON (off by default; never publish it to the internet)
-      # ======================================================================
-
-      # Enable the game's RCON plugin, needed for in-game restart warnings and
-      # `conand rcon`. Needs a password. Default: false.
+      # ---- RCON (remote console, off by default) -------------------------------
+      # Also uncomment the port mapping below. RCON is unencrypted: never publish
+      # it to the internet.
       # RCON_ENABLED: "false"
-      # RCON password: 8+ characters, different from ADMIN_PASSWORD. Put it
-      # between the single quotes, or use RCON_PASSWORD_FILE instead (not
-      # both). Default: unset.
-      # RCON_PASSWORD: ''
-      # File containing the RCON password (small UTF-8 text file readable by
-      # PUID). Default: unset.
-      # RCON_PASSWORD_FILE: "/run/secrets/rcon-password"
-      # RCON TCP port inside the container; must differ from the game ports.
-      # Range: 1-65535. Default: 25575.
+      # Required when RCON is enabled.
+      # RCON_PASSWORD: ""
+      # TCP port inside the container. Default "25575".
       # RCON_PORT: "25575"
 
-      # ======================================================================
-      # Discord notifications (off by default)
-      # ======================================================================
-
-      # Official Discord webhook URL (https://discord.com/api/webhooks/...).
-      # A credential: never logged. Use this or the _FILE form, not both.
-      # Default: unset (no notifications).
-      # DISCORD_WEBHOOK_URL: ''
-      # File containing the webhook URL. Default: unset.
-      # DISCORD_WEBHOOK_URL_FILE: "/run/secrets/discord-webhook"
-      # Event categories to send, comma-separated from ready, maintenance,
-      # countdown, update, mods, backup, restore, crash, stopped, remote,
-      # resource, or "all", e.g. "ready,update,crash". Empty sends nothing.
-      # Default: all.
-      # DISCORD_EVENTS: "all"
-
-      # ======================================================================
-      # Metrics and resource warnings (off by default)
-      # ======================================================================
-
-      # Serve read-only Prometheus metrics at /metrics. Default: false.
-      # METRICS_ENABLED: "false"
-      # Listen address inside the container. 127.0.0.1 is reachable only from
-      # inside the container; use 0.0.0.0 together with a loopback or private
-      # port mapping below. Default: 127.0.0.1.
-      # METRICS_BIND: "127.0.0.1"
-      # Metrics TCP port; must differ from the game, query and RCON ports.
-      # Range: 1-65535. Default: 9109.
-      # METRICS_PORT: "9109"
-      # Seconds between metric samples. Range: 5-300. Default: 15.
-      # METRICS_SAMPLE_INTERVAL: "15"
-      # Warn when ./backups has less free space than this percentage.
-      # Range: 1-100. Default: unset (off).
-      # RESOURCE_DISK_WARN_PERCENT: "10"
-      # Warn when memory use exceeds this percentage of the container limit.
-      # Range: 1-100. Default: unset (off).
-      # RESOURCE_MEMORY_WARN_PERCENT: "90"
-      # Warn when CPU throttling exceeds this percentage of periods.
-      # Range: 1-100. Default: unset (off).
-      # RESOURCE_THROTTLE_WARN_PERCENT: "25"
-      # Minimum seconds between repeats of the same warning. Range: 60-86400.
-      # Default: 3600.
-      # RESOURCE_ALERT_COOLDOWN: "3600"
-
-      # ======================================================================
-      # Logging
-      # ======================================================================
-
-      # Runtime log verbosity: debug, info, warn or error. Default: info.
-      # LOG_LEVEL: "info"
-      # Also write a bounded, rotating runtime log to this absolute path, e.g.
-      # inside ./server-files. Default: unset (container log only).
-      # LOG_FILE: "/conanexiles/conand/logs/conand.log"
-
-      # ======================================================================
-      # Shutdown, start-up and recovery tuning
-      # ======================================================================
-
-      # Total stop budget in seconds; keep equal to stop_grace_period above
-      # (it is by default). Range: 15-3600. Default: 180.
-      STOP_GRACE_SECONDS: "${STOP_GRACE_SECONDS:-180}"
-      # Seconds to wait for a clean save after the first stop signal before
-      # escalating. Range: 10-900. Default: 120.
-      # SHUTDOWN_TIMEOUT: "120"
-      # Seconds to wait after the escalation before a hard kill.
-      # Range: 5-300. Default: 20.
-      # STOP_ESCALATION_TIMEOUT: "20"
-      # Seconds the game may take to answer its first A2S query after launch.
-      # Range: 60-3600. Default: 600.
-      # STARTUP_TIMEOUT: "600"
-      # Seconds between A2S health checks. Range: 2-600. Default: 15.
-      # HEALTH_INTERVAL: "15"
-      # Seconds allowed for one SteamCMD install or update step.
-      # Range: 300-86400. Default: 3600.
-      # UPDATE_TIMEOUT: "3600"
-      # Seconds allowed for one Steam metadata call. Range: 30-1800.
-      # Default: 180.
-      # STEAM_TIMEOUT: "180"
-      # Retries for a failed SteamCMD step. Range: 0-5. Default: 2.
-      # STEAM_RETRIES: "2"
-      # Refuse to install or update with less free space than this on
-      # ./server-files, in GB. Range: 1-1000. Default: 10.
-      # DISK_MIN_FREE_GB: "10"
-      # Run the headless X server Wine needs. Only disable it if you provide
-      # DISPLAY yourself. Default: true.
-      # XVFB_ENABLED: "true"
-      # Stop automatic relaunches after a burst of crashes; the container
-      # stays up and `conand crash-brake reset` resumes. false keeps retrying
-      # with bounded backoff. Default: true.
-      # CRASH_BRAKE_ENABLED: "true"
-      # Crashes inside the window that engage the brake. Range: 1-1000.
-      # Default: 5.
-      # CRASH_BRAKE_MAX_CRASHES: "5"
-      # Length of the crash-counting window, seconds. Range: 60-604800.
-      # Default: 1800.
-      # CRASH_BRAKE_WINDOW_SECONDS: "1800"
-
-      # ======================================================================
-      # Migration from older images
-      # ======================================================================
-
-      # Legacy `-userdir` instance name, only for worlds created that way by an
-      # older image; letters, digits, dot, dash and underscore, up to 64
-      # characters. See docs/migration.md. Default: unset.
-      # CONANEXILES_INSTANCENAME: "server1"
-
     ports:
-      # Host:container UDP mappings. Both sides follow GAME_PORT, PINGER_PORT
-      # and QUERY_PORT above; change the variables, not just these lines.
-      # Game traffic.
-      - "${GAME_PORT:-7777}:${GAME_PORT:-7777}/udp"
-      # Server-list pinger, always GAME_PORT + 1.
-      - "${PINGER_PORT:-7778}:${PINGER_PORT:-7778}/udp"
-      # Steam A2S query.
-      - "${QUERY_PORT:-27015}:${QUERY_PORT:-27015}/udp"
-      # Optional private RCON (needs RCON_ENABLED). Bound to the host loopback
-      # only; never publish it on all interfaces.
+      # GAME_PORT
+      - "7777:7777/udp"
+      # GAME_PORT + 1
+      - "7778:7778/udp"
+      # QUERY_PORT
+      - "27015:27015/udp"
+      # RCON_PORT, reachable from this host only.
       # - "127.0.0.1:25575:25575/tcp"
-      # Optional private metrics (needs METRICS_ENABLED and METRICS_BIND
-      # "0.0.0.0"). Host loopback only; scrape it from the host.
-      # - "127.0.0.1:9109:9109/tcp"
 
     volumes:
-      # Game install, INI files, world database, mod cache and runtime state.
-      # Keep this path on upgrades: it holds the world.
-      - ./server-files:/conanexiles
-      # Wine prefix (64-bit). Recreated if missing; keep it with the image
-      # that created it when rolling back.
+      # Game, world, configuration and mods.
+      - ./server-files:/home/steam/server-files
+      # Wine's Windows environment.
       - ./wine:/wine
-      # Local backup archives.
+      # World backups.
       - ./backups:/backups
-      # Optional read-only secrets directory for the *_FILE settings above.
-      # Files must be readable by PUID/PGID.
-      # - ./secrets:/run/secrets:ro
 
     logging:
-      # Docker's json-file log driver with rotation: at most three files of
-      # 10 MB each per container.
       driver: json-file
       options:
         max-size: "10m"
