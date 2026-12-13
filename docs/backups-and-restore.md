@@ -126,7 +126,7 @@ intact, and it says so in the log.
 You have a container, a volume, and no world database:
 
 ```bash
-docker compose up -d          # creates an empty volume, starts installing
+docker compose up -d          # creates empty data directories, starts installing
 docker compose stop
 docker compose run --rm conan restore /backups/<newest>.tar.gz --yes
 docker compose start
@@ -137,14 +137,17 @@ backup into the empty volume first (it installs the Legacy depot only when you
 pass `--install`), then start it. [remote-backup.md](remote-backup.md) has the
 exact sequence.
 
-You have only the archives, no container:
+You have only the archives, no container (run from the canonical Compose project):
 
 ```bash
-docker run --rm -v conanexileslegacy_legacy_backups:/backups \
-  -v conanexileslegacy_legacy_data:/conanexiles \
+docker run --rm -v "$PWD/backups:/backups" \
+  -v "$PWD/server-files:/conanexiles" \
   --entrypoint /usr/local/bin/conand ghcr.io/porkmagus/conanexileslegacy:1.0.0 \
   backups list
 ```
+
+For a named-volume installation, use the actual existing named volumes in
+place of the two host paths above.
 
 (Run restore the same way with `restore … --yes`. The restore command needs the
 lifecycle lock to be free, which is why the container must be stopped.)

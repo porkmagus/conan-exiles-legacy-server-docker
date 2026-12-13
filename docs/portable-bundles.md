@@ -172,11 +172,14 @@ docker compose exec conan conand migrate import /import/legacy-world.zip --yes
 ```sh
 docker run --rm -it \
   -v /srv/old-conan:/import:ro \
-  -v conanexileslegacy_legacy_data:/conanexiles \
-  -v conanexileslegacy_legacy_backups:/backups \
+  -v "$PWD/server-files:/conanexiles" \
+  -v "$PWD/backups:/backups" \
   ghcr.io/porkmagus/conanexileslegacy:latest \
   migrate inspect /import --json
 ```
+
+Run the command from the canonical Compose project directory. For named-volume
+installations, substitute the actual existing volume names for those host paths.
 
 In Portainer, add a bind mount `/srv/old-conan → /import` with the **read-only**
 flag, then run `migrate inspect /import` from the container console. Remove the

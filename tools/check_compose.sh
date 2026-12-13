@@ -70,6 +70,33 @@ else
     sed 's/^/     /' "$scratch/noenv" | tail -5
 fi
 
+# ---- fresh install storage layout ------------------------------------------
+# Assert resolved host paths, not just textual YAML. An accidental named volume
+# would keep the files out of Arcane's Project Workspace.
+if ADMIN_PASSWORD=compose-check-password docker compose --env-file /dev/null \
+    config --format json >"$scratch/mounts.json" 2>"$scratch/mounts.err" &&
+    python3 - "$scratch/mounts.json" "$root" <<'PY'
+import json
+import pathlib
+import sys
+
+config = json.loads(pathlib.Path(sys.argv[1]).read_text())
+root = pathlib.Path(sys.argv[2])
+mounts = {m["target"]: m for m in config["services"]["conan"]["volumes"]}
+for target, directory in (("/conanexiles", "server-files"), ("/wine", "wine"), ("/backups", "backups")):
+    mount = mounts[target]
+    assert mount["type"] == "bind", mount
+    assert pathlib.Path(mount["source"]) == root / directory, mount
+    assert mount.get("bind", {}).get("create_host_path") is True, mount
+assert not config.get("volumes"), config.get("volumes")
+PY
+then
+    ok "canonical Compose creates project-relative bind mount directories"
+else
+    bad "canonical Compose storage is not project-relative"
+    cat "$scratch/mounts.err"
+fi
+
 # ---- legacy .env deployments keep working --------------------------------
 # The documented migration is to uncomment `env_file: - .env`. That path must
 # still inject presence-sensitive settings, which the canonical file leaves

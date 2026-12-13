@@ -5,6 +5,16 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Deployment: browsable project storage
+
+- The canonical Compose file now creates `./server-files`, `./wine` and
+  `./backups` as project-relative bind mounts, so Arcane's Project Workspace
+  can browse fresh installations. No manual directory creation or `.env` needed.
+- Named volumes remain an explicit alternative for existing installations and
+  Portainer's web editor. Switching storage types does not migrate data.
+- Runtime paths, image, ports, configuration semantics and mod-cache behavior
+  are unchanged. Generated project directories are excluded from Git.
+
 ### P0 hotfix: incremental Workshop sync, truthful startup counters, visible state
 
 The operator blocker was a container start that re-downloaded the whole 49–50 mod
