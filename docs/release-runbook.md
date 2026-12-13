@@ -36,7 +36,7 @@ Actions → **Publish release** → Run workflow on `main`.
 
 | Input | Example |
 | --- | --- |
-| version | `1.6.0` |
+| version | `2.0.0` |
 | publish_latest | `true` |
 | confirm | `publish` |
 
@@ -60,7 +60,7 @@ rebuilding or overwriting the stable version.
 ## 3. Optional candidate builds
 
 Actions → **Release candidate** → Run workflow on main. Enter
-`1.6.0-rc.1` and confirmation `build`. Candidates are optional and do not
+`2.0.0-rc.1` and confirmation `build`. Candidates are optional and do not
 modify stable or latest. They are useful for owner-managed game testing.
 Publish release independently builds and tests the requested stable version;
 it does not claim that the stable build is byte-identical to a prior candidate.

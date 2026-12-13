@@ -57,6 +57,9 @@ old image finds its own cache in `server-files/conand/`.
 
 - If the old image has Wine 10 (releases up to 1.5), also put back the `wine/` folder
   from step 3. Wine does not support using a folder that a newer Wine has converted.
+- If your server name has accents or other non-English letters, also put back
+  `Engine.ini` from step 3 (`server-files/ConanSandbox/Saved/Config/WindowsServer/`).
+  The game stores such a file as UTF-16, which the old image cannot read.
 - The world keeps what was played on 2.0. To return to the world from before, restore
   `server-files/ConanSandbox/Saved` from step 3.
 - The old image cannot restore backups made by 2.0. Copy their databases by hand:

@@ -17,9 +17,10 @@ and set `PUID` and `PGID` to them.
 
 ## Arcane
 
-Arcane reads the files of a project when it previews an update. If its agent may
-not read one of them, saving any change to the project can fail with
-`permission denied`. Let both run as the same user or share a group.
+Arcane runs as its own user, by default `65532:65532`. It cannot read this server's
+settings and backups then, so editing an INI file fails, and so can saving the
+project, with `failed to prepare project update preview: … permission denied`. Let
+both run as the same user or share a group.
 
 **Same user (recommended).** Set the agent's `PUID` and `PGID` to the values in
 `docker-compose.yml`, or the other way round.
@@ -44,6 +45,16 @@ image before 2.0, whose backups only their owner could read.
 
 Do not use `chmod 777`: it also opens your admin password and backups to every user
 of the host.
+
+Two more things to know:
+
+- **Project name.** Name the Arcane project exactly like `name:` in the Compose file
+  (`conanexileslegacy`). If they differ, Arcane treats a save as a rename: the
+  server must be stopped, and Arcane copies the whole project folder, game included.
+- **First deploy.** Arcane waits until the server is healthy, 600 seconds by default.
+  The first download can take longer. The deploy is then reported as failed although
+  the installation continues; follow the container's log, or raise *Deploy Wait
+  Timeout* in Arcane's settings.
 
 If the project manager is slow because it walks through tens of thousands of game
 files, put the folders outside the project with absolute paths:
