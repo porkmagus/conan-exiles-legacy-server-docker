@@ -1,4 +1,4 @@
-# Conan Exiles Legacy — paste-ready Portainer stack (Docker Standalone only).
+# Conan Exiles Legacy Server — paste-ready Portainer stack (Docker Standalone only).
 # Setup steps are in the README, under "Portainer".
 # Named-volume alternative for the web editor. For Arcane's browsable Project
 # Workspace or CLI deployments, use the root docker-compose.yml instead.
@@ -15,7 +15,7 @@
 # and restricted it to a private network.
 services:
   conan:
-    image: ghcr.io/porkmagus/conanexileslegacy:latest
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     platform: linux/amd64
     init: true
     restart: unless-stopped

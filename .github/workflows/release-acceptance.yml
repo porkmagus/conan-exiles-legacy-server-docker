@@ -40,12 +40,12 @@ permissions:
   contents: read
 
 env:
-  IMAGE: ghcr.io/porkmagus/conanexileslegacy
+  IMAGE: ghcr.io/porkmagus/conan-exiles-legacy-server-docker
 
 jobs:
   accept:
     name: Test the exact artifact and record reviewed acceptance
-    if: github.repository == 'porkmagus/conanexileslegacy' && github.ref == 'refs/heads/main' && inputs.confirm == 'accept'
+    if: github.repository == 'porkmagus/conan-exiles-legacy-server-docker' && github.ref == 'refs/heads/main' && inputs.confirm == 'accept'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release

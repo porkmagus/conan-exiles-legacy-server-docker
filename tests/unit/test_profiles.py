@@ -132,7 +132,7 @@ def test_envcfg_validates_the_profile_name() -> None:
         load_settings({"ADMIN_PASSWORD": "admin-secret-1", "SERVER_PROFILE": "survival"})
 
 
-def test_config_wizard_writes_a_reviewable_env_file(tmp_path: Path) -> None:
+def test_config_wizard_writes_a_reviewable_env_file(tmp_path: Path, capsys) -> None:
     answers = tmp_path / "answers.json"
     answers.write_text(
         json.dumps(
@@ -147,6 +147,8 @@ def test_config_wizard_writes_a_reviewable_env_file(tmp_path: Path) -> None:
     )
     output = tmp_path / "conan.env"
     assert cli.main(["config", "wizard", "--answers", str(answers), "--output", str(output), "--json"]) == 0
+    compose = json.loads(capsys.readouterr().out)["compose"]
+    assert "image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest" in compose
     body = output.read_text(encoding="utf-8")
     assert 'SERVER_NAME="Sean\'s Server"' in body
     assert "ADMIN_PASSWORD=" in body and "admin-secret-1" in body

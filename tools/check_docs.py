@@ -10,8 +10,8 @@ Checks
    resolves.
 2. Every ``#fragment`` link resolves to a heading in its target document.
 3. The README links to the shipped Compose and Portainer stacks.
-4. No stale project identity survives outside the files that are allowed to keep
-   historical names (UPSTREAM.md, the acceptance transcript).
+4. Old repository and package references are limited to historical evidence
+   and a release authorization regression fixture.
 5. Every variable in ``.env.example`` is one the runtime or the entrypoint
    actually reads.
 6. SVG artwork parses, has a viewBox and accessible text, references no external
@@ -34,14 +34,24 @@ PORTAINER = ROOT / "deploy" / "portainer" / "stack.yml"
 ENV_EXAMPLE = ROOT / ".env.example"
 ENVCFG = ROOT / "src" / "cond" / "envcfg.py"
 
-# Files that may legitimately contain the pre-rename repository name.
+# Historical artifacts, repository names and literal commands as recorded.
 HISTORICAL = {
+    "CHANGELOG.md",
     "UPSTREAM.md",
     "docs/development/acceptance-server3.md",
+    "docs/development/audit-runtime-review.md",
+    "docs/development/launch-readiness.md",
+    "docs/development/progress.md",
+    "docs/development/runtime-hardening-performance.md",
+    "docs/development/speed-stability-evidence.md",
+    "docs/development/v1.1-evidence.md",
+    "docs/development/v1.1-release-handoff.md",
+    "docs/development/v1.2-release-handoff.md",
+    "docs/development/v1.3-release-handoff.md",
+    "docs/development/winehq-runtime.md",
 }
 
-# This file necessarily contains the patterns it searches for.
-SELF = {"tools/check_docs.py"}
+IDENTITY_TESTS = {"tools/check_docs.py", "tests/unit/test_release_policy.py"}
 
 LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 EXTERNAL = ("http://", "https://", "mailto:", "#")
@@ -173,17 +183,22 @@ def check_deployment_links(errors: list[str]) -> None:
 
 def check_identity(errors: list[str]) -> None:
     patterns = [
-        (re.compile(r"github\.com/porkmagus/docker-conanexileslegacy"), "old repository URL"),
+        (
+            re.compile(r"(?:porkmagus(?:/|%2f)|/pkgs/container/)(?:docker-)?conanexileslegacy\b", re.I),
+            "old repository or package reference",
+        ),
         (re.compile(r"refs/heads/master\b"), "old default branch"),
         (re.compile(r"branches:\s*\[[^\]]*\bmaster\b"), "CI branch filter on master"),
     ]
     for path in sorted(ROOT.rglob("*")):
         if not path.is_file() or ".git" in path.parts:
             continue
-        if path.suffix not in {".md", ".yml", ".yaml", ".py", ".sh", ".toml", ".example", ".txt"}:
+        if path.name != "Dockerfile" and path.suffix not in {
+            ".md", ".yml", ".yaml", ".py", ".sh", ".toml", ".example", ".txt", ".json", ".svg",
+        }:
             continue
         relative = path.relative_to(ROOT).as_posix()
-        if relative in HISTORICAL or relative in SELF:
+        if relative in HISTORICAL or relative in IDENTITY_TESTS:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for pattern, label in patterns:

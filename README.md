@@ -2,7 +2,7 @@
   <img src="assets/hero.svg" alt="Conan Exiles Legacy — a bronze wordmark in front of a dark desert fortress" width="100%">
 </p>
 
-<h1 align="center">Conan Exiles Legacy</h1>
+<h1 align="center">Conan Exiles Legacy Server</h1>
 
 <p align="center">
   <strong>A Legacy (UE4) Conan Exiles server that behaves like infrastructure.</strong><br>
@@ -10,12 +10,12 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/porkmagus/conanexileslegacy/actions/workflows/ci.yml"><img src="https://github.com/porkmagus/conanexileslegacy/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
-  <a href="https://github.com/porkmagus/conanexileslegacy/pkgs/container/conanexileslegacy"><img src="https://img.shields.io/badge/image-ghcr.io%2Fporkmagus%2Fconanexileslegacy%3Alatest-C98A3C?logo=docker&logoColor=white" alt="Container image: ghcr.io/porkmagus/conanexileslegacy:latest"></a>
+  <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/workflows/ci.yml"><img src="https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
+  <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker"><img src="https://img.shields.io/static/v1?label=image&amp;message=ghcr.io%2Fporkmagus%2Fconan-exiles-legacy-server-docker%3Alatest&amp;color=C98A3C&amp;logo=docker&amp;logoColor=white" alt="Container image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/source_runtime-1.4.0-C98A3C" alt="Source runtime version 1.4.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-E7DCC7" alt="License: MIT"></a>
   <a href="#requirements"><img src="https://img.shields.io/badge/platform-linux%2Famd64-2A3038" alt="Platform: linux/amd64"></a>
-  <a href="https://github.com/porkmagus/conanexileslegacy/issues"><img src="https://img.shields.io/badge/support-issues-E7DCC7" alt="Support: GitHub issues"></a>
+  <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/issues"><img src="https://img.shields.io/badge/support-issues-E7DCC7" alt="Support: GitHub issues"></a>
 </p>
 
 **Legacy (UE4) only.** The container verifies Steam app `443030` on the
@@ -23,6 +23,11 @@
 (64-bit WoW64) on Linux AMD64. Connect with a Legacy client.
 
 ## Start here
+
+The prebuilt stacks use `ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest`.
+It becomes available after the first approved stable release in this package.
+For a source build, use [the build overlay](docker-compose.build.yml) with the
+main Compose file.
 
 Use Docker Engine 24+ with Compose v2 and at least 15 GiB free for a fresh
 install. Allow additional space for mods, backups and updates.
@@ -41,7 +46,7 @@ install. Allow additional space for mods, backups and updates.
 
 Keep `server-files/`, `wine/` and `backups/` beside the Compose file. When
 upgrading, keep your existing mounts and review the release notes before
-changing the image tag. [Published images](https://github.com/porkmagus/conanexileslegacy/pkgs/container/conanexileslegacy).
+changing the image tag. [Published images](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker).
 
 ### Arcane
 
@@ -107,7 +112,7 @@ For other problems, see [troubleshooting](docs/troubleshooting.md) and the
 
 ## Project
 
-- **Support:** [GitHub issues](https://github.com/porkmagus/conanexileslegacy/issues).
+- **Support:** [GitHub issues](https://github.com/porkmagus/conan-exiles-legacy-server-docker/issues).
 - **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) — tests first.
 - **Security:** [SECURITY.md](SECURITY.md) — private advisory.
 - **License:** MIT. Original image and configuration mechanism by Paul Steinlechner

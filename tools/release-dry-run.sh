@@ -18,7 +18,7 @@ trap cleanup EXIT
 # Use a random loopback port. Never replace an existing test or registry.
 docker run -d --rm --name "$container" -p '127.0.0.1::5000' registry:2 >/dev/null
 registry="$(docker port "$container" 5000/tcp)"
-image="${registry}/conanexileslegacy-dryrun"
+image="${registry}/conan-exiles-legacy-server-docker-dryrun"
 for _ in $(seq 1 30); do
     if curl -fsS "http://${registry}/v2/" >/dev/null 2>&1; then
         break

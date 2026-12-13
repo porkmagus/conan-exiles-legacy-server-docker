@@ -9,7 +9,7 @@ name: conan-dedicated
 
 services:
   conan:
-    image: ghcr.io/porkmagus/conanexileslegacy:latest
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     platform: linux/amd64
     init: true
     restart: unless-stopped

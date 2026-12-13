@@ -8,17 +8,17 @@ required records and repository settings.
 
 | Task | Where | Why |
 | --- | --- | --- |
-| **Enable Issues** | Settings → Features → Issues | The support templates and README support links assume the tracker exists. It is currently **disabled**, which is why the README points at the repository rather than `/issues`. |
+| Confirm Issues is enabled | Settings → Features → Issues | The support templates and README link to the issue tracker. |
 | Configure the `release` environment | Settings → Environments → `release` | Restrict dispatches to `main` and require reviewer approval. Review the self-review setting and reviewer availability before dispatch. An exception to independent approval is an owner policy decision. |
 | Decide on Discussions | Settings → Features | Optional. Code of conduct/support questions can live there instead of issues. |
 | Protect `main` | Settings → Branches | Require review and CI checks. Disable force pushes. |
 | Confirm GHCR namespace | Packages | The first publish creates the package as **private**; making it public is a separate manual step. |
 | Repository About | Settings → General | Paste the description and topics below. |
-| Social preview | Settings → General → Social preview | Upload a 1280×640 image if one exists; GitHub builds a text card otherwise. No asset is shipped with the repository. |
+| Social preview | Settings → General → Social preview | The repository includes a [1280×640 social preview](../assets/social-preview.png). |
 
 Suggested description:
 
-> Legacy (UE4) Conan Exiles dedicated server for Docker — verified installs, atomic Workshop mods, WAL-safe backups, one container.
+> Conan Exiles Legacy Server for Docker, with verified UE4 installs, atomic Workshop mods and WAL-safe backups.
 
 Suggested topics:
 
@@ -53,7 +53,7 @@ The job:
 1. validates the version,
 2. refuses to continue if that tag already exists (and refuses if it cannot tell),
 3. builds `linux/amd64` with provenance and an SBOM,
-4. pushes `ghcr.io/porkmagus/conanexileslegacy:X.Y.Z-rc.1`,
+4. pushes `ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z-rc.1`,
 5. prints and uploads `candidate.json` with the digest,
 6. prints an advisory Trivy scan of the published image.
 
@@ -66,14 +66,18 @@ Record the candidate run ID together with the digest.
 
 The first push creates a private GHCR package.
 
-1. Repository → **Packages** → `conanexileslegacy`.
-2. Package settings → Danger Zone → **Change visibility → Public**.
-3. Confirm the package is linked to `porkmagus/conanexileslegacy`.
+1. Open the [package page](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker)
+   after the first owner-approved candidate publish.
+2. Confirm the package is linked to `porkmagus/conan-exiles-legacy-server-docker`.
+   In **Package settings → Manage Actions access**, confirm that repository has
+   write access for promotion and retagging. Add it if access was not inherited.
+3. With owner approval, use **Package settings → Danger Zone → Change visibility → Public**
+   for anonymous installs.
 
 Then prove it from a machine that has never logged in:
 
 ```bash
-DOCKER_CONFIG="$(mktemp -d)" docker pull ghcr.io/porkmagus/conanexileslegacy:X.Y.Z-rc.1
+DOCKER_CONFIG="$(mktemp -d)" docker pull ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z-rc.1
 ```
 
 An authenticated `docker pull` proves nothing about public access. This one must
@@ -85,7 +89,7 @@ Deploy **the digest**, not the tag, so nothing can move underneath you:
 
 ```bash
 docker run --rm --platform linux/amd64 \
-  ghcr.io/porkmagus/conanexileslegacy@sha256:<digest> --version
+  ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest> --version
 ```
 
 Then, on a disposable host with a Legacy client:
@@ -167,6 +171,8 @@ Use [release-notes-template.md](release-notes-template.md). Include:
   is the nuclear option.
 
 ## v1.2 specifics
+
+These notes describe the historical v1.2 release.
 
 1. The candidate is `1.2.0-rc.1`; the runtime reports `1.2.0` and the README
    still says v1.1 is published. Promote only after the v1.2 gates in the

@@ -37,12 +37,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  IMAGE: ghcr.io/porkmagus/conanexileslegacy
+  IMAGE: ghcr.io/porkmagus/conan-exiles-legacy-server-docker
 
 jobs:
   promote:
     name: Promote the accepted digest to stable
-    if: github.repository == 'porkmagus/conanexileslegacy' && github.ref == 'refs/heads/main' && inputs.confirm == 'promote'
+    if: github.repository == 'porkmagus/conan-exiles-legacy-server-docker' && github.ref == 'refs/heads/main' && inputs.confirm == 'promote'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: release

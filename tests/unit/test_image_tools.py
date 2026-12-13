@@ -30,7 +30,7 @@ def test_markdown_report_carries_the_evidence() -> None:
     report = {
         "schema": 1,
         "label": "candidate",
-        "image": "conanexileslegacy:ci",
+        "image": "conan-exiles-legacy-server-docker:ci",
         "size_bytes": 2_681_560_739,
         "layers_total_bytes": 2_681_000_000,
         "labels": {

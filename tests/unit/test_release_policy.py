@@ -10,6 +10,9 @@ from tools import release_policy as policy
 
 DIGEST = "sha256:" + "a" * 64
 REVISION = "b" * 40
+REPOSITORY = "porkmagus/conan-exiles-legacy-server-docker"
+IMAGE = f"ghcr.io/{REPOSITORY}"
+OLD_REPOSITORY = "porkmagus/conanexileslegacy"
 
 
 def run(run_id: int, workflow: str, *, event: str = "workflow_dispatch", attempt: int = 1) -> dict:
@@ -19,8 +22,8 @@ def run(run_id: int, workflow: str, *, event: str = "workflow_dispatch", attempt
         "event": event,
         "head_branch": "main",
         "head_sha": REVISION,
-        "head_repository": {"full_name": policy.REPOSITORY},
-        "repository": {"full_name": policy.REPOSITORY},
+        "head_repository": {"full_name": REPOSITORY},
+        "repository": {"full_name": REPOSITORY},
         "status": "completed",
         "conclusion": "success",
         "run_attempt": attempt,
@@ -30,8 +33,7 @@ def run(run_id: int, workflow: str, *, event: str = "workflow_dispatch", attempt
 @pytest.fixture
 def evidence(monkeypatch):
     github = {}
-    repository = "ghcr.io/porkmagus/conanexileslegacy"
-    artifact_identity = {"image": repository, "digest": DIGEST, "revision": REVISION, "version": "1.6.0-rc.2"}
+    artifact_identity = {"image": IMAGE, "digest": DIGEST, "revision": REVISION, "version": "1.6.0-rc.2"}
     runs = {
         10: run(10, policy.CANDIDATE, attempt=2),
         20: run(20, policy.ACCEPTANCE),
@@ -77,14 +79,24 @@ def evidence(monkeypatch):
 @pytest.mark.parametrize("ref", ["refs/heads/feature", "refs/tags/v1.6.0-rc.1", "refs/pull/24/merge"])
 def test_reject_release_ref(ref):
     with pytest.raises(policy.PolicyError, match="on main"):
-        policy.main_ref(policy.REPOSITORY, "workflow_dispatch", ref)
+        policy.main_ref(REPOSITORY, "workflow_dispatch", ref)
+
+
+def test_accepts_canonical_release_dispatch():
+    policy.main_ref(REPOSITORY, "workflow_dispatch", "refs/heads/main")
+
+
+@pytest.mark.parametrize("repository", [OLD_REPOSITORY, "someone/conan-exiles-legacy-server-docker"])
+def test_rejects_noncanonical_release_repository(repository):
+    with pytest.raises(policy.PolicyError, match="upstream repository"):
+        policy.main_ref(repository, "workflow_dispatch", "refs/heads/main")
 
 
 @pytest.mark.parametrize("version", ["1.6.0", "1.6.0-beta.1", "v1.6.0-rc.1", "1.6.0-rc.0", "1.6.0-rc.1\nTARGET=other"])
 def test_candidate_entry_point_rejects_version(monkeypatch, version):
     monkeypatch.setattr("sys.argv", ["release_policy.py", "candidate-source"])
     for key, value in {
-        "GITHUB_REPOSITORY": policy.REPOSITORY,
+        "GITHUB_REPOSITORY": REPOSITORY,
         "GITHUB_EVENT_NAME": "workflow_dispatch",
         "GITHUB_REF": "refs/heads/main",
         "GITHUB_SHA": REVISION,
@@ -107,6 +119,8 @@ def test_authorizes_successful_exact_candidate_and_matching_stable_retag(evidenc
     (20, "event", "pull_request", "successful upstream main"),
     (20, "path", ".github/workflows/ci.yml", "successful upstream main"),
     (20, "head_repository", {"full_name": "someone/fork"}, "successful upstream main"),
+    (10, "repository", {"full_name": OLD_REPOSITORY}, "successful upstream main"),
+    (10, "head_branch", "feature", "successful upstream main"),
     (30, "head_sha", "c" * 40, "different commit"),
 ])
 def test_refuses_wrong_or_stale_actions_runs(evidence, run_id, field, value, error):
@@ -117,6 +131,7 @@ def test_refuses_wrong_or_stale_actions_runs(evidence, run_id, field, value, err
 
 
 @pytest.mark.parametrize(("field", "value", "error"), [
+    ("image", f"ghcr.io/{OLD_REPOSITORY}", "different candidate"),
     ("digest", "sha256:" + "c" * 64, "different candidate"),
     ("candidate_run_attempt", 1, "different candidate"),
     ("exact_image_smoke", False, "exact-image smoke"),
@@ -127,6 +142,13 @@ def test_refuses_mismatched_or_incomplete_acceptance(evidence, field, value, err
     _, records, _ = evidence
     records[20][field] = value
     with pytest.raises(policy.PolicyError, match=error):
+        policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")
+
+
+def test_refuses_candidate_from_previous_package(evidence):
+    _, records, _ = evidence
+    records[10]["image"] = f"ghcr.io/{OLD_REPOSITORY}"
+    with pytest.raises(policy.PolicyError, match="candidate repository"):
         policy.authorization("20", "1.6.0-rc.2", DIGEST, "1.6.0")
 
 
@@ -154,10 +176,11 @@ def test_refuses_different_tags_or_digest(evidence, source, digest, target, erro
 
 
 @pytest.mark.parametrize(("source", "revision", "packages", "error"), [
-    (f"https://github.com/{policy.REPOSITORY}", REVISION, ["dependency"], ""),
+    (f"https://github.com/{REPOSITORY}", REVISION, ["dependency"], ""),
+    (f"https://github.com/{OLD_REPOSITORY}", REVISION, ["dependency"], "reviewed upstream commit"),
     ("https://github.com/someone/fork", REVISION, ["dependency"], "reviewed upstream commit"),
-    (f"https://github.com/{policy.REPOSITORY}", "c" * 40, ["dependency"], "reviewed upstream commit"),
-    (f"https://github.com/{policy.REPOSITORY}", REVISION, [], "missing SPDX SBOM"),
+    (f"https://github.com/{REPOSITORY}", "c" * 40, ["dependency"], "reviewed upstream commit"),
+    (f"https://github.com/{REPOSITORY}", REVISION, [], "missing SPDX SBOM"),
 ])
 def test_exact_image_build_metadata(source, revision, packages, error):
     data = {

@@ -24,9 +24,9 @@ python3 tools/check_workflows.py       # no input interpolation into shell, perm
 Building and testing the image (Linux AMD64 or an emulated builder):
 
 ```bash
-docker buildx build --platform linux/amd64 --load -t conanexileslegacy:test ./src
+docker buildx build --platform linux/amd64 --load -t conan-exiles-legacy-server-docker:test ./src
 docker run --rm --platform linux/amd64 --entrypoint bash \
-  -v "$PWD/tests:/tests:ro" conanexileslegacy:test /tests/integration/run.sh
+  -v "$PWD/tests:/tests:ro" conan-exiles-legacy-server-docker:test /tests/integration/run.sh
 ```
 
 Release-promotion logic (uses a throwaway local registry, publishes nothing):

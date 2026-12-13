@@ -8,7 +8,7 @@ body:
       value: |
         Most install problems are one of: a missing `ADMIN_PASSWORD`, a blocked
         UDP port, or a client that is not the Legacy build. The troubleshooting
-        guide covers each: https://github.com/porkmagus/conanexileslegacy/blob/main/docs/troubleshooting.md
+        guide covers each: https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docs/troubleshooting.md
 
         Remove passwords from anything you paste.
   - type: dropdown

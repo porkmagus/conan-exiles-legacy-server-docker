@@ -1,4 +1,4 @@
-# Conan Exiles Legacy dedicated server: the deployment and its complete
+# Conan Exiles Legacy Server: the deployment and its complete
 # configuration reference in one file. Works with `docker compose up -d` and as
 # an Arcane project without any other file.
 #
@@ -43,11 +43,11 @@ services:
   conan:
     # Published multi-stage image (linux/amd64). `latest` follows releases.
     # Pin a version tag or a digest for a reproducible deployment, e.g.
-    #   image: ghcr.io/porkmagus/conanexileslegacy:1.5.0
-    #   image: ghcr.io/porkmagus/conanexileslegacy@sha256:<digest>
+    #   image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z
+    #   image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>
     # To build from source instead, add the optional overlay:
     #   docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
-    image: ghcr.io/porkmagus/conanexileslegacy:latest
+    image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest
     # The game is a Windows x86-64 build run under WineHQ; amd64 hosts only.
     platform: linux/amd64
     # A minimal init reaps Wine's helper processes and forwards signals.

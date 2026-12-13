@@ -174,7 +174,7 @@ docker run --rm -it \
   -v /srv/old-conan:/import:ro \
   -v "$PWD/server-files:/conanexiles" \
   -v "$PWD/backups:/backups" \
-  ghcr.io/porkmagus/conanexileslegacy:latest \
+  ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest \
   migrate inspect /import --json
 ```
 

@@ -7,8 +7,7 @@ maintained by one person; that is the honest scope.
 
 ## Reporting a vulnerability
 
-Use GitHub's private reporting flow: **Security → Advisories → Report a
-vulnerability**. Do not open a public issue for anything that could be exploited
+Use [GitHub’s private reporting flow](https://github.com/porkmagus/conan-exiles-legacy-server-docker/security/advisories/new). Do not open a public issue for anything that could be exploited
 on a running server.
 
 Please include:

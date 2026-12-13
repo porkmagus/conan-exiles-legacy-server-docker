@@ -4,7 +4,9 @@ The package writers share the `image-publish` concurrency group and the
 `release` deployment environment. The release workflow files and their
 privileged action dependencies are reviewed with the source on `main`.
 Candidate, acceptance, promotion and retag workflows run by manual dispatch
-from upstream `main`. Candidate tags with `vX.Y.Z-rc.N` no longer trigger builds.
+from `main` in `porkmagus/conan-exiles-legacy-server-docker` and use
+`ghcr.io/porkmagus/conan-exiles-legacy-server-docker`. Candidate tags with
+`vX.Y.Z-rc.N` no longer trigger builds.
 
 ## Owner settings before first use
 
@@ -66,10 +68,9 @@ the reviewer.
 
 Candidate and acceptance artifacts last up to 90 days, subject to repository
 retention. Expired or superseded attempts are refused. Keep durable release
-notes with the tested digest and evidence. Earlier releases can still be
-pulled by version or digest. The new workflow cannot move `latest` to a digest
-that lacks its candidate and acceptance records. Publish a fresh candidate
-version if a published candidate lacks usable build evidence. Repeat
+notes with the tested digest and evidence. Each release in the canonical
+package requires candidate and acceptance records for that image identity.
+Publish a fresh candidate version if a candidate lacks usable build evidence. Repeat
 acceptance if only its acceptance record has expired and candidate evidence
 remains available.
 

@@ -63,7 +63,7 @@ MAX_FIELDS = 8
 MAX_RESPONSE_BYTES = 64 * 1024
 MAX_RETRY_AFTER = 30.0
 
-USER_AGENT = "conanexileslegacy-conand/1.1 (+https://github.com/porkmagus/conanexileslegacy)"
+USER_AGENT = "conan-exiles-legacy-server-docker/1.1 (+https://github.com/porkmagus/conan-exiles-legacy-server-docker)"
 
 COLORS = {
     "info": 0xB07A3C,  # warm bronze

@@ -438,7 +438,7 @@ def _iso(value: float) -> str:
 
 def _readme(include_logs: bool, have_logs: bool) -> str:
     lines = [
-        "Conan Exiles Legacy — diagnostic export",
+        "Conan Exiles Legacy Server — diagnostic export",
         "",
         "What is inside:",
         "  version.json    runtime, Python and platform versions",

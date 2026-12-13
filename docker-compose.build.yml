@@ -6,7 +6,7 @@
 # and only replaces the image with a local build.
 services:
   conan:
-    image: conanexileslegacy:local
+    image: conan-exiles-legacy-server-docker:local
     build:
       context: ./src
       args:

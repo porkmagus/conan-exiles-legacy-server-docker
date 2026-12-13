@@ -2,9 +2,9 @@
 # Container-level checks that need a real Docker daemon and the real image.
 #
 # Run from the repository root:
-#   docker build --platform linux/amd64 -t conanexileslegacy:test ./src
+#   docker build --platform linux/amd64 -t conan-exiles-legacy-server-docker:test ./src
 #   docker run --rm --platform linux/amd64 -v "$PWD/tests:/tests:ro" \
-#       conanexileslegacy:test bash /tests/integration/run.sh
+#       conan-exiles-legacy-server-docker:test bash /tests/integration/run.sh
 #
 # Steam and the game are replaced by the mocks in tests/integration/mock, so no
 # Steam account, download or game licence is involved.

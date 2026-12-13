@@ -182,10 +182,10 @@ Record both with the host, kernel and image digest beside them, as
 independent views of one image:
 
 ```sh
-tools/image_inventory.py --image conanexileslegacy:ci --label candidate \
+tools/image_inventory.py --image conan-exiles-legacy-server-docker:ci --label candidate \
   --json-out candidate.json --markdown-out candidate.md
-docker pull ghcr.io/porkmagus/conanexileslegacy@sha256:<previous digest>
-tools/image_inventory.py --image ghcr.io/porkmagus/conanexileslegacy@sha256:<previous digest> \
+docker pull ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<published-digest>
+tools/image_inventory.py --image ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<published-digest> \
   --label previous --compare-to candidate.json --json-out previous.json
 ```
 

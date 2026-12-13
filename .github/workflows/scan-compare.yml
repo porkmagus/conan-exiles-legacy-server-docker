@@ -9,20 +9,18 @@ name: Scan comparison (advisory)
 # The per-push advisory scan already lives in ci.yml and resolves the newest
 # published release at run time (`tools/published_baseline.py`); a literal here
 # would rot the same way. Compare any two *published* references on demand, e.g.
-# the current release against a freshly promoted candidate. For images that were
+# the current release against a freshly published candidate. For images that were
 # never pushed (Wine variants), run Trivy locally instead — see the build runbook.
 on:
   workflow_dispatch:
     inputs:
       baseline_ref:
-        description: "Image reference to scan as the baseline"
+        description: "Published baseline reference, e.g. ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest"
         required: true
-        default: "ghcr.io/porkmagus/conanexileslegacy:1.4.0"
         type: string
       candidate_ref:
-        description: "Image reference to scan as the candidate"
+        description: "Candidate reference, e.g. ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>"
         required: true
-        default: "ghcr.io/porkmagus/conanexileslegacy:latest"
         type: string
       confirm:
         description: 'Type "scan" to confirm'

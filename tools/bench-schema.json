@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "$id": "https://raw.githubusercontent.com/porkmagus/conanexileslegacy/main/tools/bench-schema.json",
-  "title": "Conan Exiles Legacy synthetic benchmark report",
+  "$id": "https://raw.githubusercontent.com/porkmagus/conan-exiles-legacy-server-docker/main/tools/bench-schema.json",
+  "title": "Conan Exiles Legacy Server synthetic benchmark report",
   "description": "Machine-readable report emitted by tools/bench.py under the top-level 'report' key of its JSON output (the legacy top-level shape is preserved unchanged; 'report' is additive). Unknown-value semantics: JSON null means 'not measured or not knowable on this host' and is never a measurement of zero; percentiles p95/p99 are OMITTED entirely unless the repetition count justifies them (p95 needs >= 20 samples, p99 needs >= 100 samples); stdev is null below 2 samples. Freshness semantics: generated_at stamps the run; provenance.repo_commit and provenance.image_digest identify exactly what was measured, and comparison.baseline.generated_at exposes the baseline's age so a stale baseline is visible in the data itself. Comparison verdicts are only 'better'/'same'/'worse' when both sides carry enough samples (>= 3 per compared series) and a named baseline; otherwise the verdict is 'insufficient-data'.",
   "type": "object",
   "required": [

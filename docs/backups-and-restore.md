@@ -142,7 +142,7 @@ You have only the archives, no container (run from the canonical Compose project
 ```bash
 docker run --rm -v "$PWD/backups:/backups" \
   -v "$PWD/server-files:/conanexiles" \
-  --entrypoint /usr/local/bin/conand ghcr.io/porkmagus/conanexileslegacy:1.0.0 \
+  --entrypoint /usr/local/bin/conand ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest \
   backups list
 ```
 
