@@ -2300,7 +2300,7 @@ class Daemon:
         else:
             self.log.error("game process exited", code=exit_code, signal=signal_name or "none")
         now = self.timing.now_delay()
-        self.progress.fail(reason)
+        self.progress.fail(reason, ended_at=now)
         report = self._write_crash_report(exit_code, signal_name, game_pid=game_pid)
 
         count, locked = self.brake.record(

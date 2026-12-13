@@ -402,8 +402,10 @@ class StartupProgress:
         self.last_activity = sanitize(text, MAX_DETAIL)
         self.last_activity_mono = self.clock()
 
-    def fail(self, message: str) -> None:
+    def fail(self, message: str, *, ended_at: float | None = None) -> None:
         self.error = sanitize(message, 300)
+        if ended_at is not None:
+            self._finished_mono = ended_at
         self.stop()
 
     def stop(self) -> None:
