@@ -10,6 +10,15 @@ A fourth path — importing a world from another installation or a hosting expor
 with a dry run and a rollback journal — is documented in
 [portable-bundles.md](portable-bundles.md).
 
+## Default deployment storage
+
+The current canonical `docker-compose.yml` uses project-relative bind mounts
+for fresh installations: `./server-files`, `./wine`, and `./backups`. If your
+existing installation uses named volumes, keep the same mount declarations and
+volume names (the canonical file includes a commented named-volume alternative).
+Do not switch to the default empty directories unless you intend a fresh install.
+No automatic migration between Docker named volumes and bind mounts is performed.
+
 ## 2026-12 rename: repository, branch, image and volumes
 
 The project left the fork and became `porkmagus/conanexileslegacy` on `main`. If
@@ -24,11 +33,11 @@ you deployed from an earlier checkout:
 | Portainer example at `examples/portainer/stack.yml` | `deploy/portainer/stack.yml` (same stack, no `env_file`) |
 | Portainer example volumes `conan_data` / `conan_wine` / `conan_backups` | `legacy_data` / `legacy_wine` / `legacy_backups` |
 
-**Volumes are the only part that can bite you.** The canonical compose file pins
-`name: conanexileslegacy`, so a CLI deployment has always produced
-`conanexileslegacy_legacy_*` volumes — those keep working if you rename your clone
-directory. The earlier Portainer example used `conan_*` names prefixed with the
-stack name instead.
+**Volumes are the only part that can bite you.** At the time of that rename,
+the canonical Compose file pinned `name: conanexileslegacy` and used named
+volumes, yielding `conanexileslegacy_legacy_*`. The earlier Portainer example
+used `conan_*` names prefixed with the stack name instead. The following
+historical instructions assume a named-volume deployment.
 
 If your world lives in the old Portainer volumes, either:
 

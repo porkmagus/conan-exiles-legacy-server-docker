@@ -1,11 +1,11 @@
-# Conan Exiles Legacy — canonical deployment (Docker Standalone and Portainer).
+# Conan Exiles Legacy — canonical deployment (Docker Compose and Arcane).
 #
-# This one file is the whole deployment. Paste it into Portainer's stack editor
+# This one file is the whole deployment. Paste it into an Arcane project
 # or keep it next to `docker compose`. There is no `.env` to create, no include,
 # no sidecar and no build step: every supported setting is an `environment:`
 # entry you can edit right here.
 #
-#   docker compose up -d          # or "Deploy the stack" in Portainer
+#   docker compose up -d          # or deploy the project in Arcane
 #
 # The only thing you must change is ADMIN_PASSWORD below. It is declared as a
 # required interpolation, so the stack refuses to start while it is empty rather
@@ -34,9 +34,14 @@
 # ---------------------------------------------------------------------------
 # Volumes, ports and safety
 # ---------------------------------------------------------------------------
-# `name:` is pinned so an existing `conanexileslegacy_legacy_*` volume keeps
-# being used even if the directory is renamed. Do not rename the volumes or the
-# service: the runtime, the backups and the mod generations all live on them.
+# Fresh installs use project-relative bind mounts. Compose creates server-files/,
+# wine/ and backups/ beside this file automatically; Arcane's Project Workspace
+# can browse the resulting files. Keep these directories between deployments.
+# `name:` is pinned for a stable project identity, not a storage location.
+# IMPORTANT: upgrading an existing named-volume deployment? Keep its existing
+# mount declarations (see the commented alternative below) unless you intend
+# to start with empty directories. No automatic volume migration is performed.
+# For Portainer's web editor, use deploy/portainer/stack.yml (named volumes).
 #
 # `latest` is the moving release tag. Pin a version tag (for example :1.3.0)
 # for a reproducible deployment.
@@ -323,9 +328,14 @@ services:
       # - "${METRICS_PORT:-9109}:${METRICS_PORT:-9109}/tcp"
 
     volumes:
-      - legacy_data:/conanexiles
-      - legacy_wine:/wine
-      - legacy_backups:/backups
+      - ./server-files:/conanexiles
+      - ./wine:/wine
+      - ./backups:/backups
+      # Named-volume alternative: replace the three active mounts above with
+      # these three and uncomment the top-level volumes block at the end.
+      # - legacy_data:/conanexiles
+      # - legacy_wine:/wine
+      # - legacy_backups:/backups
 
     logging:
       driver: json-file
@@ -333,7 +343,8 @@ services:
         max-size: "10m"
         max-file: "3"
 
-volumes:
-  legacy_data:
-  legacy_wine:
-  legacy_backups:
+# Named-volume alternative (not needed for fresh bind-mount installs).
+# volumes:
+#   legacy_data:
+#   legacy_wine:
+#   legacy_backups:

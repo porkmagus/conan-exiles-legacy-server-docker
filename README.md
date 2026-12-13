@@ -20,6 +20,7 @@
 
 <p align="center">
   <a href="#start-here">Start here</a> ·
+  <a href="#arcane">Arcane</a> ·
   <a href="#portainer">Portainer</a> ·
   <a href="#docker-compose">Docker Compose</a> ·
   <a href="#configuration">Configuration</a> ·
@@ -59,15 +60,46 @@ free disk. **`ADMIN_PASSWORD` is the only setting you must provide.**
 The first start downloads about 4.5 GB of depot files, then boots the world.
 Allow a few minutes; this is not a five-second install.
 
+### Arcane
+
+Create a project on the target Docker environment. Paste the complete
+[`docker-compose.yml`](docker-compose.yml) into its Compose editor, replace
+`ADMIN_PASSWORD` with a strong password (or supply it via project variables),
+and deploy. No `.env` file or pre-created directories are required.
+
+On a fresh install, Compose creates these project-relative directories:
+
+```text
+project/
+├── compose.yaml
+├── server-files/   # game, Saved, Mods and conand runtime state
+├── wine/           # persistent Wine prefix
+└── backups/        # world archives
+```
+
+Open the project's **Workspace** to browse or edit the files. The entrypoint
+adopts the mounted directories for `PUID:PGID` (default 1000:1000). Stop the
+server before editing world databases or changing runtime-owned mod files.
+Do not delete the project directories to update the image.
+
+> [!IMPORTANT]
+> This is the fresh-install layout. Existing named-volume users should retain
+> their original mount mappings and volume declarations (the canonical file
+> includes a commented alternative). Switching to empty directories starts
+> a new installation; it does not migrate or delete old volumes.
+
 ### Portainer
 
-Portainer → **Stacks** → **Add stack** → **Web editor**. Name it `conan`, paste
+The following is the named-volume alternative for the web editor, where
+project-relative host paths may not be available. Portainer → **Stacks** → **Add stack** → **Web editor**. Name it `conan`, paste
 this, add `ADMIN_PASSWORD` under **Environment variables**, deploy.
 
 <!-- portainer-stack:start -->
 ```yaml
 # Conan Exiles Legacy — paste-ready Portainer stack (Docker Standalone only).
 # Setup steps are in the README, under "Portainer".
+# Named-volume alternative for the web editor. For Arcane's browsable Project
+# Workspace or CLI deployments, use the root docker-compose.yml instead.
 #
 # `latest` is the moving release tag. Pin a version tag such as :1.4.0 for a
 # reproducible deployment, or keep :latest to follow releases automatically.
@@ -141,7 +173,9 @@ To build from source: `docker compose -f docker-compose.yml -f docker-compose.bu
 [`docker-compose.yml`](docker-compose.yml) is the whole deployment: one
 self-contained file, every supported setting in it, **no `.env` required**.
 An `.env` file still works if you already have one — it just is not needed.
-Whatever you do not set keeps its documented default.
+Whatever you do not set keeps its documented default. The canonical file uses
+project-relative bind mounts (`./server-files`, `./wine`, `./backups`), just
+like the Arcane deployment above. No manual `mkdir` or volume creation is needed.
 
 `ready` means the game answered its Steam query port (A2S), not merely that a
 Wine process exists.
@@ -313,11 +347,11 @@ More: [docs/automation.md](docs/automation.md) · [docs/notifications.md](docs/n
 
 ## Backups
 
-| Volume | Contents | Keep |
+| Project directory | Container path | Contents |
 | --- | --- | --- |
-| `/conanexiles` | Game install, world, INIs, mods | **yes** |
-| `/wine` | Wine prefix | yes — slow to rebuild, not harmful |
-| `/backups` | World archives | yes |
+| `./server-files` | `/conanexiles` | Game install, world, INIs, mods |
+| `./wine` | `/wine` | Persistent Wine prefix |
+| `./backups` | `/backups` | World archives |
 
 ```bash
 docker compose exec conan conand backup --reason manual
@@ -327,16 +361,17 @@ docker compose run --rm conan restore /backups/<archive>.tar.gz --yes
 ```
 
 Restore refuses to run while the server is up and writes a `pre-restore` safety
-archive first. Named volumes in the default stack: `legacy_data`, `legacy_wine`,
-`legacy_backups`.
+archive first. The canonical stack uses the directories above. The optional
+named-volume layout uses `legacy_data`, `legacy_wine`, `legacy_backups` instead.
 
 **Image and game are separate.** Pulling an image does not update the game; the
 runtime does that itself (`AUTO_UPDATE=true`, every 30 minutes: stop, back up,
 download, verify, start). By hand: `conand update --check`, then `conand update`.
 
 > [!WARNING]
-> **Never run `docker compose down -v` on a server you care about.** It deletes
-> the volumes, including the world. `down` without `-v` is safe.
+> Preserve the three project directories. `docker compose down` leaves them
+> intact. For named-volume deployments, `down -v` deletes the named volumes;
+> do not use it on a server you care about.
 
 More: [docs/backups-and-restore.md](docs/backups-and-restore.md) ·
 [import a world](docs/portable-bundles.md) · [migrate an older install](docs/migration.md).

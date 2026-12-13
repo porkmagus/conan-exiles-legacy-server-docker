@@ -5,3 +5,8 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 examples/*/.env
+
+# Project-relative deployment data: worlds, secrets, Workshop files, backups.
+/server-files/
+/wine/
+/backups/

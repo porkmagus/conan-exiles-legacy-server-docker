@@ -511,7 +511,7 @@ jobs:
           grep -q "ADMIN_PASSWORD is required" run.log
           docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
 
-      - name: Compose creates the volumes and applies config as a non-root user
+      - name: Compose creates project directories and persists config as a non-root user
         run: |
           set -euo pipefail
           cp .env.example .env
@@ -523,6 +523,13 @@ jobs:
               -c '%u:%g' /conanexiles/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini)"
           echo "owner=$owner"
           [[ "$owner" == "1000:1000" ]]
+          test -d server-files
+          test -d wine
+          test -d backups
+          test -f server-files/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
+          # Verify the file survives the removal of the one-shot container.
+          docker compose -f docker-compose.yml -f docker-compose.build.yml down
+          test -f server-files/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
           docker compose -f docker-compose.yml -f docker-compose.build.yml \
             run --rm --no-deps conan status --no-query || true
           docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
