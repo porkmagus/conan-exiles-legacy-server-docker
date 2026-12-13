@@ -118,7 +118,37 @@ conand mods plan              # what a sync would change, with the same reuse ru
 conand crash-brake reset      # unchanged, no longer fails on stale PIDs
 ```
 
-## 5. Risks and unverified claims
+## 5. The state directory rename, measured
+
+`/conanexiles/.conand` → `/conanexiles/conand`, through the real CLI, on a
+scratch volume with three Mods:
+
+```
+cold sync (creates the volume)                     conand mods apply
+volume renamed to the legacy name by hand          mv conand .conand
+modlist rewritten to the legacy absolute paths     (test harness)
+first run on the legacy volume                     conand mods apply
+```
+
+Result of that run:
+
+| Observation | Value |
+| --- | --- |
+| `[STARTUP 1] Workshop` | `49 requested | 49 locally verified | 0 needs download` |
+| SteamCMD invocations during migration + sync | **0** |
+| `Workshop` directory | `.conand` gone, `conand/` present |
+| `modlist.txt` | rewritten to `/conanexiles/conand/mods/gens/…` |
+| Files before / after | 11 / 11 |
+| Files missing after the move | none |
+| File contents changed | `mods-state.json` only (the sync's own result record) |
+
+A read-only command still reads a legacy volume correctly and does **not** move
+anything (`conand mods status --json` answered with the same generation and the
+49-entry load order from a `.conand` volume), which is the read-only contract:
+a status check must never rewrite a volume. The move happens on the first write
+path — the daemon start, or the entrypoint, before anything else runs.
+
+## 6. Risks and unverified claims
 
 * **Real Steam username/password flows** are untouched and were not exercised;
   this runtime is anonymous-only by contract.
@@ -128,6 +158,11 @@ conand crash-brake reset      # unchanged, no longer fails on stale PIDs
   (~1 disk read of the pack), which is why G12 exists.
 * **Team/Friends-only items** still fail as before (`MOD_SKIP_UNAVAILABLE`
   behaviour unchanged); the delta path does not change that contract.
+* **Container integration** (`tests/integration/run.sh`, which includes the
+  entrypoint's `mv`) was not run: no Docker daemon on the workstation. The
+  rename itself is exercised by `tests/unit/test_layout_migration.py` and by the
+  CLI run above; the entrypoint block is three lines of `[[ -d ]]`/`mv`/`mkdir`
+  and passes `bash -n` plus `shellcheck --severity=warning`.
 * **The metadata hint** could in principle miss a change if Steam does not move
   `time_updated`; `conand mods apply --force` is the deliberate escape hatch and
   the log says `freshness unknown` rather than claiming currency.
