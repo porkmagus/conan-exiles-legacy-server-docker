@@ -11,8 +11,10 @@ set -euo pipefail
 # The image sets WINEPREFIX=/wine for the real server; never reuse that here.
 export WINEPREFIX="${WINE_SMOKE_PREFIX:-/tmp/wine-smoke}"
 export WINEARCH=win64
+export WINEDLLOVERRIDES='mscoree,mshtml='  # as in src/runtime/conan: no Mono or Gecko installer
 export WINEDEBUG="${WINEDEBUG:--all}"
 rm -rf "$WINEPREFIX"
+mkdir -p "$WINEPREFIX"  # Wine does not create one in a folder of another user
 
 if command -v Xvfb >/dev/null 2>&1 && [ -z "${DISPLAY:-}" ]; then
     Xvfb :99 -screen 0 1024x768x16 >/tmp/xvfb-smoke.log 2>&1 &
