@@ -61,12 +61,12 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
 
     def sleep(seconds):
         nonlocal mono
-        if daemon.state.state == State.DEGRADED and not waiting:
+        if daemon.progress.retry_at is not None and not waiting:
             waiting.update(json.loads(paths.state_file.read_text(encoding="utf-8")))
         if daemon.state.state == State.READY:
             ready.update(json.loads(paths.state_file.read_text(encoding="utf-8")))
             daemon.stop_requested = True
-        if daemon.stop_requested or (launches == 1 and not waiting):
+        if daemon.stop_requested or (launches <= 2 and daemon.progress.retry_at is None):
             time.sleep(0.01)
         mono += seconds
 
@@ -154,7 +154,11 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
     assert retry["ready"] is False and retry["error"] == failed["error"]
     assert retry["retry_at"] == waiting["brake"]["next_attempt_after"]
     assert retry["retry_at"] > reports[0]["at"]
-    assert "next_retry_in=" in read_log(log)
+    output = read_log(log)
+    assert "next_retry_in=" in output
+    assert output.count("[STARTUP 5/6] Wine / UE4 | launch attempt") == 3
+    assert "thread=FAsyncLoadingThread" in output
+    assert "Tot_W_PlaceableEditorV2ColorPicker_Window" in output
     recovered = ready["startup"]
     assert recovered["ready"] is True and recovered["finished"] is True
     assert (recovered["stage_index"], recovered["stage_total"]) == (6, 6)
