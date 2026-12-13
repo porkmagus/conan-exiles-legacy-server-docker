@@ -39,10 +39,10 @@ from .backup import ARCHIVE_RE, ArchiveInfo, BackupManager
 from .encryption import AgeCipher, recipient_fingerprint
 from .envcfg import RemoteSettings
 from .errors import ConanError, EncryptionError, RemoteError
-from .fsutil import file_lock, free_gb
+from .fsutil import file_lock, free_gb, fsync_directory, sha256_file
 from .log import Logger
 from .paths import Paths
-from .remote import MANIFEST_NAME, RemoteManifest, S3Store, archive_check, sha256_file
+from .remote import MANIFEST_NAME, RemoteManifest, S3Store, archive_check
 
 SCHEMA = 1
 STATE_PENDING = "pending"
@@ -52,14 +52,6 @@ STATE_FAILED = "failed"
 ACTIVE_STATES = (STATE_PENDING, STATE_RUNNING, STATE_FAILED)
 TRANSFER_TIMEOUT = 0.5
 _OP_ID = re.compile(r"[0-9a-f]{32}")
-
-
-def _sync_directory(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
 
 
 class _PermanentFailure(Exception):
@@ -212,7 +204,7 @@ class RemoteQueue:
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self.path)
-            _sync_directory(self.path.parent)
+            fsync_directory(self.path.parent)
         finally:
             if temporary is not None:
                 with contextlib.suppress(OSError):
@@ -238,7 +230,7 @@ class RemoteQueue:
                 corrupt = self.path.with_name(f"{self.path.name}.corrupt-{uuid.uuid4().hex}")
                 with contextlib.suppress(OSError):
                     os.replace(self.path, corrupt)
-                    _sync_directory(self.path.parent)
+                    fsync_directory(self.path.parent)
                 return []
 
     def protected_ids(self) -> set[str]:
@@ -636,8 +628,8 @@ class RemoteUploader:
             self.cipher.encrypt(archive, upload_path)
             with upload_path.open("rb") as handle:
                 os.fsync(handle.fileno())
-            _sync_directory(work)
-            _sync_directory(work.parent)
+            fsync_directory(work)
+            fsync_directory(work.parent)
             stored_sha = sha256_file(upload_path)
             recipient = self.cipher.info().recipient
             encryption = {

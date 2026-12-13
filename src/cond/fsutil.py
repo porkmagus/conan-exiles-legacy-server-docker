@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import errno
+import hashlib
 import os
 import re
 import selectors
@@ -84,6 +85,11 @@ def lock_is_held(path: Path) -> bool:
 # --------------------------------------------------------------------------
 # space and sizes
 # --------------------------------------------------------------------------
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def free_bytes(path: Path) -> int:
     target = path
     while not target.exists() and target != target.parent:

@@ -12,31 +12,21 @@ that a client can join. Those remain native acceptance gates.
 
 from __future__ import annotations
 
-import hashlib
 import shutil
 import time
 import uuid
-from pathlib import Path
 
 from .backup import BackupManager, _sqlite_quick_check
 from .encryption import AgeCipher
 from .envcfg import Settings
 from .errors import ConanError, EncryptionError, RemoteError
-from .fsutil import free_bytes, human_bytes
+from .fsutil import free_bytes, human_bytes, sha256_file
 from .log import Logger
 from .paths import Paths
 from .remote import S3Store
 from .retention import list_manifests
 
 DRILL_SCHEMA = 1
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def run(
@@ -102,7 +92,7 @@ def run(
             plain = work / "archive.tar.gz"
             cipher.decrypt(stored, plain)
             steps.append("decrypted the archive with the configured identity")
-        if _sha256(plain) != manifest.archive_sha256:
+        if sha256_file(plain) != manifest.archive_sha256:
             raise RemoteError("the plaintext checksum does not match the manifest")
         steps.append("matched the plaintext checksum from the manifest")
 

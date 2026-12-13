@@ -29,11 +29,11 @@ from .backup import BackupManager
 from .encryption import AgeCipher
 from .envcfg import ModSelection, Settings
 from .errors import EncryptionError, RestoreError
-from .fsutil import file_lock, free_bytes, human_bytes
+from .fsutil import file_lock, free_bytes, human_bytes, sha256_file
 from .log import Logger
 from .mods import ModManager
 from .paths import Paths
-from .remote import RemoteManifest, S3Store, sha256_file
+from .remote import RemoteManifest, S3Store
 from .remotequeue import RemoteQueue
 from .steam import SteamClient
 from .worldapply import offline

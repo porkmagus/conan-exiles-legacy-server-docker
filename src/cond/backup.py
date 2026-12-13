@@ -30,11 +30,10 @@ from pathlib import Path, PurePosixPath
 from .archive import BoundedTarInfo
 from .envcfg import Settings
 from .errors import BackupError, ConanError, RestoreError
-from .fsutil import file_lock, free_bytes, fsync_directory, human_bytes
+from .fsutil import file_lock, free_bytes, fsync_directory, human_bytes, sha256_file
 from .ini import write_text_atomic
 from .layout import STATE_DIR_NAME, modlist_text_rewritten
 from .log import Logger
-from .mods import sha256_file
 from .paths import Paths
 from .remote import backup_id_for
 from .worldapply import JOURNAL, LEGACY_JOURNAL, copy_to, offline, require_resolved
