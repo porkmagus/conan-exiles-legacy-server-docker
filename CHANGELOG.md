@@ -5,6 +5,15 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Explicit empty mod selection on startup
+
+- Restore the documented `MOD_IDS: ""` behavior in the staged Workshop startup
+  path: clear the active modlist without a download, without requiring
+  `MOD_ALLOW_EMPTY=true`, and without deleting retained mod generations.
+- Add a daemon startup regression test that clears a nonempty generation and
+  restores it from the cache. Unavailable nonempty selections retain their
+  existing failure policy.
+
 ### Deployment: browsable project storage
 
 - The canonical Compose file now creates `./server-files`, `./wine` and

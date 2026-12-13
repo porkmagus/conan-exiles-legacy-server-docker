@@ -276,6 +276,39 @@ def test_mods_failure_keeps_the_previous_modlist_and_still_runs(prepared, make_s
     stop(daemon, thread)
 
 
+def test_explicit_empty_selection_clears_active_modlist_on_startup(
+    prepared, make_settings, log, fake_steam
+):
+    fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
+    selected = ModSelection(managed=True, ids=(111, 222))
+    settings = make_settings(mods=ModSelection(managed=True, ids=()), mod_allow_empty=False)
+    daemon = build_daemon(prepared, settings, log, fake_steam)
+    previous = daemon.mod_manager.sync(selected)
+    assert previous is not None
+    old_modlist = prepared.modlist.read_text()
+    assert old_modlist
+    fake_steam.workshop_calls.clear()
+
+    thread = start(daemon)
+    try:
+        state = wait_for(prepared, lambda value: value.state == State.READY.value)
+        assert prepared.modlist.read_text() == ""
+        assert state.generation == "empty"
+        assert state.mods_state is not None
+        assert state.mods_state["ids"] == []
+        assert "keeping the previous modlist" not in read_log(log)
+        assert fake_steam.workshop_calls == []
+        assert previous.directory.is_dir()
+    finally:
+        stop(daemon, thread, paths=prepared)
+
+    # Clearing the active selection must not throw away reusable pak bytes.
+    restored = daemon.mod_manager.sync(selected)
+    assert restored is not None
+    assert prepared.modlist.read_text() == old_modlist
+    assert fake_steam.workshop_calls == []
+
+
 def test_managed_mods_are_active_in_the_state_file(prepared, make_settings, log, fake_steam):
     fake_steam.workshop_files = {111: ["a.pak"]}
     settings = make_settings(mods=ModSelection(managed=True, ids=(111,)))

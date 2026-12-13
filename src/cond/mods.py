@@ -793,6 +793,12 @@ class ModManager:
         staging = plan.staging
         started = time.time()
         try:
+            # An explicitly empty manual selection is an operator request to
+            # unload every mod, not a failed attempt to resolve Workshop items.
+            # Keep the existing empty-list semantics and retained cache; the
+            # finally block still removes the unused staging directory.
+            if selection.empty and selection.source == "manual":
+                return self.sync_with_plan(selection)
             if plan.no_work:
                 generation = self.active_generation()
                 if generation is None:  # pragma: no cover - stage() proved it exists
