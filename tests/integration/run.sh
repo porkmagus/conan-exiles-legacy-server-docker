@@ -206,8 +206,11 @@ check "legacy .conand volume migrates to conand with nothing lost" bash -c '
     printf "{\"exit_code\": 3}" > "$root/.conand/crash-reports/crash-1-3.json"
     printf "Z:%s/.conand/mods/gens/abc123def456/111/mod.pak\n" "$root" \
         > "$root/ConanSandbox/Mods/modlist.txt"
+    mkdir -p "$work/wine" "$work/backups" "$work/run"
+    # The runtime validates that the volume is writable by PUID, so a scratch
+    # volume has to look like a real one (the entrypoint adopts it to 1000:1000).
+    chown -R 1000:1000 "$work"
     export CONAND_ROOT="$root" CONAND_WINE="$work/wine" CONAND_BACKUPS="$work/backups" CONAND_RUN="$work/run"
-    mkdir -p "$CONAND_WINE" "$CONAND_BACKUPS" "$CONAND_RUN"
 
     # A read-only command must not move a volume: only the write paths migrate.
     /usr/local/bin/conand mods status --json >/dev/null
