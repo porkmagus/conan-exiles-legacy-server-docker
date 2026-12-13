@@ -93,6 +93,19 @@ def test_status_without_state_explains(env_paths, capsys):
     assert "no runtime state" in capsys.readouterr().out
 
 
+def test_status_distinguishes_workshop_item_transfer_and_pak_counts(env_paths, capsys):
+    startup = {"stage": "Wine / UE4", "launch_attempt": 3, "requested": 49, "local_verified": 44,
+               "transfer_total": 5, "transfer_done": 5, "transfer_state": "complete", "downloaded": 5,
+               "failed": 0, "activated_paks": 54, "items_total": 5, "items_done": 5}
+    write_state(env_paths, startup=startup)
+    assert cli.main(["status", "--no-query"]) == 0
+    output = capsys.readouterr().out
+    assert "launch attempt 3  transfers 5/5 (complete)" in output
+    assert "49 requested, 44 verified locally, 5 fetched, 0 failed, 54 active PAKs" in output
+    assert cli.main(["status", "--no-query", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["startup"] == startup
+
+
 def test_version(capsys):
     with pytest.raises(SystemExit) as caught:
         cli.main(["--version"])

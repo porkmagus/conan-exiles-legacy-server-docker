@@ -33,7 +33,7 @@ Review current settings before dispatching a package-writing workflow.
 [Release evidence policy](development/release-evidence-policy.md).
 
 1. `src/cond/__init__.py` → `__version__ = "X.Y.Z"` (or keep it if the candidate
-   is a pure rebuild).
+   is a pure rebuild). Update the README source runtime badge in the same PR.
 2. `CHANGELOG.md` → move `Unreleased` items under the version, date them.
 3. Commit through a PR into `main` and let CI go green.
 
@@ -150,7 +150,6 @@ Use [release-notes-template.md](release-notes-template.md). Include:
 
 ## 7. After publication
 
-- Update the README published-version badge.
 - Keep `latest` a valid, moving tag with the **Retag latest** workflow when you
   want new users to get the current tested digest without a version number. It
   copies the digest; it never builds or moves a stable version tag.

@@ -2198,6 +2198,9 @@ def cmd_status(args: argparse.Namespace) -> int:
             detail += f"  transfers {'—' if done is None else done}/{startup['transfer_total']}"
             if startup.get("transfer_state"):
                 detail += f" ({startup['transfer_state']})"
+        elif startup.get("items_total") and "requested" not in startup:
+            # Older status files had only the generic item counters.
+            detail += f"  items {startup.get('items_done') or 0}/{startup['items_total']}"
         if startup.get("bytes_total") and startup.get("bytes_done") is not None:
             detail += f"  {startup['bytes_done']}/{startup['bytes_total']} bytes"
         if elapsed is not None:
