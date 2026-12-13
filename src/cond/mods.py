@@ -328,7 +328,10 @@ def read_generation(directory: Path) -> Generation | None:
         return None
     try:
         with manifest.open(encoding="utf-8") as handle:
-            data = json.loads(handle.read(4 * 1024 * 1024 + 1))
+            content = handle.read(4 * 1024 * 1024 + 1)
+        if len(content) > 4 * 1024 * 1024:
+            return None
+        data = json.loads(content)
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
@@ -345,7 +348,7 @@ def read_generation(directory: Path) -> Generation | None:
             relative = str(entry["path"])
             digest = str(entry["sha256"])
             size = int(entry["size"])
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             return None
         if (mod_id <= 0 or size < 0 or not _confined(relative) or
                 len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest)):
@@ -369,7 +372,9 @@ def _confined(relative: str) -> bool:
     """True when a manifest path stays inside the item directory."""
     if any(char in relative for char in "\\:\x00\n\r"):
         return False
-    return all(part not in ("", ".", "..") for part in relative.split("/")) and relative.lower().endswith(".pak")
+    if not relative.lower().endswith(".pak") or any(0xD800 <= ord(char) <= 0xDFFF for char in relative):
+        return False
+    return all(part not in ("", ".", "..") for part in relative.split("/"))
 
 
 def _plain_path(path: Path) -> bool:

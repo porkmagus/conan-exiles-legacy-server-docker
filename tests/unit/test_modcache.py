@@ -101,18 +101,19 @@ def test_a_generation_whose_name_is_not_its_hash_is_never_indexed(
     assert index.items[111].generation == generation.generation_id
 
 
-def test_a_manifest_path_that_escapes_the_volume_is_refused(
-    paths: Paths, fake_steam: FakeSteam, log: Logger
+@pytest.mark.parametrize("bad_path", ["../../outside.pak", "D:/outside.pak", "\ud800.pak"])
+def test_unsafe_manifest_paths_are_refused(
+    paths: Paths, fake_steam: FakeSteam, log: Logger, bad_path: str,
 ) -> None:
     fake_steam.workshop_files = {111: ["a.pak"]}
     manager = _manager(paths, fake_steam, log)
     generation = manager.sync(ModSelection(managed=True, ids=(111,)))
     assert generation is not None
     manifest = json.loads((generation.directory / "manifest.json").read_text(encoding="utf-8"))
-    manifest["files"][0]["path"] = "../../etc/passwd"
+    manifest["files"][0]["path"] = bad_path
     (generation.directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     index = ModCache(paths, log).index_retained_generations()
-    assert index.items == {}, "a traversal path must never become a reuse source"
+    assert index.items == {}
 
 
 def test_pinned_generations_stay_within_the_retention_budget(
