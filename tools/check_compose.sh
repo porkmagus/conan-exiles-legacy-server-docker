@@ -2,25 +2,29 @@
 # Validate every deployment file the project ships.
 #
 # Run from anywhere: tools/check_compose.sh
-# Used by CI ("compose" job) and safe to run locally. It creates a throwaway
-# .env when the repository does not have one, and removes it again, so an
-# operator's real .env is never touched.
-set -u
+# Used by CI. Copy only deployment templates to a throwaway tree so operator
+# environment files and bind-mounted worlds cannot be edited by the checks.
+set -eu
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root" || exit 78
+source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+root="$scratch/tree"
+mkdir -p "$root"
+
+cd "$source_root"
+for file in .env.example docker-compose*.yml deploy/portainer/*.yml \
+    examples/*/docker-compose.yml examples/*/.env.example examples/resource-profiles/*.yml \
+    docs/development/acceptance/compose.yml tools/check_compose_settings.py src/cond/envcfg.py src/entrypoint.sh; do
+    mkdir -p "$root/$(dirname "$file")"
+    cp "$file" "$root/$file"
+done
+cd "$root"
+cp .env.example .env
+printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> .env
 
 pass=0
 fail=0
-created_env=0
-scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"; rm -f "$root/.envfile-legacy.test.yml"; if [ "$created_env" = 1 ]; then rm -f .env; fi' EXIT
-
-if [ ! -f .env ]; then
-    cp .env.example .env
-    printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> .env
-    created_env=1
-fi
 
 ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL %s\n' "$1"; fail=$((fail + 1)); }
@@ -54,7 +58,7 @@ expect_ok "docker-compose.yml + build overlay" \
 # ---- the canonical file is the whole contract -----------------------------
 # Every public setting is present (active or commented), presence-sensitive
 # settings stay commented, the password is required and no env_file is needed.
-if python3 tools/check_compose_settings.py >"$scratch/settings" 2>&1; then
+if python3 "$source_root/tools/check_compose_settings.py" >"$scratch/settings" 2>&1; then
     ok "docker-compose.yml documents every supported setting"
 else
     bad "docker-compose.yml does not document every supported setting"
@@ -151,7 +155,6 @@ for dir in examples/bind-mount examples/modded examples/multi-instance \
     printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> "$dir/.env"
     expect_ok "$dir/docker-compose.yml" \
         docker compose --env-file "$dir/.env" -f "$dir/docker-compose.yml" config --quiet
-    rm -f "$dir/.env"
 done
 
 # Overlay examples are not standalone stacks: they refine the canonical file.
@@ -178,7 +181,11 @@ for file in docker-compose.yml deploy/portainer/stack.yml deploy/portainer/stack
     examples/multi-instance/docker-compose.yml examples/s3-offsite/docker-compose.yml \
     examples/metrics/docker-compose.yml examples/resource-profiles/constrained.yml \
     examples/resource-profiles/shared.yml examples/resource-profiles/dedicated.yml; do
-    if ! ADMIN_PASSWORD=compose-check-password docker compose --env-file /dev/null -f "$file" \
+    environment=/dev/null
+    if [[ -f "$(dirname "$file")/.env" && "$(dirname "$file")" != "." ]]; then
+        environment="$(dirname "$file")/.env"
+    fi
+    if ! ADMIN_PASSWORD=compose-check-password docker compose --env-file "$environment" -f "$file" \
         config --format json >"$scratch/services.json" || ! python3 - "$scratch/services.json" <<'PY_CHECK'
 import json
 import sys
