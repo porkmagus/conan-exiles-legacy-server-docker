@@ -258,3 +258,32 @@ def test_background_steam_and_expired_stream_callbacks_cannot_alter_progress(
     assert startup["bytes_done"] is None
     assert startup["last_activity"] is None
     assert startup["heartbeats"] is None
+
+
+def test_child_drains_after_log_sink_breaks(tmp_path):
+    import sys
+
+    from cond.log import Logger
+    from cond.logscan import GameLogClassifier
+
+    class ClosedPipe:
+        def write(self, value):
+            raise BrokenPipeError
+
+    sink = Logger(stream=ClosedPipe(), file_path=str(tmp_path / "fallback.log"))
+    classifier = GameLogClassifier(sink)
+    child = Child(
+        [sys.executable, "-c", "print('x' * 131072); print('Crash in runnable thread FAsyncLoadingThread')"],
+        {}, tmp_path, sink, classifier=classifier,
+    )
+    child.start()
+    try:
+        assert child.process.wait(timeout=5) == 0
+        assert child.drain_output()
+        assert classifier.summary()["thread_crashes"] == {"FAsyncLoadingThread": 1}
+        assert max(map(len, child.recent)) <= 1024
+        assert "FAsyncLoadingThread" in (tmp_path / "fallback.log").read_text()
+    finally:
+        if child.alive():
+            child.process.kill()
+            child.process.wait(timeout=5)

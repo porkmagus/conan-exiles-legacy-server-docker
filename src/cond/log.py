@@ -94,6 +94,7 @@ class Logger:
         self.stream = stream if stream is not None else sys.stderr
         self.name = name
         self._lock = threading.Lock()
+        self._stream_failed = False
         self._file: _RotatingFile | None = None
         if file_path:
             try:
@@ -119,9 +120,16 @@ class Logger:
                 parts.append(f"{key}={value}")
             suffix = " " + " ".join(parts)
         line = f"{self._stamp()} {level.upper():<5} {message}{suffix}"
+        self._write(line)
+
+    def _write(self, line: str) -> None:
         with self._lock:
-            self.stream.write(line + "\n")
-            self.stream.flush()
+            if not self._stream_failed:
+                try:
+                    self.stream.write(line if line.endswith("\n") else line + "\n")
+                    self.stream.flush()
+                except (OSError, ValueError):
+                    self._stream_failed = True
             if self._file is not None:
                 self._file.write(line)
 
@@ -142,8 +150,4 @@ class Logger:
 
     def child(self, source: str, line: str) -> None:
         """Pass through a line from a managed child process, unfiltered."""
-        with self._lock:
-            self.stream.write(line if line.endswith("\n") else line + "\n")
-            self.stream.flush()
-            if self._file is not None:
-                self._file.write(line)
+        self._write(line)

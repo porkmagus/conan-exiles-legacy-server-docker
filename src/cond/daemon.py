@@ -130,6 +130,7 @@ SAVE_MARKERS = ("SaveWorld", "World saved", "Saving world", "Saving game", "Save
 CRASH_WINDOW = 1800.0
 MAX_CRASHES = 5
 CRASH_REPORT_LINES = 40
+GAME_LOG_CHUNK = 64 * 1024
 CRASH_REPORT_LIMIT = 10
 STARTUP_STAGES = 6
 LAUNCH_STAGES = 2
@@ -282,10 +283,18 @@ class Child:
     def _pump(self) -> None:
         assert self.process is not None and self.process.stdout is not None
         with self.process.stdout as stdout:
-            for line in stdout:
+            continuation = False
+            for line in iter(lambda: stdout.readline(GAME_LOG_CHUNK), ""):
+                if continuation:
+                    # A pathological line can span several bounded reads. Its
+                    # remainder is output evidence, not a new Unreal record.
+                    self.log.child("game", line)
+                    continuation = not line.endswith("\n")
+                    continue
+                continuation = not line.endswith("\n") and len(line) == GAME_LOG_CHUNK
                 text = line.rstrip("\n")
                 self.last_line = text
-                self.recent.append(text)
+                self.recent.append(text[:1024])
                 if self.classifier is not None:
                     self.classifier.feed(text)
                     self._since_report += 1
@@ -2566,15 +2575,18 @@ class Daemon:
                 max_players=None,
             )
             if self.state.state == State.READY:
+                self.progress.fail(error.message)
                 self._enter(State.DEGRADED, "query port stopped answering")
             elif uptime < self.settings.startup_timeout:
                 self.log.debug("server not ready yet", uptime=int(uptime), reason=error.message)
-            else:
+            elif self.state.state == State.STARTING:
                 self.log.warn(
                     "server is running but has never answered its query port",
                     uptime_minutes=int(uptime / 60),
                     reason=error.message,
                 )
+                self.progress.fail(error.message)
+                self._enter(State.DEGRADED, "startup query deadline elapsed")
             return
 
         expected_name = self.config_result.expected_server_name
@@ -2587,6 +2599,7 @@ class Daemon:
                 players=None, max_players=None, server_name=info.name,
             )
             if self.state.state != State.DEGRADED:
+                self.progress.fail("query answered with a different server name")
                 self._enter(State.DEGRADED, "query answered with a different server name")
             return
 
