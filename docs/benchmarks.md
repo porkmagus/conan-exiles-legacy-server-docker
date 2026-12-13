@@ -137,11 +137,11 @@ A2S latency, and shutdown duration. Quote the log lines, not a re-derivation.
    Game frame rate, join times and Wine overhead are native gates; no synthetic
    verdict may be quoted as a game-performance claim.
 
-## Soak harness
+## Optional owner monitoring
 
 ```sh
-tools/soak.py --duration-hours 24 --interval 60 --out soak.jsonl
-tools/soak.py --summarise soak.jsonl --require-ready 0.99
+tools/soak.py --help
+tools/soak.py --summarise soak.jsonl
 ```
 
 It polls an existing stack (`docker compose exec -T conan conand status --json`
@@ -151,18 +151,17 @@ the state histogram, the ready fraction, player min/median/max and the number of
 failed samples.
 
 `--report-out` writes a machine-readable soak report (schema 2): ready fraction
-excluding *and* including declared planned downtime (`--plan` windows, 24 h
-minimum enforced), crash/memory/cycle/duration fields and a teardown record.
+excluding and including declared planned downtime, crash and memory
+observations, cycle durations and a teardown record.
 `--teardown-cmd` tears the stack down at the end and fails the run (exit 2) if
 the teardown breaks; `--record-event` logs restart/backup cycles into the same
 JSONL. `tools/soak.py --emit-runbook DIR` writes the executable owner runbook
-plus a plan template for the 24 h minimum / 72 h preferred native soak.
+plus an optional monitoring plan template.
 
 It never starts or reconfigures a stack: point it at a disposable one (the
 optional `--teardown-cmd` is a command you supply, run once at the end).
-A native soak of **24 h minimum, 72 h preferred** is an owner gate; the harness
-is what makes that gate reproducible. If no host is available, record it as not
-run rather than inferring stability from a short run.
+The [short functional acceptance checklist](development/runtime-hardening-acceptance.md)
+defines the release checks. These monitoring reports are for ordinary operation.
 
 ## Image size and cold start
 

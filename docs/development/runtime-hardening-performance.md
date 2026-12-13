@@ -105,3 +105,35 @@ a short save and backup exercise can measure workload interference.
 Candidate image builds and vulnerability results come from hosted CI.
 Compressed registry size and unpacked image size require distinct reports at
 the same digest. No image-size or native start-time improvement is asserted.
+
+## PR #24 recovery transaction comparison
+
+The same isolated Linux AMD64 host ran both exports with Python 3.14.4,
+four logical CPUs, 15 GiB RAM and ext4 on a nonrotational block device.
+The test used mixed-entropy 32 MiB synthetic SQLite fixtures and gzip level 9.
+It left ordinary OS page caching enabled.
+
+```bash
+export TMPDIR=/path/to/disposable/ext4-directory
+python tools/bench.py --trials 3 --size-mb 32 --phase backup --phase restore \
+  --phase worker --compression-level 9 --entropy mixed --cache-state warm \
+  --json-out "$TMPDIR/backup-restore.json"
+```
+
+Baseline `78afb19` and remediation `6b0e530` had three samples each. Times
+are in seconds except submission latency, which is in milliseconds. Raw
+values are in trial order and the median is the middle ordered sample.
+
+| Synthetic phase | Baseline raw samples | Remediation raw samples | Median baseline → remediation |
+| --- | --- | --- | --- |
+| Backup creation | 1.2978, 1.8752, 1.1267 | 1.3413, 2.1613, 1.2876 | 1.2978 → 1.3413 |
+| Restore | 0.6497, 0.8338, 1.0405 | 1.6693, 2.1697, 1.7312 | 0.8338 → 1.7312 |
+| Background submit | 0.0238, 0.0123, 0.0133 | 0.0190, 0.0144, 0.0131 | 0.0133 → 0.0144 |
+
+Restoration now verifies member hashes, keeps a durable undo copy and syncs
+each replacement. That increased elapsed time on this fixture. The small
+backup and worker differences are within observed spread. No compression,
+Wine or game performance improvement is claimed. Workload timing here does
+not include live gameplay, Steam network time, or a real world save.
+Use the [Workshop report](workshop-cache-recovery.md#linux-measurements) for
+copy counts, logical and allocated bytes, mock transfer counts and process RSS.

@@ -43,7 +43,8 @@ from upstream `main`. Candidate tags with `vX.Y.Z-rc.N` no longer trigger builds
    `accept`. The environment reviewer verifies the short functional evidence
    for that digest. The workflow resolves the candidate and source CI run
    from the GitHub API, pulls the exact AMD64 digest, checks its OCI labels,
-   BuildKit source provenance and SPDX SBOM, and runs the CLI, runtime integration and Wine prefix smoke tests. The
+   BuildKit source provenance and SPDX SBOM, then runs the CLI, entrypoint
+   ownership, runtime integration and Wine prefix smoke tests. The
    associated GitHub artifact records acceptance after those checks succeed.
 4. Dispatch **Promote release** on `main` with the successful acceptance run ID,
    exact candidate digest, candidate source version, matching stable version
@@ -84,7 +85,9 @@ remains available.
   commands against an isolated loopback registry and two tiny test images.
 - No production image is published during PR CI. Candidate publication,
   protected acceptance and stable promotion remain owner actions.
-- DEP-03 action pins are independent of the Docker build's SteamCMD bootstrap
-  source. The bootstrap stream remains a separate review item. Verify any
-  checksum pin against an explicit reviewed bootstrap and document updates
-  separately from SteamCMD's own freshness checks.
+- `src/Dockerfile` verifies the SteamCMD bootstrap before extraction over
+  HTTPS. The default SHA-256 matches the upstream CDN bytes and the
+  independently reviewed Flathub recipe. Review a digest change before
+  updating both `STEAMCMD_URL` and `STEAMCMD_SHA256` for a replacement source.
+  This verifies the bootstrap input. SteamCMD still manages its own refreshes.
+  [Flathub Steam recipe](https://github.com/flathub/com.valvesoftware.Steam/blob/beta/com.valvesoftware.Steam.yml).

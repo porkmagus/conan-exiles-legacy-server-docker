@@ -1,5 +1,9 @@
 # Release checklist
 
+> Historical v1.2/v1.3 evidence. For PR #24 and newer artifacts use the
+> [remediation and acceptance checklist](development/pr24-remediation.md) and
+> [exact-artifact release evidence policy](development/release-evidence-policy.md).
+
 A release needs two things: green automation, and a native acceptance run that
 proves the game actually works. This page records what is verified, what is not,
 and who has to decide the difference.

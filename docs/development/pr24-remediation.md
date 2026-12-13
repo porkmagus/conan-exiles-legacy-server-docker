@@ -38,7 +38,7 @@ remediation. Native deployment checks are tracked separately.
 | DATA-07 | P1 | Implemented per-assignment case-insensitive password redaction, including repeated sections and UE array operator prefixes. The default-export test scans archive members and returned metadata for four synthetic canaries. |
 | DEP-01 | P1 | Implemented root-private bookkeeping, link-aware ownership discovery and privilege drop. The Linux entrypoint fixture checks that the external sentinel and its ownership are preserved. Operator-managed nested mounts and unusual network filesystem permissions require their own deployment check. |
 | CI-01 | P1 | Implemented main-only candidate dispatch, exact source CI, immutable tags, exact candidate digest evidence, and review-gated acceptance. Policy tests and disposable registry exercises cover rejects and unchanged digest copies. Required owner repository rules are pending. |
-| DATA-08 | P2 | Implemented streaming tar member bounds, exact manifest file sets and content digests. Schema-1 manifest-first archives remain accepted. Legacy unmanifested raw source imports require the existing Legacy attestation when origin cannot be determined. Real recovery tests use member bytes and SQLite checks. Embedded archive-format metadata limits are distinct from project member limits. |
+| DATA-08 | P2 | Implemented streaming tar member bounds, exact manifest file sets and content digests. Schema-1 manifest-first archives remain accepted. Legacy unmanifested raw source imports require the existing Legacy attestation when origin cannot be determined. Real recovery tests use member bytes and SQLite checks. Tar extension and ZIP central-directory sizes are bounded before parsing. |
 | DATA-09 | P2 | Implemented the missing-sidecar opt-in for CLI preview and confirmed apply. Present invalid checksums remain errors. Automated preview verifies status without changing the world. |
 | DATA-10 | P2 | Implemented private backup, restore and export staging and atomic private output. Permissive-umask regression verifies portable output and sidecar modes. |
 | DATA-11 | P2 | Implemented claim and eligibility checks under the transfer lock, verified local rediscovery in remote sync, and non-mutating prune previews. Scope remains one writer where the remote service lacks conditional writes. |
@@ -53,6 +53,13 @@ remediation. Native deployment checks are tracked separately.
 | DEP-04 | P3 | Verified default-aware bind-path checks and added resolved checks for unpublished RCON and metrics ports across shipped templates. |
 | Workshop migration | P1 | Implemented equivalent-source repair and durable seeding before pruning. Tests cover damaged records/objects, active vs older bytes, interrupted publication and cleanup. Previously pruned bytes cannot be recovered locally. |
 | Blocked log sink | P2 | Implemented a bounded asynchronous runtime sink, independent fatal capture and a bounded descendant-held stdout drain. Status includes loss counters. The Compose init-enabled default remains supported. |
+
+The [Workshop recovery measurements](workshop-cache-recovery.md) include
+three repeated 49-item and 18-transition runs, zero warm PAK placements,
+transfer counts and Linux ext4 disk allocation. The extra verification can add
+I/O before deleting rollback generations. Historical pre-cache measurements
+and current durable-cache measurements represent separate comparisons.
+[Backup and restore timing](runtime-hardening-performance.md#pr-24-recovery-transaction-comparison).
 
 ## Transaction and downgrade notes
 
@@ -86,3 +93,64 @@ and [offsite storage](../remote-backup.md) before downgrading.
 Use the [short functional checklist](runtime-hardening-acceptance.md#manual-gates-on-a-disposable-linuxamd64-stack)
 for native install, Workshop and client testing. A2S output alone does not
 establish character creation, world saving, rejoin or mod-pack compatibility.
+
+## Validation attained
+
+### Automated and synthetic
+
+- The isolated AMD64 Linux run with Python 3.14.4 passed **860 unit tests**.
+  Ruff, compilation, Bash syntax, ShellCheck, tracked-file checks, docs and
+  workflow structure checks passed. Compose 5.8.1 passed **25 checks**.
+- The disposable S3 integration passed **five tests**. The exact-run policy and
+  loopback registry test verified rejection and identical-digest copies
+  without writing to a published registry.
+- Local container integration passed **33 checks** using the real runtime and
+  mock SteamCMD and game. The explicit 1 GiB disk-floor override applied only
+  to this mock run after the first attempt hit the ordinary 10 GiB floor.
+  The Wine 10.0 prefix smoke and CLI business-field smoke passed. The
+  entrypoint fixture exercised disposable bind paths, ownership opt-out,
+  legacy adoption and recreation with a named volume.
+- The first hosted remediation run exposed a missing recovery-drill caller
+  migration and an environment issue in example Compose resolution. The
+  drill now shares restore's bounded scanner, and Compose verification uses
+  an isolated template tree with explicit example fixtures.
+  [First remediation CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49097657567).
+- The subsequent hosted run passed static checks, unit tests, real S3,
+  promotion dry-run, Linux AMD64 build and smoke, and the advisory scan.
+  Follow the PR's exact-head run for the archive metadata and named-volume
+  follow-ups. [Hosted validation at `6b0e530`](https://github.com/porkmagus/conanexileslegacy/actions/runs/49098034019).
+
+### Bounded native checks
+
+The native run used isolated project-relative binds on ext4, an AMD64
+container, and UDP listeners published only on loopback. At startup, disk
+free was 13.66 GiB. The runtime source was
+`6b0e53062a91b89b62b1eae6906ea5772ce5801b`, and the local image identifier was
+`sha256:f868c3cda5ae00ef34fb4ee3578763b3d0e1ef98357352961f2a50512ba21a2a`.
+That image reported 3,750,028,903 bytes through Docker image inspect. It used a
+local development label. Registry compressed bytes require a separate
+measurement and are outside this comparison.
+
+| Native check | Result |
+| --- | --- |
+| Fresh anonymous install | The manifest contained app 443030, build 24269196 and beta key `conan-exiles-legacy`. |
+| Explicit vanilla | An explicit empty selection produced a zero-byte modlist and zero activated PAKs. The running game answered A2S with the configured identity. Startup reported 312.6 s including Steam and first Wine launch. |
+| Warm restart | The new supervisor start and game launch reached query readiness again in 64.2 s. The runtime reported database writes and child exit code 0 on both stops. |
+| Resource sample | Near first readiness, Docker reported 3.303 GiB container memory, 78.14% CPU, 65 PIDs and 482 MB read / 6.24 GB written. This is a point-in-time container sample. |
+| Backup and restore | A separate synthetic row was deliberately changed after backup in the disposable native Saved tree. Restore returned the expected row, and `PRAGMA integrity_check` passed for both the fixture and actual game DB. |
+| Legacy layout adoption | The disposable native state was moved to the old dot-directory layout. The production configuration entry point adopted it and preserved the world and fixture. |
+| Unavailable selection | Live SteamCMD returned File Not Found for one deliberately nonexistent item. Preparation reached a failed state before launching Wine and the zero-byte modlist kept its previous hash. |
+
+The first test wrapper stopped after a `su`-based file probe failed after the
+second shutdown. A follow-up verified the file directly and ran backup,
+restore and legacy adoption through the supported entrypoint. The unavailable
+selection wrapper matched an outdated error string. The exit status, actual
+log and unchanged modlist established the refusal. No client was
+available to verify character creation, client save and rejoin. The original
+known-good 44-item pack and exact historic Workshop versions were unavailable
+for this test. The 49-item and 18-transition measurements use synthetic content.
+
+The tests exercise interruption by process death and injected fsync failure.
+They do not simulate a host power cut or qualify an NFS server with root
+squashing. Optional metrics load, real-provider offsite behavior and the
+release environment policies retain the constraints recorded above.
