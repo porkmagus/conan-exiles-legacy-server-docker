@@ -76,9 +76,8 @@ active generation.
 
 A collection that resolves to nothing is not permission to wipe your mods:
 
-* `MOD_ALLOW_EMPTY=false` (default) refuses the activation. With an existing
-  generation the server keeps running on it; on a fresh install the runtime
-  fails closed with an actionable error.
+* `MOD_ALLOW_EMPTY=false` (default) refuses the activation. The daemon blocks
+  launch if the collection cannot be resolved or applied.
 * `MOD_ALLOW_EMPTY=true` is the explicit opt-in to activate an empty managed set.
 
 An item that becomes unavailable is handled the same way:
@@ -106,12 +105,17 @@ A transient Steam failure never clears or replaces the active generation.
 6. The previous generation is kept (see `MOD_KEEP_GENERATIONS`), so a bad stack
    can be reverted by pointing the modlist back at it.
 
-A failure at any step leaves the previous `modlist.txt` and the previous
-generation untouched. If there is no previous modlist (a fresh install), the
-runtime refuses to start rather than run a server the operator did not ask for.
+Mod preparation failures preserve the previous `modlist.txt`. An unapplied
+selection blocks launch. During maintenance, a failed refresh may relaunch the
+same ordered manual selection after verifying the retained bytes and current
+lockfile. A failed background check leaves the running game alone. Status
+records the configured `requested_ids`, the retained `ids`, and the failure
+reason. An unresolved collection has unknown requested IDs.
 
-Nothing outside the generation and `modlist.txt` is ever deleted. Locally placed
-paks in `ConanSandbox/Mods` are never touched.
+To explicitly recover the previous selection, restore its ordered IDs in
+Compose and recreate the container. If the exact historical bytes are required,
+use the retained generation and its matching lockfile. An unset managed
+selection preserves the existing modlist, including local PAK entries.
 
 ## Change plans and updates
 
@@ -139,10 +143,8 @@ docker compose exec conan conand mods plan --json
 
 ### Incremental sync: what costs a transfer
 
-Every start records the exact identity of each item's paks (path, size, SHA-256)
-against the generation that holds them. A sync therefore resolves the requested
-selection against **verified local bytes first** and asks SteamCMD only for the
-difference:
+The runtime verifies local PAK bytes against their recorded SHA-256 before
+reuse. It asks SteamCMD for items with no verified local candidate.
 
 | Situation | Workshop content transfer |
 | --- | --- |
@@ -151,7 +153,7 @@ difference:
 | One item added to a 49-item pack | that one item |
 | One item removed | none |
 | Load order changed | none |
-| Removed item re-added while its generation is retained | none |
+| Removed item re-added after its generation is pruned | none |
 | One pak corrupted on disk | that one item |
 | Upstream content of one item changed, metadata noticed | that one item |
 | `conand mods apply --force` | every selected item (explicit) |
@@ -168,13 +170,38 @@ re-checksums the whole item and re-fetches whatever does not match, which is the
 expensive thing an operator asks for deliberately, never a side effect of a
 start.
 
-The reuse index lives at `/conanexiles/conand/mods/cache/index.json`. It holds
-**no pak bytes** — only the identity of the retained generations — so it costs no
-extra volume and never becomes a second copy of the Workshop content. It is
-bounded by `MOD_KEEP_GENERATIONS`: a generation the index points at is protected
-from pruning, and the index never pins more generations than that setting
-already allows. A corrupt or missing index costs one download, never a wrong
-activation.
+The durable store lives under
+`/conanexiles/conand/mods/cache/content/440900`. Each item has a committed
+record binding the Workshop app and ID to ordered relative PAK names, sizes and
+SHA-256 digests, with local provenance. The existing index supplies metadata
+hints for polling. Deleting or corrupting that index has no effect on the
+durable item records. A corrupt item record can be recovered from surviving
+generations or fetched again when required. A local hash proves that the
+recorded bytes are intact. Collection resolution and forced checks still use
+Steam.
+
+`MOD_KEEP_GENERATIONS` controls only rollback history. The cache has no
+automatic age or size eviction. File placement uses a verified copy or a
+verified Linux copy-on-write reflink when the filesystem supports it. The
+cache and the game never share a writable inode. On filesystems without
+reflinks, budget a separate cache copy plus retained generations and temporary
+staging. Keep sufficient free space to copy the largest PAK and to complete
+the new generation. Allocation failures stop activation with the old modlist
+preserved. Unchanged warm starts hash the active PAKs and copy zero PAKs.
+
+Use the read-only inventory before cleaning up. The prune command takes the
+server volume's lifecycle lock and removes only superseded object versions
+whose current replacement still verifies. It preserves current items,
+including deselected ones, and leaves damaged slots for recovery.
+
+```bash
+docker compose exec conan conand mods cache
+docker compose stop conan
+docker compose run --rm --no-deps conan mods cache --prune
+```
+
+Logical bytes sum the PAK lengths. Allocated bytes sum filesystem block counts
+and can count shared reflink extents more than once.
 
 ### Polling
 
@@ -192,14 +219,19 @@ activation.
   verified bytes are preserved and nothing is downloaded. A missing endpoint is
   not evidence that the mods changed.
 * To re-fetch regardless of hints, including a full SteamCMD re-validation:
-  `docker compose exec conan conand mods apply --force`.
+  stop the server and run
+  `docker compose run --rm --no-deps conan mods apply --force`.
 
-An existing volume that predates the reuse index is bootstrapped from the
-generations it already has on disk, so the upgrade costs no full-pack download.
+An existing volume seeds the store from surviving verified generations before
+the first managed activation. Interrupted seeding is retryable and leaves the
+rollback sources in place. Already pruned bytes cannot be recovered locally.
+Older runtimes can launch the existing generation layout after downgrade.
+They ignore the durable cache and may re-download items pruned from rollback
+history. Keep the cache directory so an upgrade can reuse it again.
 
-A change is activated only through the single lifecycle owner: the server stops,
-the generation is staged and hashed, and the daemon restarts once. No SteamCMD
-download runs concurrently with a live game.
+The background check can prepare candidates while the game runs. Activation
+happens after the game stops. Standalone `mods apply` requires the daemon to be
+stopped and holds the volume lifecycle lock through the operation.
 
 ## Diagnostics
 
@@ -282,7 +314,7 @@ world afterwards. This is a property of the game, not of the container.
 | `resolves to no usable mods` | empty collection | fix the collection, or set `MOD_ALLOW_EMPTY=true` deliberately |
 | `MOD_IDS and MOD_COLLECTION_ID are mutually exclusive` | both set | keep one source of truth |
 | `Workshop item N produced no .pak file` | private, removed, or not a mod; anonymous SteamCMD cannot fetch it | remove the id, or place the pak manually in preserve mode |
-| `mod preparation failed; keeping the previous modlist` | Steam unreachable or download error | server keeps running on the old set; check network, then `conand mods plan` |
+| `mod preparation failed; previous modlist preserved` | configured set could not be applied | check requested and retained IDs, restore the previous ordered selection or resolve the failure, then recreate |
 | Mods not loading | no source set and `modlist.txt` empty | check `conand mods status`, or fix the manual list |
 | Load order wrong | order comes from `MOD_IDS` or the collection's `sortorder` | reorder the ids, or resolve and pin `MOD_IDS` |
 | Server crash-loops after adding a mod | incompatible or corrupt mod | remove the id, restart; the previous generation is still on disk |

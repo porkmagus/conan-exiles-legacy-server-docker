@@ -144,3 +144,28 @@ docker compose exec conan conand metrics | head -40
 
 A metrics failure never marks the game unhealthy: if the bind fails the daemon
 logs an error and keeps running.
+
+## Workshop and launch progress
+
+`conand status --json` and crash reports expose a bounded startup phase, a
+separate `launch_attempt`, `attempt_elapsed`, overall `elapsed` and
+`retry_at`. The `startup` object keeps selection `requested`, `resolved`,
+`cached`, `downloaded` and `failed` counts separate from
+`transfer_done` / `transfer_total`, `transfer_state`, and
+`activated_paks`. The transfer count represents items, while a selected item
+can contribute multiple PAKs. `complete` means the transfer phase ended and
+the activation result is known. `failed` counts items skipped or failed.
+Unknown values are `null`. Zero means a measured absence of work or items.
+
+`conand_workshop_*` gauges mirror known counters without per-item labels.
+`conand_mods_active` counts Workshop IDs in the recorded generation.
+`conand_a2s_up` records query reachability. The separate
+`conand_a2s_identity_matches` gauge is present when the runtime can compare
+the reply to the configured name. These are query and configuration
+observations. Client login and gameplay are acceptance gates.
+
+Crash JSON describes a supervised child exit, separately from Docker restart
+status. `stdout_complete` records whether the reader reached EOF within its
+bounded wait. Cgroup anonymous memory, file cache and OOM counters describe
+the container. They do not establish the game's peak RSS or explain an Unreal
+allocator failure.

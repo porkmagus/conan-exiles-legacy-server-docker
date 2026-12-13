@@ -1,0 +1,79 @@
+# Runtime hardening acceptance
+
+Candidate version suggestion is **v1.5.0**, for the intentional fail-closed
+selection change, offline CLI mutation rule, and durable storage semantics.
+**No-go for production promotion** until the hosted candidate checks, native
+acceptance and unresolved high-impact data/release findings have been reviewed.
+
+## Reproduce the automated evidence
+
+From the repository root with Python 3.14, age, ShellCheck and Compose available.
+
+```bash
+python3.14 -m venv /tmp/conand-audit-314
+source /tmp/conand-audit-314/bin/activate
+python -m pip install pytest pytest-xdist ruff pyyaml
+python -m pip install --require-hashes -r src/requirements.txt
+python -m pytest -q -n auto --dist worksteal
+ruff check src tests tools
+python -m compileall -q src/cond
+python tools/check_compose_settings.py
+./tools/check_compose.sh
+python tools/check_docs.py
+python tools/check_workflows.py
+python tools/check_base_labels.py src/Dockerfile
+while IFS= read -r script; do
+  bash -n "$script"
+  shellcheck --severity=warning "$script"
+done < <(find src tests tools -name '*.sh' -type f | sort)
+python tests/integration/workshop_cache_delta.py --item-bytes 1048576 --json /tmp/conand-workshop.json
+```
+
+The mock Workshop ledger records real subprocess calls and synthetic PAK writes.
+The fatal fixture is sanitized and deterministic. Tests execute actual
+supervisor startup, child stdout reading, JSON report serialization, progress
+heartbeats and restart paths. No Conan executable or production data enters
+those tests. Existing tests also exercise local SQLite WAL backup/restore,
+checksum and path rejection, archive retention, mock remote retry, malformed
+network input, process escalation, online collection policies and brake reset.
+Additional interrupted-cache coverage is targeted at item-record write failure.
+Full power-loss, quota and concurrent-operation fault injection remain open.
+
+On a Linux/AMD64 Docker runner, use the same Docker and S3 integration commands
+defined in [CI](../../.github/workflows/ci.yml) and
+[CONTRIBUTING](../../CONTRIBUTING.md). Review each candidate job individually.
+Hosted integration runs use disposable mock stores and a throwaway registry.
+They do not provide native Wine/UE4 acceptance.
+
+## Manual gates on a disposable Linux/AMD64 stack
+
+- [ ] Use a distinct Compose project name, bind paths or named volumes, UDP
+  game/pinger/query ports, and any optional RCON/metrics listeners. Confirm that
+  the candidate digest is exact and record free space and filesystem.
+- [ ] Verify fresh Legacy installation, app 443030 and branch
+  `conan-exiles-legacy`. Check the build and recorded digest. Repeat on a copy
+  of an old `.conand` volume, a named volume, and the root project-relative
+  binds with the intended nonroot UID/GID.
+- [ ] Verify modlist and generation across full, empty manual, individual and
+  reordered selections, more than ten changes, daemon restart and container
+  recreation. Check transfer requests, PAK hashes, cache footprint, and
+  permissions. Force a single unavailable selection and inspect the retained
+  modlist. Test recovery from a failed migration without deleting the sources.
+- [ ] Verify A2S from the expected endpoint and process. Use a real Legacy
+  client for login/character creation, save, restart and rejoin. Test vanilla
+  and the incident's known-good 44-item pack only if its exact versions are
+  available. Identify any substituted pack separately.
+- [ ] Test disposable world backup/restore, including DB integrity and expected
+  in-world content. Run a 24–72 hour soak with resource and loop-lag sampling as
+  the host permits. Track game child exits, Docker restarts, anonymous memory,
+  file cache, and OOM events separately.
+- [ ] Repeat upgrade and rollback against copies of the intended storage. Stop
+  the candidate and restore the previous pinned image digest and previous
+  ordered selection. Preserve the cache volume. Inspect the modlist and hash
+  lock. Older runtimes can re-fetch items beyond retained rollback history.
+- [ ] Remove the isolated stack and its disposable storage. Retain sanitized
+  evidence of results and unresolved limits. Use the owner-controlled
+  [release runbook](../release-runbook.md) only after approval.
+
+No native login, character creation, production mod compatibility, soak,
+production backup restore, or production deploy was executed in this audit.

@@ -107,7 +107,7 @@ else's gameplay values.
 | `MOD_CHECK_INTERVAL` | *(unset)* | 60–604800 | Independent mod poll interval in seconds; collections are compared by metadata first |
 | `MOD_ALLOW_EMPTY` | `false` | boolean | Allow an empty resolved collection to clear managed mods (explicit opt-in) |
 | `MOD_SKIP_UNAVAILABLE` | `false` | boolean | Activate the remaining items when one is private, removed, nested or for another app |
-| `MOD_KEEP_GENERATIONS` | `2` | 1–10 | How many previous mod generations stay on disk |
+| `MOD_KEEP_GENERATIONS` | `2` | 1–10 | Number of rollback generations to retain, including the active one. Workshop cache retention is independent. |
 | `AUTO_UPDATE` | `true` | boolean | Poll Steam for new Legacy builds |
 | `UPDATE_INTERVAL` | `1800` | 60–604800 | Seconds between update checks |
 | `BACKUP_ENABLED` | `true` | boolean | Scheduled world backups |
@@ -380,9 +380,10 @@ title or popularity. Nested collections are rejected rather than flattened.
 
 An item that is private, removed, belongs to another app, or is a nested
 collection is a **skipped** item. With the default `MOD_SKIP_UNAVAILABLE=false`
-the whole activation fails and the previous generation keeps running. An empty
-collection is refused unless `MOD_ALLOW_EMPTY=true`. A transient Steam failure
-never clears the active set.
+the whole activation fails and the previous modlist is preserved on disk. An
+unapplied requested set blocks launch. An empty collection is refused unless
+`MOD_ALLOW_EMPTY=true`. Manual `MOD_IDS: ""` explicitly clears the active list
+while retaining verified Workshop content.
 
 `conand mods collection <id>` previews a collection without touching the live
 world; `--json` is machine-readable and `--offline` uses the last validated

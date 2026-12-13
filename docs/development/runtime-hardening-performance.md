@@ -1,0 +1,90 @@
+# Runtime hardening performance evidence
+
+## Workshop selection churn
+
+Five sequential runs per revision on the same Apple M4 ARM64 host, APFS SSD,
+Darwin 27.2.0, Python 3.14.11. Each run allocated a fresh temporary tree.
+The benchmark used the actual Steam client and a local SteamCMD shell mock.
+The requested base size was 1 MiB per item, with fixture-controlled variation
+and multiple PAKs. Capture includes the mock shell and filesystem time.
+Warm tests ran after the cold activation on the same volume with the OS cache
+left warm. No CPU quota or cache-flush procedure was applied.
+
+Replay the same harness on both revisions because the original harness lacked
+the churn case. The baseline churn gate is expected to fail.
+
+```bash
+git worktree add --detach /tmp/conand-baseline 7ac5d53200a7a207b97a7ee1a501b843cf0d8105
+cp tests/integration/workshop_cache_delta.py /tmp/conand-baseline/tests/integration/
+for run in 1 2 3 4 5; do
+  (cd /tmp/conand-baseline && python3.14 tests/integration/workshop_cache_delta.py \
+    --item-bytes 1048576 --json "/tmp/conand-baseline-${run}.json")
+  python3.14 tests/integration/workshop_cache_delta.py \
+    --item-bytes 1048576 --json "/tmp/conand-candidate-${run}.json"
+done
+```
+
+| Observation | Original main median (min–max) | Durable store median (min–max) |
+| --- | ---: | ---: |
+| Cold 49-item sync, s | 2.385 (2.245–2.430) | 2.514 (2.347–2.530) |
+| Warm unchanged 49-item sync, s | 0.037 (0.034–0.039) | 0.040 (0.037–0.042) |
+| 18 transitions plus restore, s | 3.232 (3.107–3.279) | 0.252 (0.249–0.276) |
+| Final 49-item restore, s | 2.189 (2.091–2.228) | 0.119 (0.119–0.132) |
+| Item requests during 18 transitions | 16 | 0 |
+| Item requests during final restore | 46 | 0 |
+| Mock bytes written by final transfers | 82,837,504 | 0 |
+| Logical state-directory bytes after restore | 94,691,296 (94,691,293–94,691,297) | 188,042,854 (188,042,853–188,042,859) |
+
+Raw observations in sample order, seconds rounded to milliseconds.
+
+| Revision | Run | Cold | Warm | Cycle | Final restore | Final state bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Original | 1 | 2.430 | 0.039 | 3.232 | 2.189 | 94691293 |
+| Original | 2 | 2.385 | 0.037 | 3.258 | 2.212 | 94691296 |
+| Original | 3 | 2.394 | 0.038 | 3.279 | 2.228 | 94691296 |
+| Original | 4 | 2.245 | 0.034 | 3.125 | 2.091 | 94691297 |
+| Original | 5 | 2.285 | 0.036 | 3.107 | 2.112 | 94691296 |
+| Durable | 1 | 2.525 | 0.042 | 0.276 | 0.132 | 188042855 |
+| Durable | 2 | 2.514 | 0.040 | 0.274 | 0.129 | 188042854 |
+| Durable | 3 | 2.530 | 0.041 | 0.249 | 0.119 | 188042859 |
+| Durable | 4 | 2.414 | 0.037 | 0.251 | 0.119 | 188042853 |
+| Durable | 5 | 2.347 | 0.038 | 0.252 | 0.119 | 188042854 |
+
+Candidate measurements used the durable-store changes in `d1f486c` with the
+same harness on both trees. The disk figure is logical bytes across the mod
+state directory, including two generations at the end. macOS exercised byte
+copies, so this comparison gives no evidence for Linux reflink allocation.
+Original G9 failed on the request count. All six candidate integration gates
+passed. The smaller transfer count costs an extra cache write on cold sync and
+permanent cache storage. Focused work-count tests measure one hash per active
+PAK, zero copies and zero Workshop requests on an unchanged start. Both
+revisions completed the add/remove/reorder gate. The candidate fetched just
+the requested add-one and same-size corruption repair items. The harness does
+not simulate Steam network latency or the customer's multi-GB I/O profile.
+
+## Backup microbenchmark
+
+One synthetic run on the same host with the existing tool.
+
+```bash
+python3.14 tools/bench_backup.py --small-mb 8 --big-mb 32 --entropy-mb 24 --sparse-gb 1
+```
+
+The 35 MB SQLite snapshot took 0.04 s. SHA-256 read the 1,074 MB sparse
+fixture at 2,802 MB/s. For the 35 MB fixture, gzip levels 1/3/6/9 took
+0.03/0.03/0.07/0.30 s and produced ratios of 80.57/83.84/114.57/121.87.
+For the 25 MB entropy fixture, all four levels took 0.31–0.32 s with ratios
+rounding to 1.00. Tool-reported RSS reached 66 MiB through archive checks and
+322 MiB after an in-memory S3 upload fixture. This is one sample per case,
+with no real world data, network or concurrent game. Compression defaults
+were preserved.
+
+## Outstanding measurements
+
+Native Steam metadata and transfer latency, Wine/UE4 boot, effective cache
+allocation and reflink coverage on production filesystems, game RSS, idle CPU
+and real A2S latency need an isolated AMD64 host. A client, representative
+world and longer soak are required to measure save and backup interference.
+Candidate image builds and vulnerability results come from hosted CI.
+Compressed registry size and unpacked image size require distinct reports at
+the same digest. No image-size or native start-time improvement is asserted.

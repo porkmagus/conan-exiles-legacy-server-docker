@@ -5,14 +5,33 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Durable Workshop cache and exact activation
+
+- Retain verified Workshop PAKs independently of rollback generations. Seed
+  from surviving generations before pruning and report superseded objects
+  with `conand mods cache`.
+- Block launch when startup cannot apply a configured selection. Preserve the
+  old modlist and report the requested and retained IDs. A failed automatic
+  refresh can relaunch the same verified manual selection.
+- Prepare scheduled Workshop deltas with their unchanged local files and
+  commit changed Steam metadata hints after verification and activation.
+
+### Startup, crash evidence and world safety
+
+- Preserve one bounded launch phase during retries, with a separate attempt
+  count and separate selection, transfer and activated PAK totals.
+- Capture pre-fatal dependency and thread evidence in crash reports, distinguish
+  A2S reachability from configured identity, and redact exported evidence.
+- Preserve committed SQLite WAL data during raw world imports and keep the
+  newly published backup through same-second retention.
+
 ### Explicit empty mod selection on startup
 
 - Restore the documented `MOD_IDS: ""` behavior in the staged Workshop startup
   path: clear the active modlist without a download, without requiring
   `MOD_ALLOW_EMPTY=true`, and without deleting retained mod generations.
 - Add a daemon startup regression test that clears a nonempty generation and
-  restores it from the cache. Unavailable nonempty selections retain their
-  existing failure policy.
+  restores it from the cache.
 
 ### Deployment: browsable project storage
 

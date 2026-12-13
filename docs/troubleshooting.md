@@ -278,9 +278,9 @@ as set.
 
 ### `collection ... has N unusable entries`
 
-One or more items are private, removed, nested or for another app. The previous
-generation is still running. Remove them from the collection, or opt in to
-partial activation with `MOD_SKIP_UNAVAILABLE=true`.
+One or more items are private, removed, nested or for another app. Startup
+preserves the previous modlist on disk and blocks launch. Remove the unusable
+entries or opt in to partial activation with `MOD_SKIP_UNAVAILABLE=true`.
 
 ### `collection ... resolves to no usable mods`
 
@@ -290,8 +290,9 @@ collection, or set `MOD_ALLOW_EMPTY=true` deliberately.
 ### `cannot reach the Steam Web API`
 
 The container needs outbound HTTPS to `api.steampowered.com` for collection
-resolution. With an existing generation the server keeps running on it; on a
-fresh install it fails closed. Retry later or switch to `MOD_IDS`.
+resolution. A failed background check leaves the running game alone. A failed
+startup resolution blocks launch. Retry later or explicitly restore a known
+ordered manual selection with `MOD_IDS`.
 
 ### Discord messages do not arrive
 
@@ -367,3 +368,14 @@ by restarting the container; `conand doctor` and `conand crash-brake status` pri
 the current window, the policy and the exact command. To opt out of the lockout
 entirely for an unattended host, set `CRASH_BRAKE_ENABLED: "false"` in the stack:
 retries then continue with a bounded backoff and crash evidence is still kept.
+
+### Missing packages and Unreal fatal reports
+
+A2S readiness confirms that the game answered its query port with the expected
+server identity. Login, character creation and save/rejoin require client
+testing. A missing-package warning names an asset or a dependent namespace.
+It does not establish that a Workshop item is active or caused the crash.
+Retain the original log and crash report and compare the active modlist and
+generation first. Test suspect combinations with a disposable copy of the
+world and verified backups. Any controller cleanup or world change should
+follow the mod author's procedure with the operator's approval.

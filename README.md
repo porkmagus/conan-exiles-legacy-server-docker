@@ -310,6 +310,11 @@ wrong-app and unavailable items are reported, never silently dropped. Clearing a
 set needs `MOD_ALLOW_EMPTY=true`; skipping an unusable item needs
 `MOD_SKIP_UNAVAILABLE=true`.
 
+Deselected Workshop PAKs remain in a verified cache independent of rollback
+history. Unset `MOD_IDS` preserves the existing modlist. An explicit
+`MOD_IDS: ""` starts vanilla, and an unapplied requested selection blocks
+launch. See [Workshop cache and recovery](docs/mods.md#incremental-sync-what-costs-a-transfer).
+
 ```bash
 docker compose exec conan conand mods collection 3051482503
 docker compose exec conan conand mods status --json
