@@ -96,6 +96,7 @@ jobs:
             --format '{"provenance":{{json .Provenance.SLSA}},"sbom":{{json .SBOM.SPDX}}}' | \
             python3 tools/release_policy.py verify-build-metadata
           python3 tools/check_image_cli.py "$reference"
+          candidate-source/tests/integration/entrypoint-ownership.sh "$reference"
           docker run --rm --platform linux/amd64 --entrypoint bash \
             -v "$PWD/candidate-source/tests:/tests:ro" "$reference" /tests/integration/run.sh
           docker run --rm --platform linux/amd64 --entrypoint bash \

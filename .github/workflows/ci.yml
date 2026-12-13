@@ -328,6 +328,9 @@ jobs:
             -v "$PWD/tests:/tests:ro" \
             "$IMAGE" /tests/integration/run.sh
 
+      - name: Verify entrypoint ownership boundaries
+        run: tests/integration/entrypoint-ownership.sh "$IMAGE"
+
       - name: Wine prefix smoke test (default build)
         run: |
           docker run --rm --platform linux/amd64 \

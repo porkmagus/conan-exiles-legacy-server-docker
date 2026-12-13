@@ -171,21 +171,41 @@ else
     sed 's/^/     /' "$scratch/err" | tail -5
 fi
 
-# ---- RCON must never be published by default ------------------------------
-rcon_published=0
+# ---- inspect the effective control-plane exposure -------------------------
+private=1
 for file in docker-compose.yml deploy/portainer/stack.yml deploy/portainer/stack.build.yml \
     examples/bind-mount/docker-compose.yml examples/modded/docker-compose.yml \
     examples/multi-instance/docker-compose.yml examples/s3-offsite/docker-compose.yml \
-    examples/metrics/docker-compose.yml; do
-    if grep -E '^\s*-\s*"?\$\{?RCON_PORT' "$file" | grep -v '^\s*#' >/dev/null 2>&1; then
-        rcon_published=1
-        printf '     %s publishes RCON\n' "$file"
+    examples/metrics/docker-compose.yml examples/resource-profiles/constrained.yml \
+    examples/resource-profiles/shared.yml examples/resource-profiles/dedicated.yml; do
+    if ! ADMIN_PASSWORD=compose-check-password docker compose --env-file /dev/null -f "$file" \
+        config --format json >"$scratch/services.json" || ! python3 - "$scratch/services.json" <<'PY_CHECK'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    services = json.load(handle)["services"]
+
+for service in services.values():
+    if "conanexileslegacy" not in service.get("image", "") and not any(
+        mount["target"] == "/conanexiles" for mount in service.get("volumes", [])
+    ):
+        continue
+    env = service.get("environment", {})
+    control_ports = {int(env.get("RCON_PORT", 25575)), int(env.get("METRICS_PORT", 9109))}
+    assert service.get("network_mode") != "host", "host networking bypasses port privacy"
+    for port in service.get("ports", []):
+        assert port["protocol"] != "tcp" or port["target"] not in control_ports, port
+PY_CHECK
+    then
+        private=0
+        printf '     %s has an invalid resolved RCON or metrics binding\n' "$file"
     fi
 done
-if [ "$rcon_published" = 0 ]; then
-    ok "RCON is not published by any shipped compose file"
+if [ "$private" = 1 ]; then
+    ok "shipped Compose templates keep game RCON and metrics unpublished"
 else
-    bad "a shipped compose file publishes RCON by default"
+    bad "a shipped Compose template exposes a private game listener"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

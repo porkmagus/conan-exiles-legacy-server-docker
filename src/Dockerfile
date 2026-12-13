@@ -83,7 +83,6 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG DEBIAN_FRONTEND=noninteractive
 ARG APT_OPTS="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::ForceIPv4=true"
 ARG STEAMCMD_URL=https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz
-ARG STEAMCMD_SHA256=cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c
 # Wine selection. The default is the distribution's security-maintained build
 # with 32-bit Wine installed (the v1.2 behaviour). Both alternatives are
 # experimental and are not the default:
@@ -163,6 +162,7 @@ RUN set -eux; \
 RUN rm -rf /usr/bin/pebble /var/lib/pebble \
     && test ! -e /usr/bin/pebble
 
+ARG STEAMCMD_SHA256=cebf0046bfd08cf45da6bc094ae47aa39ebf4155e5ede41373b579b8f1071e7c
 RUN useradd --system --create-home --user-group --shell /usr/sbin/nologin conan \
     && mkdir -p /opt/steamcmd /conanexiles /backups /run/conand /var/lib/conand \
     && curl --fail --silent --show-error --location \
