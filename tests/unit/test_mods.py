@@ -139,7 +139,7 @@ def test_missing_item_keeps_the_previous_modlist_and_generation(paths: Paths, fa
     assert first is not None
     before = paths.modlist.read_bytes()
 
-    def failing(ids, install_dir):
+    def failing(ids, install_dir, **_kwargs):
         content = Path(install_dir) / "steamapps" / "workshop" / "content" / "440900"
         for mod_id in ids:
             if mod_id == 999:
@@ -178,8 +178,10 @@ def test_active_generation_reads_back_the_live_modlist(paths: Paths, fake_steam,
 def test_prune_keeps_the_configured_number_of_generations(paths: Paths, fake_steam, make_settings, log):
     mods = manager(paths, fake_steam, make_settings(keep_generations=2), log)
     for index in range(4):
+        # A reordered/forced fetch is what produces a new generation; reuse would
+        # correctly return the active one unchanged and prune nothing.
         fake_steam.workshop_files = {111: [f"a{index}.pak"]}
-        mods.sync(ModSelection(managed=True, ids=(111,)))
+        mods.sync_with_plan(ModSelection(managed=True, ids=(111,)), force=True)
     remaining = [path for path in paths.gens_dir.iterdir() if path.is_dir()]
     assert len(remaining) == 2
     active = mods.active_generation()
@@ -192,7 +194,7 @@ def test_staging_directory_is_removed_after_success_and_failure(paths: Paths, fa
     mods.sync(ModSelection(managed=True, ids=(111,)))
     assert list(paths.staging_dir.iterdir()) == []
 
-    def failing(ids, install_dir):
+    def failing(ids, install_dir, **_kwargs):
         return None
 
     fake_steam.workshop_download = failing  # type: ignore[method-assign]
@@ -272,7 +274,7 @@ def test_plan_against_nothing_is_all_added():
 
 
 def test_skip_unavailable_policy_activates_the_remaining_items(paths, fake_steam, make_settings, log):
-    def partial(ids, install_dir):
+    def partial(ids, install_dir, **_kwargs):
         content = install_dir / "steamapps" / "workshop" / "content" / "440900"
         item = content / "111"
         item.mkdir(parents=True, exist_ok=True)
@@ -298,7 +300,7 @@ def test_without_skip_policy_a_partial_download_keeps_the_previous_generation(
     paths.mods_dir.mkdir(parents=True, exist_ok=True)
     paths.modlist.write_text("Z:/previous.pak\n", encoding="utf-8")
 
-    def partial(ids, install_dir):
+    def partial(ids, install_dir, **_kwargs):
         content = install_dir / "steamapps" / "workshop" / "content" / "440900"
         item = content / "111"
         item.mkdir(parents=True, exist_ok=True)
@@ -468,7 +470,7 @@ def test_disk_pressure_mid_materialise_keeps_the_previous_generation(paths, fake
     os.replace = failing_replace
     try:
         with pytest.raises(ModsError):
-            mods.sync(ModSelection(managed=True, ids=(111,)))
+            mods.sync_with_plan(ModSelection(managed=True, ids=(111,)), force=True)
     finally:
         os.replace = real_replace
     assert paths.modlist.read_bytes() == before
@@ -558,8 +560,8 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
         assert counted == {"hash": count, "copy": count, "write": 3}, counted
 
         counted.update(hash=0, copy=0, write=0)
-        mods.sync_with_plan(selection)  # warm: scan plus target verification, no copies
-        assert counted == {"hash": 2 * count, "copy": 0, "write": 1}, counted
+        mods.sync_with_plan(selection)  # warm: one verification pass, no copies
+        assert counted == {"hash": count, "copy": 0, "write": 1}, counted
 
         active = mods.active_generation()
         assert active is not None
@@ -567,8 +569,13 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
         original = victim.read_bytes()
         flip_byte(victim)
         counted.update(hash=0, copy=0, write=0)
-        mods.sync_with_plan(selection)  # one repaired pak, the rest reused after verification
-        assert counted == {"hash": 2 * count, "copy": 1, "write": 1}, counted
+        # One repaired pak and nothing else: every other file was proven during
+        # planning and is read from the retained generation, never re-copied.
+        # The extra three hashes are the aborted identity check that found the
+        # damage, the staging scan of the one downloaded pak and its target
+        # verification - bounded, not proportional to a rescan of the pack.
+        mods.sync_with_plan(selection)
+        assert counted == {"hash": count + 3, "copy": 1, "write": 1}, counted
         assert victim.read_bytes() == original
     finally:
         mods_module._hash_stable = real_hash

@@ -45,6 +45,11 @@ def _activate(manager: ModManager, ids: tuple[int, ...] = (111,)):
     return manager.sync(ModSelection(managed=True, ids=ids))
 
 
+def _refresh(manager: ModManager, ids: tuple[int, ...] = (111,)):
+    """Fetch again on purpose: what the check phase or ``--force`` does."""
+    return manager.sync_with_plan(ModSelection(managed=True, ids=ids), force=True).generation
+
+
 def test_lock_round_trip_is_deterministic(tmp_path: Path, paths: Paths, fake_steam: FakeSteam, log: Logger) -> None:
     manager = _manager(paths, fake_steam, log)
     generation = _activate(manager)
@@ -126,7 +131,7 @@ def test_pinned_lock_accepts_matching_bytes_and_refuses_changes(
 
     modlist_before = paths.modlist.read_bytes()
 
-    def changed_download(ids: tuple[int, ...], install_dir: Path) -> None:
+    def changed_download(ids: tuple[int, ...], install_dir: Path, **_kwargs) -> None:
         content = install_dir / "steamapps" / "workshop" / "content" / "440900"
         for mod_id in ids:
             pak = content / str(mod_id) / "mod_111.pak"
@@ -135,7 +140,9 @@ def test_pinned_lock_accepts_matching_bytes_and_refuses_changes(
 
     fake_steam.workshop_download = changed_download  # type: ignore[method-assign]
     with pytest.raises(ModsError, match="MOD_LOCK_FILE"):
-        ModManager(pinned, paths, fake_steam, log).sync(ModSelection(managed=True, ids=(111,)))
+        ModManager(pinned, paths, fake_steam, log).sync_with_plan(
+            ModSelection(managed=True, ids=(111,)), force=True
+        )
     assert paths.modlist.read_bytes() == modlist_before
 
 
@@ -146,7 +153,7 @@ def test_rollback_activates_a_retained_generation(
     first = _activate(manager)
     assert first is not None
     fake_steam.workshop_files[111] = ["second.pak"]
-    second = _activate(manager)
+    second = _refresh(manager)
     assert second is not None and second.generation_id != first.generation_id
 
     restored = rollback(paths, log, first.generation_id)
@@ -186,7 +193,7 @@ def test_locked_generation_survives_pruning_and_cleanup(
     lock_path = write_lock(paths.modlocks_dir / f"{first.generation_id}.json", lock_from_generation(first))
 
     fake_steam.workshop_files[111] = ["second.pak"]
-    second = _activate(manager)
+    second = _refresh(manager)
     assert second is not None and second.generation_id != first.generation_id
     assert first.directory.is_dir(), "prune must keep a locked generation"
 

@@ -151,6 +151,7 @@ class FakeSteam:
         self.available = available
         self.update_calls: list[str] = []
         self.workshop_calls: list[tuple[int, ...]] = []
+        self.workshop_verify: list[bool] = []
         self.workshop_files: dict[int, list[str]] = {}
         self.fail_update = False
         self.app_info_error: Exception | None = None
@@ -185,8 +186,11 @@ class FakeSteam:
         self.installed = expected
         create_install(self.paths, expected)
 
-    def workshop_download(self, ids: tuple[int, ...], install_dir: Path) -> None:
+    def workshop_download(
+        self, ids: tuple[int, ...], install_dir: Path, *, verify: bool = False
+    ) -> None:
         self.workshop_calls.append(tuple(ids))
+        self.workshop_verify.append(bool(verify))
         content = install_dir / "steamapps" / "workshop" / "content" / "440900"
         for mod_id in ids:
             item = content / str(mod_id)
@@ -196,6 +200,10 @@ class FakeSteam:
                 target = item / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(f"pak-{mod_id}-{name}".encode())
+
+    def workshop_item_present(self, item: int, install_dir: Path) -> bool:
+        content = install_dir / "steamapps" / "workshop" / "content" / "440900"
+        return any((content / str(item)).glob("*.pak"))
 
 
 @pytest.fixture

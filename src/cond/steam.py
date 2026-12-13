@@ -363,7 +363,13 @@ class SteamClient:
         content = install_dir / "steamapps" / "workshop" / "content" / str(WORKSHOP_APP_ID)
         return self._has_regular_pak(content / str(item))
 
-    def workshop_download(self, ids: tuple[int, ...], install_dir: Path) -> None:
+    def workshop_download(
+        self,
+        ids: tuple[int, ...],
+        install_dir: Path,
+        *,
+        verify: bool = False,
+    ) -> None:
         """Download Workshop items, retrying *individual* failures only.
 
         A batch invocation is tried first so forty items cost one SteamCMD run.
@@ -374,16 +380,26 @@ class SteamClient:
         If the batch command ran but some items produced no ``.pak``, each of
         those items gets one bounded single-item attempt. That is the deleted or
         private mod case: it must not restart the download of the other 39.
+
+        ``verify`` adds SteamCMD's ``validate`` argument, which re-checksums the
+        whole item and re-fetches whatever does not match. It is *off* by
+        default on purpose: this client is only asked for the items that are
+        provably absent locally, and forcing a full validation of every one of
+        them on every invocation is how a routine start turns into a 43 GB
+        re-download. An explicit operator refresh asks for it.
         """
         if not ids:
             return
+        suffix = " validate" if verify else ""
         if self.reporter is not None:
             self.reporter.expect_items(len(ids), requested=len(ids), order=list(ids))
             # The batch prints one line per item when it starts one; until then
             # nothing in the output identifies the transfer, so say so instead
             # of attaching a percentage to an item that may not be running.
             self.reporter.steam(SteamEvent("batch", detail=f"batch running | {len(ids)} item(s) requested"))
-        lines = "\n".join(f"workshop_download_item {WORKSHOP_APP_ID} {item} validate" for item in ids)
+        lines = "\n".join(
+            f"workshop_download_item {WORKSHOP_APP_ID} {item}{suffix}" for item in ids
+        )
 
         script = MODS_SCRIPT_TEMPLATE.format(install_dir=install_dir, lines=lines)
         script_path = install_dir / "workshop.txt"
@@ -418,7 +434,7 @@ class SteamClient:
         if missing and last_error is None and len(ids) > 1:
             failed: dict[int, str] = {}
             for mod_id in missing:
-                reason = self._download_one(mod_id, install_dir)
+                reason = self._download_one(mod_id, install_dir, verify=verify)
                 if reason is not None:
                     failed[mod_id] = reason
             still_missing = self._missing_items(tuple(failed) if failed else tuple(missing), install_dir)
@@ -444,14 +460,15 @@ class SteamClient:
                 hint="the item may be private, removed, or not a Legacy mod",
             )
 
-    def _download_one(self, mod_id: int, install_dir: Path) -> str | None:
+    def _download_one(self, mod_id: int, install_dir: Path, *, verify: bool = False) -> str | None:
         """One bounded attempt for one item. Returns a failure reason or None."""
         from .ini import write_text_atomic
 
+        suffix = " validate" if verify else ""
         script_path = install_dir / f"workshop-{mod_id}.txt"
         script = MODS_SCRIPT_TEMPLATE.format(
             install_dir=install_dir,
-            lines=f"workshop_download_item {WORKSHOP_APP_ID} {mod_id} validate",
+            lines=f"workshop_download_item {WORKSHOP_APP_ID} {mod_id}{suffix}",
         )
         write_text_atomic(script_path, script, mode=0o600)
         try:

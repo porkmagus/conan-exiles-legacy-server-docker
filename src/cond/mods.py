@@ -18,6 +18,7 @@ gets here, so this module never performs network metadata calls of its own.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -25,7 +26,7 @@ import shutil
 import stat
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -99,6 +100,15 @@ class Generation:
                 order.append(item.mod_id)
             grouped[item.mod_id].append(item)
         return {mod_id: StagedItem(mod_id, tuple(grouped[mod_id])) for mod_id in order}
+
+    def items_in_order(self) -> tuple[StagedItem, ...]:
+        """Items in this generation's declared load order."""
+        by_id = self.items()
+        declared = [mod_id for mod_id in self.ids if mod_id in by_id]
+        for mod_id in by_id:
+            if mod_id not in declared:
+                declared.append(mod_id)
+        return tuple(by_id[mod_id] for mod_id in declared)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -201,6 +211,11 @@ class ModSyncResult:
     skipped: tuple[int, ...] = ()
     state: str = "preserved"
     warnings: tuple[str, ...] = ()
+    # Observed work counts: items whose bytes came from a verified local source,
+    # and items that were fetched and verified this run. Both are counted from
+    # the post-staging scan, not from SteamCMD's log format.
+    reused: int = 0
+    fetched: int = 0
 
 
 @dataclass(frozen=True)
@@ -223,6 +238,204 @@ class PreparedMods:
 
     def matches(self, selection: ModSelection, build: str | None) -> bool:
         return tuple(selection.ids) == self.ids and build == self.build
+
+
+@dataclass(frozen=True)
+class StagedPlan:
+    """What a sync can already prove from local bytes, and what it still needs.
+
+    This is the object the operator-facing counters are rendered from: it is
+    produced by one hashing pass over the local sources and consumed by the
+    download of the *delta* only, so a printed count cannot disagree with the
+    work that actually runs. ``needs_download`` is an observed fact (no verified
+    local source), not a policy guess.
+
+    ``verification`` says what backs the reuse: ``content-hash`` when every
+    reused file was hashed during this call, ``manifest`` when the active
+    generation was adopted wholesale because its recorded content hash equals
+    the requested selection and every file is still present at its recorded
+    size. Both are honest, and they are not the same claim.
+    """
+
+    selection: ModSelection
+    staging: Path
+    items: tuple[StagedItem, ...]
+    needs_download: tuple[int, ...]
+    sources: dict[int, str]
+    rejected: dict[int, str]
+    source_dirs: dict[int, Path] = field(default_factory=dict)
+    force: bool = False
+    build: str | None = None
+    created_at: float = 0.0
+    verification: str = "content-hash"
+    no_work: bool = False
+    # Files whose bytes were proven during planning, so materialisation does not
+    # hash the same 43 GB a second time within one sync.
+    proven: frozenset[tuple[int, str]] = frozenset()
+
+    @property
+    def requested(self) -> int:
+        return len(self.selection.ids)
+
+    @property
+    def local_verified(self) -> int:
+        return len(self.items)
+
+    @property
+    def reused_bytes(self) -> int:
+        return sum(item.total_bytes for item in self.items)
+
+
+def _local_sources(paths: Paths, active: Generation | None, cache: Any) -> list[Generation]:
+    """Generations that may hold reusable bytes, best candidate first.
+
+    The active generation wins because it is the one the running server already
+    loaded. Then the index's pinned generations (newest first), then any other
+    retained generation on the volume.
+
+    Every candidate — including the active one — is re-read from its manifest
+    and must prove its own identity: the content hash of the recorded file list
+    has to equal the directory name. A manifest is data on disk; it can be
+    edited, and one that blesses tampered bytes must never become a reuse
+    source. Such a generation is simply ignored, so the item is downloaded and
+    the manifest is healed.
+    """
+    order: list[Generation] = []
+    seen: set[str] = set()
+    if active is not None and active.files:
+        proven_active = read_generation(active.directory)
+        if proven_active is not None:
+            order.append(proven_active)
+            seen.add(proven_active.generation_id)
+
+    candidates: list[Path] = []
+    if cache is not None:
+        for name in cache.generations:
+            candidate = paths.gens_dir / name
+            if candidate.is_dir() and name not in seen:
+                candidates.append(candidate)
+                seen.add(name)
+    if paths.gens_dir.is_dir():
+        for entry in paths.gens_dir.iterdir():
+            if entry.name in seen or entry.is_symlink() or not entry.is_dir():
+                continue
+            candidates.append(entry)
+            seen.add(entry.name)
+
+    for directory in candidates:
+        if not (directory / "manifest.json").is_file():
+            continue
+        parsed = read_generation(directory)
+        if parsed is not None:
+            order.append(parsed)
+    return order
+
+
+def _selector_generation_id(wanted: tuple[int, ...], sources: list[Generation]) -> str | None:
+    """Generation id of ``wanted`` from retained manifests, without hashing.
+
+    Returns ``None`` when any requested item has no local record: a partial
+    answer would name a generation that is not the requested selection.
+    """
+    resolved: dict[int, StagedItem] = {}
+    for generation in sources:
+        for mod_id, item in generation.items().items():
+            resolved.setdefault(mod_id, item)
+    if any(mod_id not in resolved for mod_id in wanted):
+        return None
+    return _generation_id(tuple(resolved[mod_id] for mod_id in wanted))
+
+
+def _item_from_sources(
+    mod_id: int, sources: list[Generation]
+) -> tuple[Generation, StagedItem] | None:
+    """First local generation that holds ``mod_id`` with at least one pak."""
+    for generation in sources:
+        item = generation.items().get(mod_id)
+        if item is not None and item.files:
+            return generation, item
+    return None
+
+
+def read_generation(directory: Path) -> Generation | None:
+    """Load a generation directory from its manifest, confined and bounded."""
+    manifest = directory / "manifest.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    files: list[ModFile] = []
+    raw_files = data.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        return None
+    for entry in raw_files:
+        if not isinstance(entry, dict):
+            return None
+        try:
+            mod_id = int(entry["id"])
+            relative = str(entry["path"])
+            digest = str(entry["sha256"])
+            size = int(entry["size"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if mod_id <= 0 or size < 0 or not _confined(relative):
+            return None
+        files.append(ModFile(mod_id=mod_id, relative_path=relative, sha256=digest, size=size))
+    generation_id = generation_id_for(tuple(files))
+    if generation_id != directory.name:
+        return None
+    ids_raw = data.get("ids")
+    ids = (
+        tuple(int(item) for item in ids_raw)
+        if isinstance(ids_raw, list) and all(isinstance(item, int) for item in ids_raw)
+        else ()
+    )
+    return Generation(
+        generation_id=generation_id,
+        directory=directory,
+        files=tuple(files),
+        ids=ids or tuple(dict.fromkeys(entry.mod_id for entry in files)),
+    )
+
+
+def _confined(relative: str) -> bool:
+    """True when a manifest path stays inside the item directory."""
+    if not relative or relative.startswith(("/", "\\")):
+        return False
+    if len(relative) > 1 and relative[1] == ":":
+        return False
+    parts = relative.replace("\\", "/").split("/")
+    return all(part not in ("", ".", "..") for part in parts)
+
+
+def _verify_item(generation: Generation, item: StagedItem) -> str | None:
+    """Prove one item's bytes are still what its manifest recorded.
+
+    ``None`` means verified. Otherwise the reason is returned and the caller
+    downloads the item instead of reusing a directory that no longer matches.
+    Symlinks are refused, sizes are compared first (cheap) and every file is
+    hashed under an identity check, so a same-size edit cannot pass.
+    """
+    root = generation.directory / str(item.mod_id)
+    for entry in item.files:
+        try:
+            source = root / entry.relative_path
+            info = source.lstat()
+        except OSError:
+            return f"generation {generation.generation_id} is missing {entry.relative_path}"
+        if not stat.S_ISREG(info.st_mode):
+            return f"{entry.relative_path} is not a regular file"
+        if info.st_size != entry.size:
+            return f"{entry.relative_path} has a different size"
+        try:
+            digest, _size = _hash_stable(source)
+        except ModsError:
+            return f"{entry.relative_path} is not a stable regular file"
+        if digest != entry.sha256:
+            return f"{entry.relative_path} does not match its recorded hash"
+    return None
 
 
 def sha256_file(path: Path) -> str:
@@ -462,23 +675,197 @@ class ModManager:
         # through its own reporter; this is only used for phase-level lines.
         self.progress = progress
 
-    def download_only(self, ids: tuple[int, ...], staging: Path) -> None:
+    def download_only(
+        self, ids: tuple[int, ...], staging: Path, *, verify: bool = False
+    ) -> None:
         """Run one Workshop download under the shared SteamCMD lock."""
-        self._download(ids, staging)
+        self._download(ids, staging, verify=verify)
 
-    def _download(self, ids: tuple[int, ...], staging: Path) -> None:
+    def _download(self, ids: tuple[int, ...], staging: Path, *, verify: bool = False) -> None:
         if self._download_lock is None:
-            self.steam.workshop_download(ids, staging)
+            self.steam.workshop_download(ids, staging, verify=verify)
             return
         with self._download_lock:
-            self.steam.workshop_download(ids, staging)
+            self.steam.workshop_download(ids, staging, verify=verify)
 
     # ---- public API ------------------------------------------------------
     def sync(self, selection: ModSelection) -> Generation | None:
         """Apply ``selection``. Returns the active generation, or None when preserving."""
         return self.sync_with_plan(selection).generation
 
-    def sync_with_plan(self, selection: ModSelection) -> ModSyncResult:
+    def stage(self, selection: ModSelection, *, force: bool = False) -> StagedPlan:
+        """Resolve the selection against verified local bytes. No network.
+
+        Two outcomes, both cheap:
+
+        * **Fast path** — the content hash the retained manifests describe for
+          this exact ordered selection is the active generation, and every file
+          is still present at its recorded size. That is the unchanged-start
+          case: the plan needs no transfer and no materialisation at all.
+        * **Delta path** — each requested item is hash-verified against the best
+          local generation that holds it. Verified items are reused from that
+          generation directly; only the remainder is asked of SteamCMD.
+
+        Nothing is copied into staging here. A sync that changes one item should
+        write one item, not re-copy the other forty-eight.
+        """
+        from .modcache import ModCache
+
+        cache = ModCache(self.paths, self.log)
+        index = cache.load()
+        active = self.active_generation()
+        sources = _local_sources(self.paths, active, index)
+        staging = self._staging("stage")
+
+        wanted = tuple(selection.ids)
+        if active is not None and not force:
+            requested_id = _selector_generation_id(wanted, sources)
+            if (
+                requested_id is not None
+                and requested_id == active.generation_id
+                and self._verify_generation(active) is None
+            ):
+                return StagedPlan(
+                        selection=selection,
+                        staging=staging,
+                        items=active.items_in_order(),
+                        needs_download=(),
+                        sources=dict.fromkeys(active.ids, active.generation_id),
+                        rejected={},
+                        source_dirs=dict.fromkeys(active.ids, active.directory),
+                        force=False,
+                        build=self.steam.installed_build(),
+                        created_at=time.time(),
+                        verification="content-hash",
+                        no_work=True,
+                    )
+
+        items: list[StagedItem] = []
+        needs: list[int] = []
+        seeder: dict[int, str] = {}
+        source_dirs: dict[int, Path] = {}
+        rejected: dict[int, str] = {}
+        proven: set[tuple[int, str]] = set()
+        for mod_id in wanted:
+            if force:
+                needs.append(mod_id)
+                continue
+            found = _item_from_sources(mod_id, sources)
+            if found is None:
+                needs.append(mod_id)
+                continue
+            generation, item = found
+            reason = _verify_item(generation, item)
+            if reason is not None:
+                rejected[mod_id] = reason
+                needs.append(mod_id)
+                continue
+            items.append(item)
+            seeder[mod_id] = generation.generation_id
+            source_dirs[mod_id] = generation.directory
+            proven.update((mod_id, entry.relative_path) for entry in item.files)
+        return StagedPlan(
+            selection=selection,
+            staging=staging,
+            items=tuple(items),
+            needs_download=tuple(needs),
+            sources=seeder,
+            rejected=rejected,
+            source_dirs=source_dirs,
+            force=force,
+            build=self.steam.installed_build(),
+            created_at=time.time(),
+            verification="content-hash",
+            proven=frozenset(proven),
+        )
+
+    def _verify_generation(self, generation: Generation) -> str | None:
+        """One hash pass over every file of a retained generation."""
+        for item in generation.items_in_order():
+            reason = _verify_item(generation, item)
+            if reason is not None:
+                return reason
+        return None
+
+    def finish_plan(self, plan: StagedPlan) -> ModSyncResult:
+        """Download the delta, verify everything, then activate atomically."""
+        selection = plan.selection
+        staging = plan.staging
+        started = time.time()
+        try:
+            if plan.no_work:
+                generation = self.active_generation()
+                if generation is None:  # pragma: no cover - stage() proved it exists
+                    raise ModsError("the active generation disappeared during the sync")
+                change_plan = build_plan(
+                    generation,
+                    plan.items,
+                    source=selection.source,
+                    collection_id=selection.collection_id,
+                    verification=plan.verification,
+                )
+            else:
+                if plan.needs_download:
+                    self.log.info(
+                        "mods: downloading the delta",
+                        items=len(plan.needs_download),
+                        reused=len(plan.items),
+                        requested=plan.requested,
+                    )
+                    failure = self._fetch(plan.needs_download, staging, verify=plan.force)
+                else:
+                    failure = None
+                staged, missing = self._scan_final(selection.ids, staging, plan.items)
+                # Preserve the original precedence: a real Steam failure wins
+                # unless the operator opted into running the usable subset.
+                if missing and failure is not None and not (
+                    self.settings.mod_skip_unavailable and staged
+                ):
+                    raise failure
+                self._apply_stage_policy(missing, staged)
+                generation, change_plan = self._finish(
+                    selection,
+                    staged,
+                    missing,
+                    staging,
+                    source_dirs=plan.source_dirs,
+                    proven_files=plan.proven,
+                )
+        except Exception as error:
+            self._write_state(result="failed", generation=None, plan=None, error=str(error))
+            raise
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        self._write_state(result="activated", generation=generation, plan=change_plan)
+        elapsed = round(time.time() - started, 1)
+        staged_ids = (
+            {item.mod_id for item in plan.items}
+            if plan.no_work
+            else {item.mod_id for item in staged}
+        )
+        reused = len([item for item in plan.items if item.mod_id in staged_ids])
+        fetched = len([mod_id for mod_id in plan.needs_download if mod_id in staged_ids])
+        self.log.info(
+            "mods: generation activated",
+            generation=generation.generation_id,
+            paks=len(generation.files),
+            seconds=elapsed,
+            source=selection.source,
+            reused=reused,
+            fetched=fetched,
+            verification=plan.verification,
+        )
+        return ModSyncResult(
+            generation=generation,
+            plan=change_plan,
+            selection=selection,
+            skipped=() if plan.no_work else missing,
+            state="activated",
+            reused=reused,
+            fetched=fetched,
+        )
+
+    def sync_with_plan(self, selection: ModSelection, *, force: bool = False) -> ModSyncResult:
         if not selection.managed:
             self.log.info("mods: MOD_IDS unset, preserving the existing modlist")
             return ModSyncResult(generation=None, selection=selection)
@@ -489,43 +876,35 @@ class ModManager:
             self._write_state(result="activated", generation=generation, plan=None)
             return ModSyncResult(generation=generation, selection=selection, state="empty")
 
-        started = time.time()
-        staging = self._staging("stage")
-        try:
-            staged, skipped = self._stage(selection.ids, staging)
-            generation, plan = self._finish(selection, staged, skipped, staging)
-        except Exception as error:
-            self._write_state(result="failed", generation=None, plan=None, error=str(error))
-            raise
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-        self._write_state(result="activated", generation=generation, plan=plan)
-        elapsed = round(time.time() - started, 1)
-        self.log.info(
-            "mods: generation activated",
-            generation=generation.generation_id,
-            paks=len(generation.files),
-            seconds=elapsed,
-            source=selection.source,
-        )
-        return ModSyncResult(
-            generation=generation,
-            plan=plan,
-            selection=selection,
-            skipped=skipped,
-            state="activated",
-        )
+        plan = self.stage(selection, force=force)
+        return self.finish_plan(plan)
 
     def plan(self, selection: ModSelection) -> ModPlan:
-        """Stage the requested set and return the change plan without activating it."""
+        """Stage the requested set and return the change plan without activating it.
+
+        Reuse applies here too: a preview must not trigger a full-pack download
+        it is going to throw away.
+        """
         if not selection.managed:
             raise ModsError(
                 "no managed mod selection to plan",
                 hint="set MOD_IDS or MOD_COLLECTION_ID first",
             )
-        staging = self._staging("plan")
+        staged_plan = self.stage(selection)
         try:
-            staged, skipped = self._stage(selection.ids, staging)
+            failure = (
+                self._fetch(staged_plan.needs_download, staged_plan.staging)
+                if staged_plan.needs_download
+                else None
+            )
+            staged, skipped = self._scan_final(
+                selection.ids, staged_plan.staging, staged_plan.items
+            )
+            if skipped and failure is not None and not (
+                self.settings.mod_skip_unavailable and staged
+            ):
+                raise failure
+            self._apply_stage_policy(skipped, staged)
             active = self.active_generation()
             return build_plan(
                 active,
@@ -535,7 +914,18 @@ class ModManager:
                 skipped=skipped,
             )
         finally:
-            shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(staged_plan.staging, ignore_errors=True)
+
+    def local_resolution(self, selection: ModSelection) -> StagedPlan:
+        """What :meth:`stage` would reuse, without leaving anything on disk.
+
+        Used by read-only surfaces (``mods status``, the startup stage line). It
+        hashes the same sources the sync will hash, so the numbers an operator
+        reads are the ones the sync will act on.
+        """
+        plan = self.stage(selection)
+        shutil.rmtree(plan.staging, ignore_errors=True)
+        return plan
 
     def active_generation(self) -> Generation | None:
         """Read back the generation referenced by the live modlist, if any."""
@@ -712,16 +1102,23 @@ class ModManager:
     # ---- internals -------------------------------------------------------
     @staticmethod
     def _generation_from_line(line: str) -> str | None:
-        """Extract the generation directory from a ``Z:/…`` modlist entry."""
+        """Extract the generation directory from a ``Z:/…`` modlist entry.
+
+        Accepts both state-directory names: a modlist written by an older build
+        still points into ``.conand``, and reading it correctly is what lets a
+        restored backup or a half-migrated volume keep working.
+        """
+        from .layout import MODLIST_MARKERS
+
         text = line[2:] if line.upper().startswith("Z:") else line
-        marker = "/.conand/mods/gens/"
-        if marker not in text:
-            return None
-        prefix, _, remainder = text.partition(marker)
-        generation = remainder.split("/", 1)[0]
-        if not generation:
-            return None
-        return f"{prefix}{marker}{generation}"
+        for marker in MODLIST_MARKERS:
+            if marker in text:
+                prefix, _, remainder = text.partition(marker)
+                generation = remainder.split("/", 1)[0]
+                if not generation:
+                    return None
+                return f"{prefix}{marker}{generation}"
+        return None
 
     def _staging(self, prefix: str) -> Path:
         path = self.paths.staging_dir / f"{prefix}-{int(time.time())}-{os.getpid()}"
@@ -729,22 +1126,53 @@ class ModManager:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    def _stage(self, ids: tuple[int, ...], staging: Path) -> tuple[tuple[StagedItem, ...], tuple[int, ...]]:
+    def _fetch(
+        self, ids: tuple[int, ...], staging: Path, *, verify: bool = False
+    ) -> SteamError | None:
+        """Ask SteamCMD for ``ids`` only. Returns the failure, never raises.
+
+        Scanning is the caller's job: doing it here as well would hash the whole
+        staging tree twice per sync, which on a 49-item pack is tens of
+        gigabytes of pointless I/O.
+        """
         if not ids:
-            return (), ()
+            return None
         self.log.info("mods: downloading", count=len(ids))
-        failure: SteamError | None = None
         try:
-            self._download(ids, staging)
+            self._download(ids, staging, verify=verify)
         except SteamError as error:
-            failure = error
-        staged, missing = self.scan_staging(ids, staging)
-        # Preserve the original precedence: a real Steam failure wins unless the
-        # operator opted into running the usable subset.
-        if missing and failure is not None and not (self.settings.mod_skip_unavailable and staged):
-            raise failure
-        self._apply_stage_policy(missing, staged)
-        return staged, missing
+            return error
+        return None
+
+    def _scan_final(
+        self,
+        ids: tuple[int, ...],
+        staging: Path,
+        reused: tuple[StagedItem, ...],
+    ) -> tuple[tuple[StagedItem, ...], tuple[int, ...]]:
+        """The complete staged set in requested order: delta, then reuse.
+
+        Downloaded items are hashed from staging (that is fresh upstream
+        content). Items that were already verified against a retained generation
+        keep the descriptors proven during planning, so this whole sync hashes
+        each reused byte at most once and never copies it through staging.
+
+        A downloaded item always wins over a reused one: bytes SteamCMD just
+        wrote are newer than a local copy, and a partial download that produced
+        paks is still the authority for that item.
+        """
+        downloaded, _missing = self.scan_staging(ids, staging)
+        fresh = {item.mod_id: item for item in downloaded}
+        kept = {item.mod_id: item for item in reused}
+        items: list[StagedItem] = []
+        missing: list[int] = []
+        for mod_id in ids:
+            item = fresh.get(mod_id) or kept.get(mod_id)
+            if item is None:
+                missing.append(mod_id)
+                continue
+            items.append(item)
+        return tuple(items), tuple(missing)
 
     def _apply_stage_policy(self, missing: tuple[int, ...], staged: tuple[StagedItem, ...]) -> None:
         """Shared by the download path and a pre-downloaded candidate."""
@@ -773,6 +1201,9 @@ class ModManager:
         staged: tuple[StagedItem, ...],
         skipped: tuple[int, ...],
         staging: Path,
+        *,
+        source_dirs: dict[int, Path] | None = None,
+        proven_files: frozenset[tuple[int, str]] | None = None,
     ) -> tuple[Generation, ModPlan]:
         self._verify_pin(staged)
         active = self.active_generation()
@@ -783,10 +1214,27 @@ class ModManager:
             collection_id=selection.collection_id,
             skipped=skipped,
         )
-        generation = self._materialise(staged, staging)
+        generation = self._materialise(
+            staged, staging, source_dirs=source_dirs, proven_files=proven_files
+        )
         self._activate(generation.modlist_lines())
+        self._record_cache(generation)
         self._prune()
         return generation, plan
+
+    def _record_cache(self, generation: Generation) -> None:
+        """Index the generation that just became active as a reuse source."""
+        from .modcache import ModCache
+
+        try:
+            ModCache(self.paths, self.log).record_generation(
+                generation=generation.generation_id,
+                items=tuple(generation.items().values()),
+                build=self.steam.installed_build(),
+                limit=self.settings.keep_generations,
+            )
+        except OSError as error:  # pragma: no cover - the index is best effort
+            self.log.warn("mods: cannot index the activated generation", reason=str(error))
 
     def _verify_pin(self, staged: tuple[StagedItem, ...]) -> None:
         """Refuse to activate bytes that do not match ``MOD_LOCK_FILE``.
@@ -812,26 +1260,48 @@ class ModManager:
             ),
         )
 
-    def _materialise(self, items: tuple[StagedItem, ...], staging: Path) -> Generation:
+    def _materialise(
+        self,
+        items: tuple[StagedItem, ...],
+        staging: Path,
+        *,
+        source_dirs: dict[int, Path] | None = None,
+        proven_files: frozenset[tuple[int, str]] | None = None,
+    ) -> Generation:
         """Copy the staged bytes into the content-addressed generation directory.
 
         An existing target is reused only after its content hash proves it is
         the recorded bytes; a same-size modification is replaced, never
         accepted. Copies are digest-verified as they are written, and a
         generation that is already complete costs no writes at all.
+
+        ``source_dirs`` names, per item, a retained generation that was already
+        hash-verified during planning. Those bytes are read straight from it
+        instead of being copied through staging first, so adding one item to a
+        forty-nine item pack writes one item and does not re-copy the rest.
         """
         files = tuple(entry for item in items for entry in item.files)
         generation_id = _generation_id(items)
         directory = self.paths.gens_dir / generation_id
         directory.mkdir(parents=True, exist_ok=True)
         parents: set[Path] = set()
+        sources = source_dirs or {}
+        proven = proven_files or frozenset()
         for item in items:
+            retained = sources.get(item.mod_id)
+            if retained is not None and retained == directory:
+                # The verified bytes *are* the target: this generation is being
+                # rebuilt as itself (a repair, or a no-op), so writing would
+                # only rewrite identical bytes.
+                continue
             for entry in item.files:
-                target = directory / str(entry.mod_id) / entry.relative_path
+                target = directory / str(item.mod_id) / entry.relative_path
                 if target.parent not in parents:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     parents.add(target.parent)
-                if _verified_target(target, entry):
+                if (item.mod_id, entry.relative_path) not in proven and _verified_target(
+                    target, entry
+                ):
                     continue
                 source = (
                     staging
@@ -842,7 +1312,14 @@ class ModManager:
                     / str(item.mod_id)
                     / entry.relative_path
                 )
-                if not source.is_file() or source.is_symlink():  # pragma: no cover - materialise runs right after staging
+                if not source.is_file() or source.is_symlink():
+                    retained = sources.get(item.mod_id)
+                    source = (
+                        retained / str(item.mod_id) / entry.relative_path
+                        if retained is not None
+                        else None
+                    )
+                if source is None or not source.is_file() or source.is_symlink():
                     raise ModsError(f"staged file for {entry.mod_id} disappeared")
                 _place_verified(source, target, entry)
 
@@ -869,12 +1346,19 @@ class ModManager:
 
         A generation referenced by a retained lockfile is never pruned: it is
         the rollback target, and deleting it would silently break that promise.
+        A generation the reuse index points at is kept for the same reason: it
+        is the source that makes the next start cost zero bytes.
         """
         if not self.paths.gens_dir.exists():
             return
+        from .modcache import ModCache
         from .modlock import protected_generations
 
         pinned = protected_generations(self.paths)
+        with contextlib.suppress(OSError):
+            pinned |= ModCache(self.paths, self.log).protected_generations(
+                limit=self.settings.keep_generations
+            )
         active = self.active_generation()
         entries = sorted(
             (path for path in self.paths.gens_dir.iterdir() if path.is_dir()),
