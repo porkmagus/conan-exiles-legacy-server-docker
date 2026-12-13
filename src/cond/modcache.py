@@ -1,33 +1,12 @@
-"""Bounded, mutable reuse index for Workshop content that is already on disk.
+"""Verified Workshop item storage and the legacy Steam freshness index.
 
-Why this exists: every ``ModManager.sync`` used to download the whole selected
-pack into a fresh staging tree and only *then* notice that the resulting bytes
-were identical to the generation already active. A 49-50 mod server therefore
-re-downloaded tens of gigabytes on every container start, and a scheduled change
-check did it again on the update cadence.
+The durable store retains one current record per item independently of
+rollback generation retention. Each object has its own verified PAK files.
+A record identifies expected bytes, and every reuse proves those bytes again.
 
-The index is deliberately *not* a second copy of the paks. It records the exact
-identity of every ``.pak`` a Workshop item produced — path, size, SHA-256 — and
-which immutable generation holds those bytes. Reuse then means "copy these
-already-verified bytes back into staging", never "trust a directory name". That
-keeps the disk cost at zero, keeps the persistent volume layout unchanged
-(``/conanexiles`` only) and makes the bootstrap path honest: the first start
-after an upgrade indexes the generations that are *already retained* on the
-volume, so an operator pays no extra full-pack download to populate it.
-
-Two different facts are kept apart on purpose:
-
-``verified_at``
-    When these exact bytes were hashed locally. Reuse needs only this.
-``checked_at`` / ``time_updated``
-    When Steam's public metadata last reported the item, and what it reported.
-    That is a change *hint* for the next download decision — it is never proof
-    that the bytes are current, and a missing value means "freshness unknown".
-
-The index is mutable state, so it has its own lock and never shares a lock with
-``steam.lock`` (which serialises SteamCMD). It is written atomically and is
-disposable: a corrupt or unreadable index is treated as empty, which costs a
-download but never activates anything unverified.
+The older index records generation identities and upstream time_updated
+hints for change detection. The hints do not verify any local bytes or make a
+different version interchangeable with the current one.
 """
 
 from __future__ import annotations
@@ -41,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import WORKSHOP_APP_ID
 from .errors import ModsError
 from .fsutil import file_lock
 from .ini import write_text_atomic
@@ -49,43 +29,27 @@ from .mods import (
     Generation,
     ModFile,
     StagedItem,
+    VerifiedFiles,
     _confined,
     _place_verified,
     _plain_path,
+    _proof_still_applies,
     _regular_paks,
     _verified_target,
     _verify_item,
-    generation_id_for,
+    read_active_generation,
+    read_generation,
 )
 from .paths import Paths
 
 CACHE_SCHEMA = 1
 CACHE_KIND = "conand-workshop-cache"
 
-# Bounded on purpose: the index is small (a few hundred bytes per item) but it
-# must not grow without limit if an operator cycles through many selections.
-MAX_ITEMS = 1024
+# Limit the rollback generations read to rebuild the legacy index.
 MAX_GENERATIONS = 16
 
 PROVENANCE_DOWNLOAD = "download"
 PROVENANCE_GENERATION = "generation"
-
-
-def _confine(relative: str) -> str | None:
-    """Return ``relative`` when it is a plain confined path, else ``None``.
-
-    A manifest is data on disk: it may have been edited, or written by an older
-    runtime. Anything absolute, a ``..`` segment or a drive prefix is refused,
-    so the index can never point the staging copy outside the volume.
-    """
-    if not relative or relative.startswith(("/", "\\")):
-        return None
-    if len(relative) > 1 and relative[1] == ":":
-        return None
-    parts = relative.replace("\\", "/").split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return None
-    return relative
 
 
 @dataclass(frozen=True)
@@ -139,16 +103,18 @@ class CacheItem:
             if not isinstance(entry, dict):
                 return None
             try:
-                relative = _confine(str(entry["path"]))
+                relative = str(entry["path"])
                 digest = str(entry["sha256"])
                 size = int(entry["size"])
             except (KeyError, TypeError, ValueError):
                 return None
-            if relative is None or size < 0:
+            if not _confined(relative) or size < 0:
                 return None
             if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
                 return None
             files.append(ModFile(mod_id=mod_id, relative_path=relative, sha256=digest, size=size))
+        if len({entry.relative_path.casefold() for entry in files}) != len(files):
+            return None
         time_updated = raw.get("time_updated")
         return cls(
             mod_id=mod_id,
@@ -222,11 +188,15 @@ class ModCache:
         return indexed
 
     def _read(self) -> CacheIndex | None:
-        if not self.path.is_file():
+        if not _plain_path(self.path) or not self.path.is_file():
             return None
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            with self.path.open(encoding="utf-8") as handle:
+                content = handle.read(16 * 1024 * 1024 + 1)
+            if len(content) > 16 * 1024 * 1024:
+                return None
+            data = json.loads(content)
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(data, dict) or data.get("schema") != CACHE_SCHEMA:
             return None
@@ -278,23 +248,18 @@ class ModCache:
         for _mtime, entry in candidates:
             if len(generations) >= MAX_GENERATIONS:
                 break
-            parsed = _read_generation_manifest(entry)
-            if parsed is None:
+            generation = read_generation(entry)
+            if generation is None:
                 continue
-            generation_id, files = parsed
-            if generation_id != entry.name:
-                # A directory whose name is not its content hash is not an
-                # immutable generation; never index it.
-                continue
-            generations.append(generation_id)
-            for mod_id, item_files in _group(files).items():
-                if mod_id in seen:
+            generations.append(generation.generation_id)
+            for staged in generation.items_in_order():
+                if staged.mod_id in seen:
                     continue
-                seen.add(mod_id)
-                index.items[mod_id] = CacheItem(
-                    mod_id=mod_id,
-                    files=item_files,
-                    generation=generation_id,
+                seen.add(staged.mod_id)
+                index.items[staged.mod_id] = CacheItem(
+                    mod_id=staged.mod_id,
+                    files=staged.files,
+                    generation=generation.generation_id,
                     verified_at=0.0,
                     provenance=PROVENANCE_GENERATION,
                 )
@@ -426,40 +391,6 @@ def _bounded_generations(index: CacheIndex, generation: str, limit: int) -> tupl
     return tuple(kept[: max(1, min(limit, MAX_GENERATIONS))])
 
 
-def _read_generation_manifest(directory: Path) -> tuple[str, tuple[ModFile, ...]] | None:
-    """Parse one ``manifest.json`` into ``(content hash, files)``."""
-    try:
-        data = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    raw_files = data.get("files")
-    if not isinstance(raw_files, list) or not raw_files:
-        return None
-    files: list[ModFile] = []
-    for entry in raw_files:
-        if not isinstance(entry, dict):
-            return None
-        try:
-            mod_id = int(entry["id"])
-            relative = _confine(str(entry["path"]))
-            digest = str(entry["sha256"])
-            size = int(entry["size"])
-        except (KeyError, TypeError, ValueError):
-            return None
-        if mod_id <= 0 or relative is None or size < 0:
-            return None
-        files.append(ModFile(mod_id=mod_id, relative_path=relative, sha256=digest, size=size))
-    return generation_id_for(tuple(files)), tuple(files)
-
-
-def _group(files: tuple[ModFile, ...]) -> dict[int, tuple[ModFile, ...]]:
-    grouped: dict[int, list[ModFile]] = {}
-    for entry in files:
-        grouped.setdefault(entry.mod_id, []).append(entry)
-    return {mod_id: tuple(entries) for mod_id, entries in grouped.items()}
-
 def _limit(value: int) -> int:
     return max(1, min(int(value), MAX_GENERATIONS))
 
@@ -472,7 +403,8 @@ class WorkshopStore:
     """
 
     def __init__(self, paths: Paths, log: Logger) -> None:
-        self.root = paths.mod_cache_index.parent / "content" / "440900"
+        self.paths = paths
+        self.root = paths.mod_cache_index.parent / "content" / str(WORKSHOP_APP_ID)
         self.log = log
 
     def _record(self, mod_id: int) -> Path:
@@ -481,14 +413,22 @@ class WorkshopStore:
     def _directory(self, item: StagedItem) -> Path:
         return self._record(item.mod_id).parent / item.digest
 
+    def object_for(self, item: StagedItem) -> Generation:
+        """Find the object directory for an independently known item identity."""
+        return Generation(item.digest, self._directory(item), item.files, (item.mod_id,))
+
     def lookup(self, mod_id: int) -> tuple[Generation, StagedItem] | None:
+        """Read the current version identity. Callers must verify its PAKs."""
         record = self._record(mod_id)
         if not _plain_path(record) or not record.is_file():
             return None
         try:
             with record.open(encoding="utf-8") as handle:
-                raw = json.loads(handle.read(1024 * 1024 + 1))
-            if raw.get("app") != 440900 or raw.get("schema") != 1:
+                content = handle.read(1024 * 1024 + 1)
+            if len(content) > 1024 * 1024:
+                return None
+            raw = json.loads(content)
+            if raw.get("app") != WORKSHOP_APP_ID or raw.get("schema") != 1:
                 return None
             parsed = CacheItem.from_dict(raw)
         except (OSError, ValueError, TypeError, AttributeError, OverflowError, RecursionError):
@@ -496,34 +436,36 @@ class WorkshopStore:
         if parsed is None or parsed.mod_id != mod_id:
             return None
         item = StagedItem(mod_id, parsed.files)
-        if raw.get("object") != item.digest or any(not _confined(name) for name in item.names):
+        if raw.get("object") != item.digest:
             return None
-        if len({name.casefold() for name in item.names}) != len(item.names):
-            return None
-        directory = self._directory(item)
-        return Generation(item.digest, directory, item.files, (mod_id,)), item
+        return self.object_for(item), item
 
     def remember(
         self, generation: Generation, item: StagedItem, *, build: str | None,
+        replace_current: bool = True,
     ) -> None:
         directory = self._directory(item)
         current = self.lookup(item.mod_id)
-        if current is not None and current[1] == item and _verify_item(*current) is None:
+        same_record = current is not None and current[1] == item
+        if current is not None and not same_record and not replace_current:
             return
         for entry in item.files:
             source = generation.directory / str(item.mod_id) / entry.relative_path
             target = directory / str(item.mod_id) / entry.relative_path
-            if not _plain_path(source) or not _plain_path(target.parent):
+            if not _plain_path(target.parent):
                 raise ModsError(f"unsafe path while retaining Workshop item {item.mod_id}")
             target.parent.mkdir(parents=True, exist_ok=True)
             if not _verified_target(target, entry):
                 _place_verified(source, target, entry, durable=True)
-        # Persist all directory entries back to the existing state root before
-        # committing the pointer. Each PAK was fsynced before its rename.
-        for parent in {parent for entry in item.files
-                       for parent in (directory / str(item.mod_id) / entry.relative_path).parents
-                       if parent == self.root.parent or self.root.parent in parent.parents}:
+        # Sync child entries before their parents, including objects found
+        # after an interrupted commit. An equivalent repair keeps provenance.
+        parents = {parent for entry in item.files
+                   for parent in (directory / str(item.mod_id) / entry.relative_path).parents
+                   if parent == self.root.parent or self.root.parent in parent.parents}
+        for parent in sorted(parents, key=lambda path: len(path.parts), reverse=True):
             _sync_directory(parent)
+        if same_record:
+            return
         write_text_atomic(
             self._record(item.mod_id),
             json.dumps({
@@ -531,42 +473,101 @@ class WorkshopStore:
                     item.mod_id, item.files, generation.generation_id,
                     verified_at=time.time(), provenance=PROVENANCE_GENERATION, build=build,
                 ).as_dict(),
-                "schema": 1, "app": 440900, "object": item.digest,
+                "schema": 1, "app": WORKSHOP_APP_ID, "object": item.digest,
             }) + "\n",
         )
         _sync_directory(self._record(item.mod_id).parent)
 
     @property
-    def migrated(self) -> bool:
-        marker = self.root / ".migration-v1"
-        return _plain_path(marker) and marker.is_file()
+    def migration_marker(self) -> Path:
+        # Earlier runtimes could complete v1 without verifying preexisting
+        # records. Rescan once so any equivalent legacy bytes can repair them.
+        return self.root / ".migration-v2"
 
-    def migrate(self, generations: list[Generation], *, build: str | None) -> None:
-        """Adopt all surviving items before rollback history can be pruned."""
-        marker = self.root / ".migration-v1"
+    @property
+    def migrated(self) -> bool:
+        marker = self.migration_marker
+        if not _plain_path(marker) or not marker.is_file():
+            return False
+        try:
+            with marker.open("rb") as handle:
+                return handle.read(10) == b"complete\n"
+        except OSError:
+            return False
+
+    def migrate(self, generations: list[Generation]) -> None:
+        """Adopt surviving generations before pruning rollback history."""
+        marker = self.migration_marker
         if not _plain_path(marker):
             raise ModsError("unsafe Workshop cache path")
-        if marker.is_file():
-            return
-        seen: set[int] = set()
+        expected: dict[int, StagedItem] = {}
+        complete: set[int] = set()
         for generation in generations:
             for item in generation.items_in_order():
-                if item.mod_id in seen:
+                mod_id = item.mod_id
+                if mod_id in complete:
                     continue
-                if self.lookup(item.mod_id) is not None:
-                    seen.add(item.mod_id)
+                if mod_id not in expected:
+                    current = self.lookup(mod_id)
+                    expected[mod_id] = current[1] if current is not None else item
+                    if current is not None and _verify_item(*current) is None:
+                        _sync_directory(self._record(mod_id).parent)
+                        complete.add(mod_id)
+                        continue
+                if item != expected[mod_id]:
                     continue
                 reason = _verify_item(generation, item)
                 if reason is not None:
-                    self.log.warn("mods: skipping damaged legacy cache source", mod_id=item.mod_id, reason=reason)
+                    self.log.warn("mods: skipping damaged legacy cache source", mod_id=mod_id, reason=reason)
                     continue
-                self.remember(generation, item, build=build)
-                seen.add(item.mod_id)
+                self.remember(generation, item, build=None, replace_current=False)
+                complete.add(mod_id)
         write_text_atomic(marker, "complete\n")
         _sync_directory(self.root)
         _sync_directory(self.root.parent)
         _sync_directory(self.root.parent.parent)
         _sync_directory(self.root.parent.parent.parent)
+
+    def can_discard_generation(
+        self, generation: Generation, checked: dict[int, tuple[Generation, VerifiedFiles] | None],
+        *, commit: bool = False,
+    ) -> bool:
+        """Verify all replacements. Sync their pointers when applying cleanup."""
+        for item in generation.items_in_order():
+            mod_id = item.mod_id
+            if mod_id not in checked:
+                current = self.lookup(mod_id)
+                identities: VerifiedFiles = {}
+                checked[mod_id] = None
+                if current is not None and _verify_item(*current, identities=identities) is None:
+                    try:
+                        if commit:
+                            _sync_directory(self._record(mod_id).parent)
+                    except OSError:
+                        return False
+                    checked[mod_id] = (current[0], identities)
+            replacement = checked[mod_id]
+            if replacement is None:
+                return False
+            durable, proofs = replacement
+            if not all(_proof_still_applies(durable.directory, entry, proofs) for entry in durable.files):
+                return False
+        return True
+
+    def _protected_objects(self) -> set[Path]:
+        from .modlock import stored_locks
+
+        active = read_active_generation(self.paths)
+        protected = {self._directory(item) for item in active.items_in_order()} if active else set()
+        for _, lock in stored_locks(self.paths):
+            # Preserve each item's PAK order from the lock.
+            by_id: dict[int, list[ModFile]] = {}
+            for pak in lock.paks:
+                by_id.setdefault(pak.mod_id, []).append(ModFile(pak.mod_id, pak.path, pak.sha256, pak.size))
+            protected.update(
+                self._directory(StagedItem(mod_id, tuple(files))) for mod_id, files in by_id.items()
+            )
+        return protected
 
     def report(self, *, prune: bool = False) -> dict[str, object]:
         """Inventory the store and optionally remove superseded item versions.
@@ -577,7 +578,8 @@ class WorkshopStore:
         items = references = logical = allocated = candidates = candidate_bytes = removed = 0
         if not _plain_path(self.root):
             raise ModsError("unsafe Workshop cache path")
-        for slot in self.root.iterdir() if self.root.is_dir() else ():
+        protected = self._protected_objects()
+        for slot in _entries(self.root):
             if not slot.name.isascii() or not slot.name.isdecimal() or slot.is_symlink() or not slot.is_dir():
                 continue
             current = self.lookup(int(slot.name))
@@ -585,21 +587,25 @@ class WorkshopStore:
                 items += 1
                 references += len(current[1].files)
             verified: bool | None = None
-            for directory in slot.iterdir():
+            for directory in _entries(slot):
                 if len(directory.name) != 64 or any(char not in "0123456789abcdef" for char in directory.name):
                     continue
                 if directory.is_symlink() or not directory.is_dir():
                     continue
-                size = 0
-                for pak in _regular_paks(directory):
-                    info = pak.lstat()
-                    size += info.st_size
-                    allocated += info.st_blocks * 512
+                try:
+                    stats = [pak.lstat() for pak in _regular_paks(directory)]
+                except FileNotFoundError:
+                    # A read-only inventory can overlap with offline cleanup.
+                    continue
+                size = sum(info.st_size for info in stats)
                 logical += size
-                if current is None or current[0].directory == directory:
+                allocated += sum(info.st_blocks * 512 for info in stats)
+                if current is None or current[0].directory == directory or directory in protected:
                     continue
                 if verified is None:
                     verified = _verify_item(*current) is None
+                    if verified and prune:
+                        _sync_directory(slot)
                 if not verified:
                     continue
                 candidates += 1
@@ -613,6 +619,13 @@ class WorkshopStore:
             "allocated_bytes": allocated, "cleanup_candidates": candidates,
             "cleanup_candidate_bytes": candidate_bytes, "removed": removed,
         }
+
+
+def _entries(path: Path) -> list[Path]:
+    try:
+        return list(path.iterdir())
+    except (FileNotFoundError, NotADirectoryError):
+        return []
 
 
 def _sync_directory(path: Path) -> None:

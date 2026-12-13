@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 
+import pytest
 from conftest import FakeSteam
 
 from cond.envcfg import ModSelection, Settings
+from cond.errors import ModsError
 from cond.log import Logger
-from cond.modcache import CACHE_SCHEMA, ModCache
-from cond.mods import ModManager
+from cond.modcache import CACHE_SCHEMA, ModCache, WorkshopStore
+from cond.modlock import lock_from_generation, rollback, write_lock
+from cond.mods import ModManager, sha256_file
 from cond.paths import Paths
 
 
@@ -161,11 +165,9 @@ def test_cache_survives_selection_churn_and_manager_recreation(paths, fake_steam
     assert fake_steam.workshop_calls == [ids]
 
 
-def test_migration_retries_before_pruning_any_legacy_source(paths, fake_steam, log, monkeypatch):
-    import pytest
-
+@pytest.mark.parametrize("damage", ["absent", "same-size"])
+def test_migration_retries_before_pruning_any_legacy_source(paths, fake_steam, log, monkeypatch, damage):
     from cond import modcache
-    from cond.errors import ModsError
 
     fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
     manager = _manager(paths, fake_steam, log)
@@ -174,8 +176,6 @@ def test_migration_retries_before_pruning_any_legacy_source(paths, fake_steam, l
     assert legacy is not None
     store = modcache.WorkshopStore(paths, log)
     # Emulate a pre-upgrade volume. The retained generation remains intact.
-    import shutil
-
     shutil.rmtree(store.root)
     original_write = modcache.write_text_atomic
 
@@ -191,17 +191,22 @@ def test_migration_retries_before_pruning_any_legacy_source(paths, fake_steam, l
     assert paths.modlist.read_text().splitlines() == legacy.modlist_lines()
     assert legacy.directory.is_dir()
     assert store.lookup(111) is not None and not store.migrated
+    source, item = store.lookup(111)
+    retained = source.directory / "111" / item.files[0].relative_path
+    if damage == "absent":
+        retained.unlink()
+    else:
+        retained.write_bytes(b"x" * item.files[0].size)
     monkeypatch.setattr(modcache, "write_text_atomic", original_write)
     manager.sync(empty)
     assert store.migrated and store.lookup(222) is not None
+    assert retained.is_file() and sha256_file(retained) == item.files[0].sha256
     assert paths.modlist.read_text() == ""
     assert manager.sync(full).files == legacy.files
     assert fake_steam.workshop_calls == [(111, 222)]
 
 
 def test_durable_item_corruption_fetches_only_that_item(paths, fake_steam, log):
-    from cond.modcache import WorkshopStore
-
     fake_steam.workshop_files = {111: ["a.pak"], 222: ["b.pak"]}
     manager = _manager(paths, fake_steam, log, _settings(keep_generations=1))
     selection = ModSelection(managed=True, ids=(111, 222))
@@ -221,8 +226,6 @@ def test_durable_item_corruption_fetches_only_that_item(paths, fake_steam, log):
 
 
 def test_prune_reports_superseded_versions_and_preserves_current(paths, fake_steam, log):
-    from cond.modcache import WorkshopStore
-
     manager = _manager(paths, fake_steam, log)
     selection = ModSelection(managed=True, ids=(111,))
     fake_steam.workshop_files = {111: ["v1.pak"]}
@@ -237,3 +240,183 @@ def test_prune_reports_superseded_versions_and_preserves_current(paths, fake_ste
     assert store.report()["cleanup_candidates"] == 0
     assert store.lookup(111)[1] == second.items()[111]
     assert first.directory.is_dir() and second.directory.is_dir()
+
+
+@pytest.mark.parametrize("damage", ["missing", "same-size"])
+def test_inactive_item_repairs_durable_copy_from_equivalent_generation(paths, fake_steam, log, damage):
+    manager = _manager(paths, fake_steam, log)
+    full = ModSelection(managed=True, ids=(111, 222))
+    fake_steam.workshop_files = {111: ["main.pak", "nested/bonus.pak"], 222: ["other.pak"]}
+    original = manager.sync(full)
+    store = WorkshopStore(paths, log)
+    cache, item = store.lookup(111)
+    # Keep both generations, with 111 deselected from the active one.
+    manager.sync(ModSelection(managed=True, ids=(222,)))
+    target = cache.directory / "111" / item.files[0].relative_path
+    if damage == "missing":
+        target.unlink()
+    else:
+        target.write_bytes(b"x" * item.files[0].size)
+    record_before = store._record(111).read_bytes()
+
+    restored = _manager(paths, fake_steam, log).sync(full)
+    assert restored.files == original.files
+    assert paths.modlist.read_text().splitlines() == original.modlist_lines()
+    assert fake_steam.workshop_calls == [(111, 222)]
+    assert all(sha256_file(cache.directory / "111" / entry.relative_path) == entry.sha256 for entry in item.files)
+    assert store._record(111).read_bytes() == record_before  # no new freshness/build provenance
+
+
+@pytest.mark.parametrize("pointer_present", [True, False])
+def test_damaged_new_current_is_not_replaced_with_a_different_rollback_version(
+    paths, fake_steam, log, pointer_present,
+):
+    manager = _manager(paths, fake_steam, log, _settings(keep_generations=1))
+    selected = ModSelection(managed=True, ids=(111,))
+    fake_steam.workshop_files = {111: ["old.pak"]}
+    older = manager.sync(selected)
+    # Retain a pinned rollback as an independent source of the old bytes.
+    write_lock(paths.modlocks_dir / "old.json", lock_from_generation(older))
+    fake_steam.workshop_files = {111: ["new.pak"]}
+    newer = manager.sync_with_plan(selected, force=True).generation
+    manager.sync(ModSelection(managed=True, ids=()))
+    store = WorkshopStore(paths, log)
+    cache, item = store.lookup(111)
+    (cache.directory / "111" / "new.pak").unlink()
+    if not pointer_present:
+        store._record(111).unlink()
+    shutil.rmtree(newer.directory)
+    assert older.directory.is_dir()
+    assert item == newer.items()[111]
+
+    restored = _manager(paths, fake_steam, log).sync(selected)
+    assert restored.files == newer.files
+    assert fake_steam.workshop_calls == [(111,), (111,), (111,)]
+    assert store.lookup(111)[1] == item
+
+
+def test_prune_preserves_cache_versions_for_active_and_pinned_generations(paths, fake_steam, log):
+    manager = _manager(paths, fake_steam, log)
+    selected = ModSelection(managed=True, ids=(111,))
+    fake_steam.workshop_files = {111: ["active.pak"]}
+    active = manager.sync(selected)
+    fake_steam.workshop_files = {111: ["pinned.pak"]}
+    pinned = manager.sync_with_plan(selected, force=True).generation
+    write_lock(paths.modlocks_dir / "pinned.json", lock_from_generation(pinned))
+    fake_steam.workshop_files = {111: ["current.pak"]}
+    # Keep the original generation on disk for the rollback.
+    keep_three = _manager(paths, fake_steam, log, _settings(keep_generations=3))
+    current = keep_three.sync_with_plan(selected, force=True).generation
+    rollback(paths, log, active.generation_id)
+    store = WorkshopStore(paths, log)
+    assert store.report()["cleanup_candidates"] == 0
+    assert store.report(prune=True)["removed"] == 0
+    assert store.lookup(111)[1] == current.items()[111]
+    for generation in (active, pinned, current):
+        item = generation.items()[111]
+        assert sha256_file(store._directory(item) / "111" / item.names[0]) == item.files[0].sha256
+
+
+def test_generation_prune_preserves_last_verified_source_when_cache_is_damaged(paths, fake_steam, log):
+    manager = _manager(paths, fake_steam, log, _settings(keep_generations=1))
+    fake_steam.workshop_files = {111: ["first.pak"], 222: ["second.pak"]}
+    first = manager.sync(ModSelection(managed=True, ids=(111,)))
+    store = WorkshopStore(paths, log)
+    cache, item = store.lookup(111)
+    (cache.directory / "111" / item.names[0]).unlink()
+
+    manager.sync(ModSelection(managed=True, ids=(222,)))
+    durable = cache.directory / "111" / item.names[0]
+    retained = first.directory / "111" / item.names[0]
+    assert any(pak.is_file() and sha256_file(pak) == item.files[0].sha256 for pak in (durable, retained))
+    restored = _manager(paths, fake_steam, log).sync(ModSelection(managed=True, ids=(111,)))
+    assert restored.files == first.files
+    assert fake_steam.workshop_calls == [(111,), (222,)]
+
+
+@pytest.mark.parametrize("damage", ["missing-pointer", "corrupt-pointer", "wrong-app", "symlink-pointer"])
+@pytest.mark.parametrize("keep_index", [False, True])
+def test_damaged_pointer_recovers_from_existing_object_and_generation(
+    paths, fake_steam, log, damage, keep_index,
+):
+    selected = ModSelection(managed=True, ids=(111,))
+    manager = _manager(paths, fake_steam, log)
+    first = manager.sync(selected)
+    manager.sync(ModSelection(managed=True, ids=()))
+    if not keep_index:
+        paths.mod_cache_index.unlink()
+    store = WorkshopStore(paths, log)
+    pointer = store._record(111)
+    old_record = pointer.read_text()
+    sentinel = paths.root / "keep.json"
+    sentinel.write_text(old_record)
+    if damage == "missing-pointer":
+        pointer.unlink()
+    elif damage == "corrupt-pointer":
+        pointer.write_text("{broken}")
+    elif damage == "wrong-app":
+        pointer.write_text(json.dumps({**json.loads(old_record), "app": 443030}))
+    else:
+        pointer.unlink()
+        pointer.symlink_to(sentinel)
+
+    restored = _manager(paths, fake_steam, log).sync(selected)
+    assert restored.files == first.files
+    assert fake_steam.workshop_calls == [(111,)]
+    assert store.lookup(111)[1] == first.items()[111]
+    assert not pointer.is_symlink()
+    assert sentinel.read_text() == old_record
+
+
+@pytest.mark.parametrize("failed_commit", ["pak", "record-fsync", "marker", "marker-fsync"])
+def test_first_unchanged_migration_is_retryable_at_commit_boundaries(
+    paths, fake_steam, log, monkeypatch, failed_commit,
+):
+    from cond import modcache
+
+    selected = ModSelection(managed=True, ids=(111,))
+    manager = _manager(paths, fake_steam, log)
+    fresh = manager.sync(selected)
+    store = WorkshopStore(paths, log)
+    shutil.rmtree(store.root)
+    # An old completion marker cannot hide a v1 migration gap.
+    store.root.mkdir(parents=True)
+    (store.root / ".migration-v1").write_text("complete\n")
+    original_list = paths.modlist.read_bytes()
+    write = modcache.write_text_atomic
+    sync = modcache._sync_directory
+    place = modcache._place_verified
+
+    def fail_marker(path, *args, **kwargs):
+        if path == store.migration_marker:
+            raise OSError("interrupted before migration marker")
+        return write(path, *args, **kwargs)
+
+    def fail_directory_sync(path):
+        if failed_commit == "record-fsync" and path == store._record(111).parent and store._record(111).exists():
+            raise OSError("interrupted after pointer rename")
+        if failed_commit == "marker-fsync" and path == store.root and store.migration_marker.exists():
+            raise OSError("interrupted after marker rename")
+        return sync(path)
+
+    def interrupt_after_copy(*args, **kwargs):
+        place(*args, **kwargs)
+        raise OSError("interrupted after PAK rename")
+
+    with monkeypatch.context() as patch:
+        if failed_commit == "marker":
+            patch.setattr(modcache, "write_text_atomic", fail_marker)
+        elif failed_commit.endswith("-fsync"):
+            patch.setattr(modcache, "_sync_directory", fail_directory_sync)
+        else:
+            patch.setattr(modcache, "_place_verified", interrupt_after_copy)
+        with pytest.raises(ModsError, match="cannot retain legacy Workshop content"):
+            manager.sync(selected)
+        assert paths.modlist.read_bytes() == original_list
+        assert fresh.directory.is_dir()
+        assert store.migrated == (failed_commit == "marker-fsync")
+
+    restored = _manager(paths, fake_steam, log).sync(selected)
+    assert restored.files == fresh.files
+    assert fake_steam.workshop_calls == [(111,)]
+    assert store.migrated and store.lookup(111)[1] == fresh.items()[111]

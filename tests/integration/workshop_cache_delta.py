@@ -28,13 +28,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src"))
 
+from cond import mods as mods_module  # noqa: E402
 from cond.envcfg import ModLockSettings, ModSelection, Settings  # noqa: E402
 from cond.errors import ConanError  # noqa: E402
 from cond.log import Logger  # noqa: E402
+from cond.modcache import WorkshopStore  # noqa: E402
 from cond.modlock import lock_from_generation  # noqa: E402
 from cond.mods import ModManager, read_active_generation  # noqa: E402
 from cond.paths import Paths  # noqa: E402
@@ -69,6 +72,7 @@ class Harness:
         self.paths.ensure()
         self.ledger = root / "ledger.jsonl"
         self.item_bytes = item_bytes
+        self.copies = 0
         self.env = {
             "CONAND_STEAMCMD_BIN": str(MOCK),
             "FAKE_STEAMCMD_STATE": str(root / "steam-state"),
@@ -103,6 +107,7 @@ class Harness:
 
     def reset_ledger(self) -> None:
         self.ledger.unlink(missing_ok=True)
+        self.copies = 0
 
     def measured(self) -> dict[str, Any]:
         """Invocations, requested items and bytes the mock actually wrote."""
@@ -114,6 +119,7 @@ class Harness:
             "items": items,
             "bytes_written": sum(int(line.get("bytes", 0)) for line in lines),
             "validate": any(line.get("validate") for line in lines),
+            "copies": self.copies,
         }
 
     # ---- "container" lifecycle -----------------------------------------
@@ -282,17 +288,25 @@ def run(harness: Harness) -> list[Evidence]:
     victim = BASE_IDS[7]
     harness.set_env(FAKE_WORKSHOP_CHANGED=str(victim))
     harness.reset_ledger()
-    updated = harness.manager().sync_with_plan(ModSelection(managed=True, ids=BASE_IDS), force=True)
+    updater = harness.manager()
+    planned = updater.stage(selection)
+    try:
+        updater.download_only((victim,), planned.staging)
+        prepared = updater.prepare(selection, planned.staging, reuse=planned, targets=(victim,))
+        updated = updater.sync_prepared(selection, prepared)
+    finally:
+        shutil.rmtree(planned.staging)
     update_measured = harness.measured()
     update_ok = (
-        update_measured["requests"] == len(BASE_IDS)
+        update_measured["items"] == [str(victim)]
         and updated.generation is not None
         and updated.generation.generation_id != generation
+        and updated.plan.changed == (victim,)
     )
     harness.clear_env("FAKE_WORKSHOP_CHANGED")
 
-    # Corrupt one byte in the live generation: the next start must refetch the
-    # item, not the pack, and must restore the recorded bytes.
+    # Corrupt one byte in the live generation. A verified independent copy
+    # repairs it without invoking SteamCMD.
     active = harness.active()
     assert active is not None
     target = active.directory / str(active.files[0].mod_id) / active.files[0].relative_path
@@ -305,10 +319,25 @@ def run(harness: Harness) -> list[Evidence]:
     corrupt_measured = harness.measured()
     corrupt_ok = (
         target.read_bytes() == original
-        and corrupt_measured["requests"] == 1
+        and corrupt_measured["requests"] == 0
         and repaired.generation is not None
         and repaired.generation.generation_id == active.generation_id
     )
+
+    # Damage the same file in every local copy. Exactly this item is now
+    # required from SteamCMD, and it must restore the same PAK identity.
+    mod_id = active.files[0].mod_id
+    item = active.items()[mod_id]
+    store = WorkshopStore(harness.paths, harness.logger())
+    relative = Path(str(mod_id)) / item.files[0].relative_path
+    for directory in (*harness.paths.gens_dir.iterdir(), store.object_for(item).directory):
+        pak = directory / relative
+        if pak.is_file():
+            pak.write_bytes(damaged)
+    harness.reset_ledger()
+    fetched = harness.manager().sync_with_plan(ModSelection(managed=True, ids=BASE_IDS))
+    fetch_measured = harness.measured()
+    fetched_ok = target.read_bytes() == original and fetch_measured["items"] == [str(mod_id)] and fetched.generation == active
 
     # Steam unreachable, verified local content, reuse policy: no transfer is
     # attempted at all, so the start succeeds.
@@ -337,9 +366,7 @@ def run(harness: Harness) -> list[Evidence]:
 
     # A pinned lockfile whose bytes do not match must refuse to activate.
     lock_settings: Settings = harness.settings(mod_lock=ModLockSettings(path=""))
-    import tempfile as _tempfile
-
-    lock_file = Path(_tempfile.mkdtemp()) / "pin.json"
+    lock_file = harness.root / "pin.json"
     live = harness.active()
     assert live is not None
     lock = lock_from_generation(live)
@@ -356,6 +383,7 @@ def run(harness: Harness) -> list[Evidence]:
     except ConanError as error:
         lock_rejected = True
         lock_error = error.message
+    lock_measured = harness.measured()
     harness.clear_env("FAKE_WORKSHOP_CHANGED")
     assert lock_settings is not None
 
@@ -366,20 +394,24 @@ def run(harness: Harness) -> list[Evidence]:
             if (
                 update_ok
                 and corrupt_ok
+                and fetched_ok
                 and offline_error is None
                 and offline is not None
                 and offline_measured["invocations"] == 0
                 and missing_failed_closed
                 and lock_rejected
+                and lock_measured["requests"] == len(BASE_IDS)
+                and lock_measured["validate"]
             )
             else "FAIL",
-            "a forced refresh moved upstream; one corrupted pak was repaired by "
-            "one item fetch; verified local content started with Steam offline; "
+            "a one-item upstream refresh activated only the changed bytes; one corrupted pak was repaired locally; "
+            "corrupting every copy required one item fetch; verified local content started with Steam offline; "
             "absent content with Steam offline failed closed; a mismatched pin "
             "refused to activate",
             {
                 "upstream_change": {"ok": update_ok, **update_measured},
-                "repair": {"ok": corrupt_ok, **corrupt_measured},
+                "local_repair": {"ok": corrupt_ok, **corrupt_measured},
+                "transfer_repair": {"ok": fetched_ok, **fetch_measured},
                 "offline_reuse": {
                     "ok": offline_error is None and offline_measured["invocations"] == 0,
                     **offline_measured,
@@ -388,7 +420,7 @@ def run(harness: Harness) -> list[Evidence]:
                     "ok": missing_failed_closed,
                     "error": missing_error,
                 },
-                "lock_mismatch": {"ok": lock_rejected, "error": lock_error},
+                "forced_lock_mismatch": {"ok": lock_rejected, "error": lock_error, **lock_measured},
             },
         )
     )
@@ -473,8 +505,15 @@ def main(argv: list[str] | None = None) -> int:
         root.mkdir(parents=True, exist_ok=True)
     harness = Harness(root.resolve(), item_bytes=options.item_bytes)
     started = time.monotonic()
+    copy_with_digest = mods_module._copy_with_digest
+
+    def count_copy(source: Path, target: Path) -> str:
+        harness.copies += 1
+        return copy_with_digest(source, target)
+
     try:
-        results = run(harness)
+        with patch.object(mods_module, "_copy_with_digest", count_copy):
+            results = run(harness)
     finally:
         elapsed = round(time.monotonic() - started, 3)
 

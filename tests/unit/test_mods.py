@@ -569,13 +569,11 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
         original = victim.read_bytes()
         flip_byte(victim)
         counted.update(hash=0, copy=0, write=0)
-        # One repaired pak and nothing else: every other file was proven during
-        # planning and is read from the retained generation, never re-copied.
-        # The extra three hashes are the aborted identity check that found the
-        # damage, the staging scan of the one downloaded pak and its target
-        # verification, plus the durable copy check. Work stays bounded per repair.
+        # Repair the modified PAK from the verified durable copy. The two
+        # extra hashes are that copy and the bad target check during placement.
         mods.sync_with_plan(selection)
-        assert counted == {"hash": count + 4, "copy": 1, "write": 1}, counted
+        assert counted == {"hash": count + 2, "copy": 1, "write": 1}, counted
+        assert fake_steam.workshop_calls == [ids]
         assert victim.read_bytes() == original
     finally:
         mods_module._hash_stable = real_hash
