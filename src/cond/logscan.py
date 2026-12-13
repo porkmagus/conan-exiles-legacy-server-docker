@@ -26,6 +26,8 @@ _LOG_PREFIX_RE = re.compile(
 _MISSING_PACKAGE_RE = re.compile(r"^(?:Couldn't|Could not|Failed to) find file for package\b\s*")
 _MOD_PATH_RE = re.compile(r"/Game/(ModsShared|Mods)/([A-Za-z0-9_.-]{1,64})/")
 _DEPENDENCY_RE = re.compile(r"^(Missing dependency|Dependent package|Dependent linker)\b[:\s]*", re.IGNORECASE)
+_DUMP_RE = re.compile(r"^\*+DumpDependencies\b", re.IGNORECASE)
+_DUMP_ENTRY_RE = re.compile(r"^(?:(?:Export\s+\d+|Dep\s+\S+\s+(?:Import|Export)\s+\d+)\b|Missing Dependency,)", re.IGNORECASE)
 _DEPENDENT_LIST_RE = re.compile(r"^Found (\d{1,7}) dependent packages?\b", re.IGNORECASE)
 _CRITICAL_RE = re.compile(r"^(?:===\s*)?Critical error\b", re.IGNORECASE)
 _FATAL_HEADER_RE = re.compile(r"^(?:Fatal error|LowLevelFatalError)\b:?\s*|^Fatal:\s*", re.IGNORECASE)
@@ -52,6 +54,8 @@ _MAX_THREADS = 20
 _SAMPLE_LIMIT = 3
 MAX_LINE = 400
 MAX_CHAIN = 4
+_MAX_FATAL_LOOKBEHIND = 24
+_MAX_DEPENDENCY_LINE = 1024
 
 
 def _sample(text: str, limit: int = MAX_LINE) -> str:
@@ -121,10 +125,12 @@ class _FatalBlock:
     message: str = ""
     source: str = ""
     thread: str = ""
+    thread_conflict: bool = False
     chain: list[str] = field(default_factory=list)
 
     def signature(self) -> FatalSignature:
-        return FatalSignature(self.message or self.banner, self.source, self.thread, self.chain)
+        return FatalSignature(self.message or self.banner, self.source,
+                              "" if self.thread_conflict else self.thread, self.chain)
 
     def add_message(self, text: str) -> None:
         source = _SOURCE_RE.search(text)
@@ -182,6 +188,20 @@ class GameLogClassifier:
         assert prefix is not None
         body = line[prefix.end():].strip()
         category = prefix["category"]
+        if category in ("LogInit", "LogExit", "LogLoad") and self._block is None:
+            self._pending_chain.clear()
+        if _DUMP_RE.match(body):
+            if self._block and self._block.has_header:
+                self._finalise_block()
+            self._pending_chain.clear()
+            self._pending_chain_at = self.lines
+            return
+        if _DUMP_ENTRY_RE.match(body):
+            if self._block is not None:
+                self._add_dependency(self._block.chain, body)
+            elif self.lines - self._pending_chain_at <= _MAX_FATAL_LOOKBEHIND:
+                self._add_dependency(self._pending_chain, body)
+            return
         header = _FATAL_HEADER_RE.match(body)
         detail = _FATAL_DETAIL_RE.match(body)
         if _CRITICAL_RE.match(body):
@@ -207,7 +227,10 @@ class GameLogClassifier:
         crash_thread = _CRASH_THREAD_RE.match(body)
         if crash_thread:
             block = self._block or self._start_fatal(body)
-            block.thread = _sample(crash_thread["before"] or crash_thread["after"] or crash_thread["bare"], 64)
+            name = _sample(crash_thread["before"] or crash_thread["after"] or crash_thread["bare"], 64)
+            if block.thread and block.thread != name:
+                block.thread_conflict = True
+            block.thread = name
             return
         missing = _MISSING_PACKAGE_RE.match(body)
         crash_output = category in _CRASH_CATEGORIES and prefix["level"] == "Error"
@@ -227,7 +250,16 @@ class GameLogClassifier:
         self._finalise_block()
         self._clear_missing()
         self._block = _FatalBlock(_sample(banner.rstrip(": "), 300), self.wall())
+        if self.lines - self._pending_chain_at <= _MAX_FATAL_LOOKBEHIND:
+            self._block.chain.extend(self._pending_chain)
+        self._pending_chain.clear()
         return self._block
+
+    @staticmethod
+    def _add_dependency(chain: list[str], body: str) -> None:
+        sample = " ".join(body[:_MAX_DEPENDENCY_LINE].split())
+        if len(chain) < MAX_CHAIN and sample not in chain:
+            chain.append(sample)
 
     def _continue_fatal(self, body: str, category: str | None, crash_output: bool) -> bool:
         block = self._block
@@ -240,10 +272,7 @@ class GameLogClassifier:
                 block.thread = _sample(thread["name"], 64)
             return True
         if _DEPENDENCY_RE.match(body):
-            if len(block.chain) < MAX_CHAIN:
-                sample = _sample(body)
-                if sample not in block.chain:
-                    block.chain.append(sample)
+            self._add_dependency(block.chain, body)
             return True
         if _SUPERSTRUCT_RE.match(body):
             block.message = _sample(body, 300)
@@ -441,6 +470,8 @@ class GameLogClassifier:
             self.last_fatal_at: float | None = None
             self.thread_crashes: dict[str, int] = {}
             self.lines = 0
+            self._pending_chain: list[str] = []
+            self._pending_chain_at = -_MAX_FATAL_LOOKBEHIND - 1
             self._block: _FatalBlock | None = None
             self._clear_missing()
             self._last_report_at = 0.0

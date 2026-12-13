@@ -17,7 +17,7 @@ from cond.envcfg import ModSelection
 from cond.errors import A2SError
 from cond.fsutil import StreamResult
 
-INCIDENT_LOG = Path(__file__).parent / "fixtures" / "ue4-asyncloading-usesrgb.log"
+INCIDENT_LOG = Path(__file__).parent / "fixtures" / "ue4-hamcult-replay.log"
 
 
 def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds(
@@ -25,10 +25,15 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
 ):
     create_install(paths)
     wine = install_fake_game(tmp_path, monkeypatch, paths.saved_dir / "game.db")
-    replay = tmp_path / "incident-wine"
-    replay.write_text(f'#!/bin/sh\ncat "{INCIDENT_LOG}"\nexit 3\n', encoding="utf-8")
-    replay.chmod(0o755)
-    monkeypatch.setenv("CONAND_WINE_BIN", str(replay))
+    replays = []
+    for index, section in enumerate(INCIDENT_LOG.read_text().split("--- attempt 2 ---\n"), start=1):
+        excerpt = tmp_path / f"incident-{index}.log"
+        excerpt.write_text(section, encoding="utf-8")
+        replay = tmp_path / f"incident-wine-{index}"
+        replay.write_text(f'#!/bin/sh\ncat "{excerpt}"\nexit 3\n', encoding="utf-8")
+        replay.chmod(0o755)
+        replays.append(replay)
+    monkeypatch.setenv("CONAND_WINE_BIN", str(replays[0]))
 
     mono = 100.0
     launches = 0
@@ -66,7 +71,7 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
         mono += seconds
 
     def query(*_args, **_kwargs):
-        if launches == 1:
+        if launches < 3:
             raise A2SError("no reply")
         return SimpleNamespace(players=0, max_players=20, map_name="ConanSandbox", name="Legacy Test")
 
@@ -79,15 +84,18 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
         timing=Timing(now_delay=lambda: mono, sleep=sleep, wall=lambda: 1_700_000_000 + mono),
         querier=query,
     )
+    daemon.mod_manager.sync(ModSelection(managed=True, ids=settings.mods.ids[:44], source="manual"))
+    for item_id in settings.mods.ids[-5:]:
+        fake_steam.workshop_files[item_id] = ["First.pak", "Second.pak"]
     launch = daemon._launch
 
     def launch_replay_then_game():
         nonlocal launches, mono
         launch()
         launches += 1
-        if launches == 1:
+        if launches <= 2:
             mono += 74
-            monkeypatch.setenv("CONAND_WINE_BIN", str(wine))
+            monkeypatch.setenv("CONAND_WINE_BIN", str(replays[1] if launches == 1 else wine))
 
     monkeypatch.setattr(daemon, "_launch", launch_replay_then_game)
     monkeypatch.setattr(daemon, "_install_signal_handlers", lambda: None)
@@ -96,8 +104,13 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
         assert daemon.serve() == 0
     finally:
         drain_requested.set()
-    (report_file,) = (paths.state_dir / "crash-reports").glob("*.json")
-    report = json.loads(report_file.read_text(encoding="utf-8"))
+    reports = [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted((paths.state_dir / "crash-reports").glob("*.json"))
+    ]
+    assert launches == 3 and len(reports) == 2
+    assert [report["startup"]["launch_attempt"] for report in reports] == [1, 2]
+    report = reports[0]
     assert report["exit_code"] == 3
     assert report["game_pid_state"] == "exited"
     assert report["stdout_complete"] is True
@@ -112,28 +125,44 @@ def test_native_incident_report_keeps_the_failed_attempt_when_the_retry_succeeds
     assert {key: failed[key] for key in ("requested", "items_total", "items_done", "resolved", "failed")} == {
         "requested": 49, "items_total": 49, "items_done": 49, "resolved": 49, "failed": 0,
     }
-    game_log = report["game_log"]
-    assert game_log["missing_package_events"] == 117
-    assert game_log["fatal_events"] == 1
-    (fatal,) = game_log["fatal_signatures"]
-    assert fatal["message"] == "Could not find SuperStruct UseSRGB to create UseSRGB"
-    assert fatal["source"] == "AsyncLoading.cpp:3485"
-    assert fatal["thread"] == "FAsyncLoadingThread"
-    assert any("EA_W_ColorPicker_Abstract" in entry for entry in fatal["dependency_chain"])
-    assert any("Could not find SuperStruct UseSRGB" in line for line in report["last_lines"])
-    assert report["last_lines"][-1].endswith("Log file closed, 3456 bytes written")
+    for index, report in enumerate(reports):
+        startup = report["startup"]
+        assert (startup["stage_index"], startup["stage_total"]) == (5, 6)
+        assert {key: startup[key] for key in (
+            "requested", "resolved", "cached", "downloaded", "failed", "transfer_total",
+            "transfer_done", "transfer_state", "activated_paks",
+        )} == {
+            "requested": 49, "resolved": 49, "cached": 44, "downloaded": 5, "failed": 0,
+            "transfer_total": 5, "transfer_done": 5, "transfer_state": "complete", "activated_paks": 54,
+        }
+        assert startup["batch"] is None
+        game_log = report["game_log"]
+        assert game_log["missing_package_events"] == (1 if index == 0 else 0)
+        assert game_log["fatal_events"] == 1
+        (fatal,) = game_log["fatal_signatures"]
+        assert fatal["message"] == "Could not find SuperStruct UseSRGB to create UseSRGB"
+        assert fatal["source"] == "AsyncLoading.cpp:3485"
+        assert fatal["thread"] == "FAsyncLoadingThread"
+        assert any("EA_W_ColorPicker_Abstract" in entry for entry in fatal["dependency_chain"])
+        assert any("Tot_W_PlaceableEditorV2ColorPicker_Window" in entry for entry in fatal["dependency_chain"])
+        assert any("Could not find SuperStruct UseSRGB" in line for line in report["last_lines"])
+    assert reports[0]["last_lines"][-1].endswith("Log file closed, 3456 bytes written")
+    assert reports[1]["last_lines"][-1].endswith("Crash in runnable thread FAsyncLoadingThread")
+    assert fake_steam.workshop_calls == [settings.mods.ids[:44], settings.mods.ids[-5:]]
 
     retry = waiting["startup"]
     assert retry["ready"] is False and retry["error"] == failed["error"]
     assert retry["retry_at"] == waiting["brake"]["next_attempt_after"]
-    assert retry["retry_at"] > report["at"]
+    assert retry["retry_at"] > reports[0]["at"]
     assert "next_retry_in=" in read_log(log)
     recovered = ready["startup"]
     assert recovered["ready"] is True and recovered["finished"] is True
-    assert (recovered["stage_index"], recovered["stage_total"]) == (2, 2)
-    assert recovered["started_at"] == retry["retry_at"]
+    assert (recovered["stage_index"], recovered["stage_total"]) == (6, 6)
+    assert recovered["launch_attempt"] == 3
+    assert recovered["started_at"] == failed["started_at"]
+    assert recovered["elapsed"] > recovered["attempt_elapsed"]
     assert recovered["error"] is None and recovered["retry_at"] is None
-    assert recovered["items_total"] is None and recovered["batch"] is None
+    assert recovered["items_total"] == 49 and recovered["batch"] is None
     assert ready["brake"]["next_attempt_after"] is None
     assert ready["game_log"]["fatal_events"] is None
     stopped = json.loads(paths.state_file.read_text(encoding="utf-8"))

@@ -1916,6 +1916,7 @@ class Daemon:
             reused=result.reused,
             failed=failed,
             generation=result.generation.generation_id,
+            paks=len(result.generation.files),
         )
         self.progress.stage(
             "Mod generation",
@@ -2042,12 +2043,14 @@ class Daemon:
         if self.child is not None and self.child.alive():
             self.log.warn("refusing to launch a second game process")
             return
-        if self.progress.finished or not self.progress.stage_total:
-            self.progress.begin(LAUNCH_STAGES)
         self.backoff_until = 0.0
-        self.progress.stage("Wine / UE4", "preparing display", index=self.progress.stage_total - 1)
+        self.progress.launch(launch_stages=LAUNCH_STAGES)
         self.game_log = GameLogClassifier(self.log)
-        self._enter(State.STARTING, "launching game server", brake=self._brake_snapshot(), game_log=None)
+        self._enter(
+            State.STARTING, "launching game server", brake=self._brake_snapshot(), game_log=None,
+            health_ok=False, query_reachable=None, query_identity_matches=None,
+            players=None, max_players=None, server_name=None,
+        )
         self._ensure_display()
         self.paths.wine.mkdir(parents=True, exist_ok=True)
         self.paths.exe.parent.mkdir(parents=True, exist_ok=True)
@@ -2243,6 +2246,10 @@ class Daemon:
         self._enter(State.STOPPING, "shutdown requested")
 
     def _reap_orphans(self) -> None:
+        # With Compose init enabled, the container's init owns adopted
+        # grandchildren. A wildcard wait here would steal worker exit status.
+        if os.getpid() != 1:
+            return
         while True:
             try:
                 pid, _status = os.waitpid(-1, os.WNOHANG)
@@ -2344,8 +2351,6 @@ class Daemon:
             self.progress.tick()
             self.timing.sleep(1.0)
         self.backoff_until = 0.0
-        if self.progress.retry_at is not None:
-            self.progress.stop()
         self._publish_brake()
         if self.child is not None and self.child is not crashed_child:
             # An operator reset already relaunched the server during the wait.
@@ -2394,10 +2399,12 @@ class Daemon:
             return "no-report"
         at = self.timing.wall()
         uptime = self.timing.now_delay() - self.started_at if self.started_at else None
-        name = f"crash-{int(at)}-{exit_code}.json"
+        name = f"crash-{int(at * 1000):013d}-{game_pid or 0}-{exit_code}.json"
         child = self.child
         drain_output = getattr(child, "drain_output", None)
         stdout_complete = drain_output() if drain_output is not None else None
+        if stdout_complete:
+            self.game_log.flush()
         recent = list(child.recent.copy()) if child is not None else []
         report = {
             "schema": 1,

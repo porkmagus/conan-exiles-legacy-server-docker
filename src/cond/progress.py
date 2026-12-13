@@ -129,6 +129,8 @@ class StartupProgress:
     ready: bool = False
     error: str | None = None
     retry_at: float | None = None
+    launch_attempt: int = 0
+    _attempt_started: float | None = None
     # ---- last observed activity ----------------------------------------
     last_activity: str = ""
     last_activity_mono: float = 0.0
@@ -140,6 +142,10 @@ class StartupProgress:
     requested: int | None = None
     local_verified: int | None = None
     transfer_needed: int | None = None
+    transfer_total: int | None = None
+    transfer_done: int | None = None
+    transfer_state: str | None = None
+    activated_paks: int | None = None
     freshness: str | None = None
     active_generation: str | None = None
     resolved: int | None = None
@@ -204,8 +210,24 @@ class StartupProgress:
         self._finished_mono = None
         self._owner = threading.get_ident()
         self._heartbeats = 0
+        self.launch_attempt = 0
+        self._attempt_started = None
         self.expect_items(None)
         self._clear_transfer()
+
+    def launch(self, *, launch_stages: int) -> None:
+        """Enter the launch phase, retaining overall time through startup backoff."""
+        if self.finished and self.retry_at is not None and self.stage_name == "Wine / UE4":
+            self.finished = False
+            self._finished_mono = None
+            self.error = None
+            self.retry_at = None
+        elif self.finished or not self.stage_total:
+            self.begin(launch_stages)
+        self.launch_attempt += 1
+        self._attempt_started = self.clock()
+        self.stage("Wine / UE4", f"launch attempt {self.launch_attempt} | preparing display",
+                   index=self.stage_total - 1)
 
     def stage(
         self, name: str, detail: str = "", *, index: int | None = None, ready: bool = False
@@ -221,6 +243,8 @@ class StartupProgress:
             self.stage_index = index
         elif ready or self.stage_name != name or not self.stage_index:
             self.stage_index += 1
+        if self.stage_total:
+            self.stage_index = max(1, min(self.stage_index, self.stage_total))
         self.stage_name = name
         self.stage_started_mono = self.clock()
         self.last_activity = ""
@@ -263,6 +287,10 @@ class StartupProgress:
         self.requested = requested
         self.local_verified = None
         self.transfer_needed = None
+        self.transfer_total = None
+        self.transfer_done = None
+        self.transfer_state = None
+        self.activated_paks = None
         self.freshness = None
         self.active_generation = None
         self._transfer_ids = set(self.item_order)
@@ -290,6 +318,10 @@ class StartupProgress:
         self.local_verified = local_verified
         self.items_done = local_verified
         self.transfer_needed = transfer_needed
+        if transfer_needed is not None:
+            self.transfer_total = transfer_needed
+            self.transfer_done = 0
+            self.transfer_state = "pending" if transfer_needed else "idle"
         self.freshness = freshness
         parts = [f"{requested} requested", f"{local_verified} locally verified"]
         if transfer_needed is None:
@@ -324,6 +356,7 @@ class StartupProgress:
         reused: int,
         failed: int,
         generation: str | None = None,
+        paks: int | None = None,
         detail: str = "",
     ) -> None:
         """Final grouped line for the Workshop stage.
@@ -351,6 +384,16 @@ class StartupProgress:
         self.downloaded = newly_fetched
         self.failed = failed
         self.active_generation = generation
+        self.activated_paks = paks
+        if self.local_verified is None:
+            self.local_verified = reused
+        if self.transfer_needed is None:
+            self.transfer_needed = newly_fetched + failed
+        self.transfer_total = self.transfer_needed
+        self.transfer_done = newly_fetched
+        self.transfer_state = "complete" if self.transfer_total else "idle"
+        self.last_activity = ""
+        self.last_activity_mono = 0.0
         self._clear_transfer()
         self.note("WORKSHOP", " | ".join(parts))
 
@@ -383,6 +426,10 @@ class StartupProgress:
         self.ready = ready
         self.finished = True
         self.retry_at = None
+        if self.transfer_state in ("pending", "running"):
+            self.transfer_state = "interrupted"
+        self.last_activity = ""
+        self.last_activity_mono = 0.0
         self._clear_transfer()
 
     def _clear_transfer(self) -> None:
@@ -407,6 +454,9 @@ class StartupProgress:
         if self.local_verified is None:
             self.expect_items(len(ids), requested=len(ids), order=list(ids))
         self._transfer_ids = set(ids)
+        self.transfer_total = len(ids)
+        self.transfer_done = 0
+        self.transfer_state = "running"
         self.steam(SteamEvent("batch", detail=f"batch running | {len(ids)} item(s) requested"))
 
     def steam(self, event: SteamEvent) -> None:
@@ -462,6 +512,8 @@ class StartupProgress:
                 self.items_done += 1
             if event.kind == "item-done":
                 self.downloaded += 1
+                if self.transfer_total is not None:
+                    self.transfer_done = self.downloaded
                 if previous == "item-error":
                     self.failed -= 1
                 detail = "downloaded"
@@ -508,8 +560,12 @@ class StartupProgress:
             f"elapsed={format_duration(self.elapsed)}",
             f"stage_elapsed={format_duration(self.stage_elapsed)}",
         ]
+        if self.launch_attempt:
+            parts.append(f"launch_attempt={self.launch_attempt}")
         if self.items_total is not None:
             parts.append(f"items={self.items_done}/{self.items_total}")
+        if self.transfer_state == "running":
+            parts.append(f"transfers={self.transfer_done}/{self.transfer_total}")
         if self.last_activity:
             parts.append(f"last_activity={sanitize(self.last_activity, 80)!r}")
         else:
@@ -529,6 +585,7 @@ class StartupProgress:
     # ------------------------------------------------------------------
     def snapshot(self) -> dict[str, Any]:
         """Additive state block. Every unknown field is ``None``, never zero."""
+        now = self.clock() if self._finished_mono is None else self._finished_mono
         return {
             "stage": self.stage_name or None,
             "stage_index": self.stage_index or None,
@@ -539,10 +596,16 @@ class StartupProgress:
                 if self.stage_name else None
             ),
             "elapsed": round(self.elapsed, 1),
+            "launch_attempt": self.launch_attempt or None,
+            "attempt_elapsed": round(now - self._attempt_started, 1) if self._attempt_started is not None else None,
             "phase_elapsed": round(self.stage_elapsed, 1) if self.stage_name else None,
             "requested": self.requested,
             "local_verified": self.local_verified,
             "transfer_needed": self.transfer_needed,
+            "transfer_total": self.transfer_total,
+            "transfer_done": self.transfer_done,
+            "transfer_state": self.transfer_state,
+            "activated_paks": self.activated_paks,
             "freshness": self.freshness,
             "active_generation": self.active_generation,
             "resolved": self.resolved,
