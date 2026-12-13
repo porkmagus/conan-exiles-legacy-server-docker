@@ -22,10 +22,10 @@ from typing import Any
 from .backup import BackupManager
 from .envcfg import Settings
 from .errors import BackupError, ConanError, VerificationError
-from .fsutil import free_gb
+from .fsutil import free_gb, sha256_file
 from .ini import write_text_atomic
 from .log import Logger
-from .mods import read_active_generation, sha256_file
+from .mods import read_active_generation
 from .paths import Paths
 from .worldapply import offline
 

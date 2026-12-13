@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Check that the canonical Compose file really is the whole contract.
+"""Check the canonical Compose file and configuration reference together.
 
 The deployment promise is "one paste-ready file, no mandatory .env". That is
-only true while the file lists every public setting. This gate makes the promise
-mechanical instead of aspirational:
+requires working defaults and one place to look up advanced settings:
 
 1. every variable the runtime reads (``src/cond/envcfg.py``) appears in
-   ``docker-compose.yml`` — active or commented;
+   ``docs/configuration.md``;
 2. presence-sensitive variables (a mod list, a collection, a lockfile, gameplay
    and INI overrides, secrets with ``_FILE`` alternatives, RCON, metrics) are
-   **commented**, so an absent variable never becomes an explicit empty one;
+   absent from the active map, so missing variables never become explicit empty ones;
 3. ``ADMIN_PASSWORD`` is a required interpolation, so a stack cannot boot with a
    default password;
 4. the file has no ``env_file`` entry, so no ``.env`` is mandatory;
@@ -26,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPOSE = ROOT / "docker-compose.yml"
+REFERENCE = ROOT / "docs" / "configuration.md"
 ENVCFG = ROOT / "src" / "cond" / "envcfg.py"
 ENTRYPOINT = ROOT / "src" / "entrypoint.sh"
 
@@ -133,12 +133,11 @@ def check(errors: list[str]) -> None:
     active, commented, lines = document()
     documented = active | commented
 
-    missing = sorted(runtime_variables() - documented)
+    reference_keys = set(re.findall(r"`([A-Z][A-Z0-9_]*)`", REFERENCE.read_text(encoding="utf-8")))
+    missing = sorted(runtime_variables() - reference_keys)
     if missing:
         errors.append(
-            "docker-compose.yml does not document: "
-            + ", ".join(missing)
-            + " (add each as an active default or a commented example)"
+            "docs/configuration.md does not document: " + ", ".join(missing)
         )
 
     leaked = sorted(PRESENCE_SENSITIVE & active)

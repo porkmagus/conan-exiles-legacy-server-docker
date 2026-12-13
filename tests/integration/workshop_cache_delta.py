@@ -72,7 +72,7 @@ class Harness:
         self.paths.ensure()
         self.ledger = root / "ledger.jsonl"
         self.item_bytes = item_bytes
-        self.copies = 0
+        self.reset_ledger()
         self.env = {
             "CONAND_STEAMCMD_BIN": str(MOCK),
             "FAKE_STEAMCMD_STATE": str(root / "steam-state"),
@@ -108,6 +108,9 @@ class Harness:
     def reset_ledger(self) -> None:
         self.ledger.unlink(missing_ok=True)
         self.copies = 0
+        self.copy_bytes = 0
+        self.hash_bytes = 0
+        self.generation_scans = 0
 
     def measured(self) -> dict[str, Any]:
         """Invocations, requested items and bytes the mock actually wrote."""
@@ -120,6 +123,9 @@ class Harness:
             "bytes_written": sum(int(line.get("bytes", 0)) for line in lines),
             "validate": any(line.get("validate") for line in lines),
             "copies": self.copies,
+            "copy_bytes": self.copy_bytes,
+            "hash_bytes": self.hash_bytes,
+            "generation_scans": self.generation_scans,
         }
 
     # ---- "container" lifecycle -----------------------------------------
@@ -146,11 +152,14 @@ class Harness:
 
     def prune_state(self) -> dict[str, Any]:
         """Volume footprint of the mod subsystem, without leaving the root."""
-        total = 0
+        total = allocated = 0
         for path in self.paths.state_dir.rglob("*"):
             if path.is_file() and not path.is_symlink():
-                total += path.stat().st_size
-        return {"state_dir_bytes": total, "generations": len(list(self.paths.gens_dir.iterdir()))}
+                info = path.stat()
+                total += info.st_size
+                allocated += info.st_blocks * 512
+        return {"state_dir_bytes": total, "state_dir_allocated_bytes": allocated,
+                "generations": len(list(self.paths.gens_dir.iterdir()))}
 
 
 # ---------------------------------------------------------------------------
@@ -510,13 +519,32 @@ def main(argv: list[str] | None = None) -> int:
     harness = Harness(root.resolve(), item_bytes=options.item_bytes)
     started = time.monotonic()
     copy_with_digest = mods_module._copy_with_digest
+    hash_stable = mods_module._hash_stable
+    local_sources = mods_module._local_sources
 
     def count_copy(source: Path, target: Path) -> str:
+        digest = copy_with_digest(source, target)
+        size = target.stat().st_size
         harness.copies += 1
-        return copy_with_digest(source, target)
+        harness.copy_bytes += size
+        harness.hash_bytes += size
+        return digest
+
+    def count_hash(path: Path) -> tuple[str, int]:
+        digest, size = hash_stable(path)
+        harness.hash_bytes += size
+        return digest, size
+
+    def count_generation_scan(*args):
+        harness.generation_scans += 1
+        return local_sources(*args)
 
     try:
-        with patch.object(mods_module, "_copy_with_digest", count_copy):
+        with (
+            patch.object(mods_module, "_copy_with_digest", count_copy),
+            patch.object(mods_module, "_hash_stable", count_hash),
+            patch.object(mods_module, "_local_sources", count_generation_scan),
+        ):
             results = run(harness)
     finally:
         elapsed = round(time.monotonic() - started, 3)

@@ -182,21 +182,21 @@ is persisted and comes back with the new container.
 
 ### Startup looks stuck at `downloading mods` with no progress
 
-It may not be stuck. The runtime prints a heartbeat every ~12 seconds while it is
-silent, so the log always tells you whether anything is happening:
+During startup, the runtime emits a heartbeat after a quiet interval. Read
+selection size and transfer progress separately.
 
 ```text
 [STARTUP 3/6] Workshop | 49 requested | 48 with local content | 1 require transfer
-[STEAM] batch running | 49 item(s) requested
-[HEARTBEAT] stage=Workshop | elapsed=04:12 | stage_elapsed=04:10 | items=48/49 | last_activity='steam: downloaded 41.2MiB'
+[STEAM] batch running | 1 item(s) requested
+[HEARTBEAT] stage=Workshop | elapsed=04:12 | stage_elapsed=04:10 | selected=49 | transfers=0/1 | last_activity='steam: downloaded 41.2MiB'
 ```
 
-How to read it:
-
-* `items=48/49` with a rising `elapsed` is progress, not a hang: SteamCMD is
-  transferring the one item that needed it.
-* No `[HEARTBEAT]` line for minutes at all means the runtime itself is not
-  scheduling ticks — collect `conand diagnostics export`.
+* `selected=49` gives the size of the requested set. `transfers=0/1` means one
+  item needs a transfer and none have finished yet. Recent Steam activity
+  describes what is happening inside that batch.
+* A heartbeat reports elapsed time. If the stage and last activity stay the
+  same, use `conand status` to check the active operation, then collect a
+  report with `conand diagnostics export` if needed.
 * `[STEAM] batch running` without item attribution is expected for the first
   moments of a batch: SteamCMD does not say which item it is working on until
   that item starts. The runtime says so rather than inventing a name.

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -15,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ConanError, RestoreError
-from .fsutil import file_lock, fsync_directory
+from .fsutil import file_lock, fsync_directory, sha256_file
 from .ini import write_text_atomic
 from .paths import Paths
 
@@ -66,11 +65,6 @@ def offline(
 def _write_json(path: Path, data: dict) -> None:
     write_text_atomic(path, json.dumps(data, separators=(",", ":")) + "\n", mode=0o600)
     fsync_directory(path.parent)
-
-
-def _digest(path: Path) -> str:
-    with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _confined(root: Path, relative: str) -> Path:
@@ -160,7 +154,7 @@ def apply(
                 original = work / str(index)
                 copy_to(destination, original)
                 _flush_file(original, 0o600)
-                entry["before"] = _digest(original)
+                entry["before"] = sha256_file(original)
             if stage is not None:
                 _make_parents(destination.parent)
                 temporary = _staged(destination, token, index)
@@ -168,7 +162,7 @@ def apply(
                 temporary.touch(mode=0o600, exist_ok=False)
                 stage(temporary)
                 _flush_file(temporary, 0o640)
-                entry["after"] = _digest(temporary)
+                entry["after"] = sha256_file(temporary)
                 fsync_directory(destination.parent)
         fsync_directory(work)
         data["phase"] = "applying"
@@ -184,7 +178,7 @@ def apply(
         for entry in entries:
             destination = _confined(root, entry["path"])
             if entry["replace"]:
-                if _digest(destination) != entry["after"]:
+                if sha256_file(destination) != entry["after"]:
                     raise RestoreError(f"installed file failed verification: {destination.name}")
             elif _present(destination):
                 raise RestoreError(f"obsolete file still exists: {destination.name}")
@@ -255,7 +249,7 @@ def recover_locked(paths: Paths) -> str:
     if phase == "committed":
         for entry, destination in zip(entries, destinations, strict=True):
             if entry["replace"]:
-                if _mode(destination) is None or _digest(destination) != entry["after"]:
+                if _mode(destination) is None or sha256_file(destination) != entry["after"]:
                     raise RestoreError("committed file changed before recovery could finalize", hint=RECOVERY_HINT)
             elif _present(destination):
                 raise RestoreError("a removed file reappeared before recovery could finalize", hint=RECOVERY_HINT)
@@ -266,7 +260,7 @@ def recover_locked(paths: Paths) -> str:
             if entry["mode"] is None:
                 continue
             original = work / str(index)
-            if _mode(original) is None or _digest(original) != entry["before"]:
+            if _mode(original) is None or sha256_file(original) != entry["before"]:
                 raise RestoreError(f"world undo copy {index} failed verification", hint=RECOVERY_HINT)
     for index, destination in enumerate(destinations):
         _remove(_staged(destination, token, index))
@@ -276,7 +270,7 @@ def recover_locked(paths: Paths) -> str:
             if mode is None:
                 _remove(destination)
                 continue
-            if _mode(destination) == mode and _digest(destination) == entry["before"]:
+            if _mode(destination) == mode and sha256_file(destination) == entry["before"]:
                 continue
             temporary = _staged(destination, token, index)
             copy_to(work / str(index), temporary)

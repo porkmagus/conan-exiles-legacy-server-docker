@@ -36,6 +36,7 @@ from typing import Any
 from . import __version__
 from .envcfg import RemoteSettings
 from .errors import RemoteError
+from .fsutil import sha256_file as sha256_file
 from .log import Logger
 
 MANIFEST_NAME = "manifest.json"
@@ -213,14 +214,6 @@ def archive_check(manifest: RemoteManifest, remote: RemoteObject | None) -> tupl
 
 def _matches(remote: RemoteObject, sha256: str | None, size: int | None) -> bool:
     return sha256 is not None and remote.sha256 == sha256 and remote.size == size
-
-
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 class S3Store:

@@ -117,10 +117,22 @@ def _read_only_paths() -> Paths:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="conand",
-        description="Conan Exiles Legacy container runtime",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Conan Exiles Legacy container runtime\n\n"
+            "Everyday operations\n"
+            "  status, doctor           Check readiness or diagnose a failure\n"
+            "  mods status, mods cache  Inspect the active set or cache storage\n"
+            "  backup, backups list     Create a backup or find an archive\n"
+            "  restore ARCHIVE          Preview an offline restore\n\n"
+            "After fixing the cause of a failure\n"
+            "  restore --recover --yes  Resolve an interrupted restore or import\n"
+            "  crash-brake reset        Resume a paused supervisor\n\n"
+            "Run conand COMMAND --help for options."
+        ),
     )
     parser.add_argument("--version", action="version", version=f"conand {__version__}")
-    sub = parser.add_subparsers(dest="command", required=True)
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND", title="all commands", required=True)
 
     sub.add_parser("serve", help="run the container lifecycle (default PID 1 command)")
 
@@ -158,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     profile_apply.add_argument("--yes", action="store_true", help="actually write the INI files")
     profile_apply.add_argument("--json", action="store_true")
 
-    mods = sub.add_parser("mods", help="apply the managed Workshop selection, then exit")
+    mods = sub.add_parser("mods", help="inspect or apply the managed Workshop selection")
     mods_sub = mods.add_subparsers(dest="mods_command")
     mods_apply = mods_sub.add_parser(
         "apply", help="download and activate MOD_IDS or MOD_COLLECTION_ID"
@@ -507,10 +519,12 @@ def cmd_config(args: argparse.Namespace) -> int:
     if command == "wizard":
         return cmd_config_wizard(args)
     settings, paths, log = _settings_and_paths(args)
-    daemon = Daemon(settings, paths, log, run_forever=False)
     paths.ensure(repair_paths=False)
     with offline(paths, "apply configuration"):
-        result = daemon._apply_config()
+        log.info("applying configuration")
+        result = Configurator(settings, paths, log).apply()
+        for warning in result.warnings:
+            log.warn(warning)
     print(
         json.dumps(
             {
@@ -2167,13 +2181,25 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"players    {payload.get('players')} / {payload.get('max_players')}")
     print(f"health     {'ok' if payload.get('health_ok') else 'not ok'}  {payload.get('health_error') or ''}".rstrip())
     print(f"mods       {payload.get('generation') or 'manual'}")
+    mods_state = payload.get("mods_state")
+    if isinstance(mods_state, dict) and mods_state.get("result") == "failed":
+        print(f"selection  failed | requested={mods_state.get('requested_ids')} | retained={mods_state.get('ids')}")
+        print("inspect    conand mods status")
     startup = payload.get("startup")
     if startup and startup.get("stage"):
         elapsed = startup.get("elapsed")
         detail = f"stage {startup.get('stage')}"
         if startup.get("stage_index") and startup.get("stage_total"):
             detail += f" ({startup['stage_index']}/{startup['stage_total']})"
-        if startup.get("items_total"):
+        if startup.get("launch_attempt") is not None:
+            detail += f"  launch attempt {startup['launch_attempt']}"
+        if startup.get("transfer_total") is not None:
+            done = startup.get("transfer_done")
+            detail += f"  transfers {'—' if done is None else done}/{startup['transfer_total']}"
+            if startup.get("transfer_state"):
+                detail += f" ({startup['transfer_state']})"
+        elif startup.get("items_total") and "requested" not in startup:
+            # Older status files had only the generic item counters.
             detail += f"  items {startup.get('items_done') or 0}/{startup['items_total']}"
         if startup.get("bytes_total") and startup.get("bytes_done") is not None:
             detail += f"  {startup['bytes_done']}/{startup['bytes_total']} bytes"
@@ -2184,6 +2210,13 @@ def cmd_status(args: argparse.Namespace) -> int:
         if startup.get("error"):
             detail += f"  error={startup['error']!r}"
         print(f"startup    {detail}")
+        if startup.get("requested") is not None:
+            parts = [f"{startup['requested']} requested"]
+            for key, label in (("local_verified", "verified locally"), ("downloaded", "fetched"),
+                               ("failed", "failed"), ("activated_paks", "active PAKs")):
+                if startup.get(key) is not None:
+                    parts.append(f"{startup[key]} {label}")
+            print(f"workshop   {', '.join(parts)}")
     brake = payload.get("brake")
     if brake:
         state_text = (
@@ -2203,11 +2236,12 @@ def cmd_status(args: argparse.Namespace) -> int:
         if brake.get("locked"):
             print("recover    conand crash-brake reset   (one command, no container restart)")
     game_log = payload.get("game_log")
-    if game_log and game_log.get("missing_package_events"):
-        detail = f"{game_log['missing_package_events']} missing-package event(s)"
+    if game_log and (game_log.get("missing_package_events") or game_log.get("fatal_events")):
+        detail = f"{game_log.get('missing_package_events', 0)} missing-package event(s)"
         if game_log.get("namespaces"):
             detail += " in " + ", ".join(
-                f"/Game/Mods/{item['namespace']}/" for item in game_log["namespaces"][:4]
+                f"/Game/{'ModsShared' if item.get('kind') == 'shared' else 'Mods'}/{item['namespace']}/"
+                for item in game_log["namespaces"][:4]
             )
         if game_log.get("fatal_events"):
             detail += f"  fatal={game_log['fatal_events']}"

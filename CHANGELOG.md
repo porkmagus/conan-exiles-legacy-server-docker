@@ -5,6 +5,18 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Deployment and runtime simplification
+
+- Put the common server, mod and backup settings first in the root Compose
+  file. The configuration reference covers advanced settings. Existing active
+  defaults, environment interpolation and volume paths are preserved.
+- Make day-to-day commands easier to find. Human-readable status separates
+  Workshop selection, transfers and activated PAKs. Offline `conand config`
+  preserves the supervisor's most recent status file.
+- Reuse SHA-256 proofs within one Workshop transaction when the same path,
+  manifest entry and file identity still match. Poll status at the existing
+  deadline with fewer diagnostics reads between publications.
+
 ### Restore, security and release readiness
 
 - Hold lifecycle exclusion through offline restore, import, repair, Steam

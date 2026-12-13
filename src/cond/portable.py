@@ -35,7 +35,6 @@ Design rules
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -56,7 +55,7 @@ from .archive import BoundedTarInfo, check_zip_index
 from .backup import MAX_MANIFEST_BYTES, BackupManager, _sqlite_quick_check, _verify_payload, snapshot_sqlite
 from .envcfg import Settings
 from .errors import ConanError, RestoreError
-from .fsutil import file_lock, free_bytes, human_bytes
+from .fsutil import file_lock, free_bytes, human_bytes, sha256_file
 from .ini import IniDocument, credential_key, write_text_atomic
 from .layout import STATE_DIR_NAME, STATE_DIR_NAMES
 from .log import Logger
@@ -492,14 +491,6 @@ def _describe_files(layout: WorldLayout) -> tuple[list[dict[str, object]], int]:
     return entries, total
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def inspect_source(path: Path) -> dict[str, object]:
     """Read-only description of a directory or archive. Never writes."""
     with source_tree(path) as (root, kind):
@@ -757,7 +748,7 @@ def export_bundle(
                     os.fsync(handle.fileno())
                 os.replace(outgoing, output)
             written = output
-        digest = _sha256(written)
+        digest = sha256_file(written)
         sidecar = written.with_suffix(written.suffix + ".sha256")
         write_text_atomic(sidecar, f"{digest}  {written.name}\n", mode=0o600)
         log.info(
@@ -787,7 +778,7 @@ def export_bundle(
 def _bundle_entry(path: Path, root: Path, *, kind: str) -> dict[str, object]:
     return {
         "path": str(path.relative_to(root)),
-        "sha256": _sha256(path),
+        "sha256": sha256_file(path),
         "size": path.stat().st_size,
         "kind": kind,
     }
@@ -883,7 +874,7 @@ def _verify_bundle_tree(root: Path, manifest: dict) -> None:
         size = path.stat().st_size
         total += size
         _check_member_budget(count, total, 0)
-        observed[name] = (size, _sha256(path))
+        observed[name] = (size, sha256_file(path))
     _verify_payload(manifest["files"], observed)
 
 
@@ -1169,7 +1160,7 @@ def _stage_text(body: str, destination: Path) -> None:
 
 def _stage_pak(source: Path, item: ModFile, destination: Path) -> None:
     shutil.copyfile(source, destination)
-    if destination.stat().st_size != item.size or _sha256(destination) != item.sha256:
+    if destination.stat().st_size != item.size or sha256_file(destination) != item.sha256:
         raise RestoreError(f"bundled mod pak {item.relative_path} does not match its recorded hash")
 
 

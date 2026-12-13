@@ -31,9 +31,10 @@ from typing import Any
 
 from . import __version__
 from .errors import ModsError
+from .fsutil import sha256_file
 from .ini import write_text_atomic
 from .log import Logger
-from .mods import Generation, ModFile, StagedItem, generation_id_for, sha256_file
+from .mods import Generation, ModFile, StagedItem, generation_id_for
 from .paths import Paths
 from .worldapply import offline
 

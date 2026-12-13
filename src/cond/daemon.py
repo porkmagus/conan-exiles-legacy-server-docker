@@ -426,7 +426,6 @@ class Daemon:
         self.stop_signal: str | None = None
         self.config_result = ConfigResult()
         self.generation: Generation | None = None
-        self.crashes: list[float] = []
         self.backoff_until: float = 0.0
         self.next_health = 0.0
         self.next_update_check = 0.0
@@ -450,7 +449,6 @@ class Daemon:
         # crash handling or shutdown. Lifecycle changes stay on this thread.
         self.worker = BackgroundWorker(log, on_drop=self._release_job_result)
         self.prepared_mods: PreparedMods | None = None
-        self._last_loop_mono = 0.0
         self._backup_deferred_since: float | None = None
         # Restart-guard accounting: an exit caused by our own stop request is
         # planned and must never count as a crash, and a stop whose world save
@@ -674,6 +672,11 @@ class Daemon:
                 self.state.game_pid = None
             if self.notification is not None:
                 self.state.notify = self.notification.status()
+            self.state.worker = self.worker.stats()
+            if self.state.child_pid is not None:
+                self.state.mods_state = read_mods_state(self.paths)
+                self.state.game_log = self.game_log.summary()
+                self.state.log_sink = self.log.sink_status()
             target = self.paths.state_file
             try:
                 target.parent.mkdir(parents=True, exist_ok=True)
@@ -1027,15 +1030,13 @@ class Daemon:
         if self.plan is not None and self.plan.active:
             self._advance_plan(now_wall)
 
-        self._publish(
-            maintenance=self.plan.as_dict(now_wall) if self.plan is not None else None,
-            mods_state=read_mods_state(self.paths),
-        )
-        plan_state = self.plan.state if self.plan is not None else None
-        if plan_state != self.last_plan_state:
+        if self.plan is None:
+            return
+        self._publish(maintenance=self.plan.as_dict(now_wall))
+        if self.plan.state != self.last_plan_state:
             # A plan transition is a state event, not a periodic sample: persist
             # it immediately so `conand status` never shows a stale plan.
-            self.last_plan_state = plan_state
+            self.last_plan_state = self.plan.state
             self._write_state(force=True)
 
     def _create_scheduled_plan(self, slot: datetime, now_wall: float) -> MaintenancePlan:
@@ -2157,6 +2158,7 @@ class Daemon:
         self._planned_exit = False
         self._save_confirmed = None
         self.log.info("game process started", pid=self.child.pid())
+        self.progress.activity("game process started; waiting for A2S")
         self.progress.note(
             "STARTUP",
             f"process started (pid {self.child.pid()}) | waiting for game query",
@@ -2288,7 +2290,6 @@ class Daemon:
                 # reset command has to avoid.
                 self._consume_request(self.timing.wall())
                 self.progress.tick()
-                self._write_state()
                 self._record_loop_lag(loop_started)
                 self.timing.sleep(self.tick_seconds)
                 continue
@@ -2324,11 +2325,8 @@ class Daemon:
             self._maybe_start_backup(now)
 
             self._maintenance_tick()
-            self._publish(worker=self.worker.stats())
             self.progress.tick()
             self.game_log.report()
-            self._publish(game_log=self.game_log.summary(), log_sink=self.log.sink_status())
-            self._write_state()
             self._record_loop_lag(loop_started)
             self.timing.sleep(self.tick_seconds)
 
@@ -2592,7 +2590,6 @@ class Daemon:
         # Resume can write several status snapshots before starting the child.
         self.brake.reset(reason or "operator reset")
         self.crash_loop_locked = False
-        self.crashes = []
         outcome = self._resume_after_reset()
         self._reset_outcome = outcome
         self.brake.acknowledge(request_id, outcome=outcome)
@@ -2705,7 +2702,6 @@ class Daemon:
                 name=info.name,
             )
             self.game_log.report(force=True, reason="server answered its query port")
-            self._publish(game_log=self.game_log.summary(), log_sink=self.log.sink_status())
             self.progress.finish(
                 "Ready",
                 f"A2S answered | {info.players}/{info.max_players} players | total elapsed "
@@ -2927,7 +2923,6 @@ class Daemon:
                 self._apply_mod_check(result)
             elif result.kind == BACKUP:
                 self._apply_backup(result)
-            self._publish(worker=self.worker.stats())
 
     def _resume_if_stopped(self, why: str) -> None:
         if self.child is not None and self.child.alive():
