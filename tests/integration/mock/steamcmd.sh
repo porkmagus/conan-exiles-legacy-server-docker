@@ -101,8 +101,10 @@ APPMANIFEST
             bytes_written=0
             json_ids=""
             used_validate=false
+            workshop_app=440900
             while read -r command app item extra; do
                 [[ "$command" == "workshop_download_item" ]] || continue
+                [[ "$app" == "$workshop_app" ]] || continue
                 requests=$((requests + 1))
                 json_ids="${json_ids:+$json_ids,}\"$item\""
                 [[ "${extra:-}" == "validate" ]] && used_validate=true
