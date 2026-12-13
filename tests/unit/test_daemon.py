@@ -190,7 +190,10 @@ def test_failed_update_does_not_launch_a_half_written_install(prepared, make_set
     assert prepared.update_journal.exists(), "journal must stay for the next start"
 
 
-def test_fresh_install_downloads_and_verifies(prepared, make_settings, log):
+def test_fresh_install_downloads_and_verifies(prepared, make_settings, log, monkeypatch):
+    # This fixture uses a fake depot. Check the low-space refusal separately
+    # so this launch regression can run on a small disposable CI filesystem.
+    monkeypatch.setattr(daemon_module, "free_gb", lambda _path: 11.0)
     for path in (prepared.exe, prepared.manifest, prepared.marker):
         path.unlink()
     steam = FakeSteam(prepared, installed=None, available="1234567")
@@ -200,6 +203,20 @@ def test_fresh_install_downloads_and_verifies(prepared, make_settings, log):
     assert steam.update_calls == ["1234567"]
     assert prepared.marker.read_text().strip() == "1234567"
     stop(daemon, thread)
+
+
+def test_fresh_install_refuses_insufficient_space(prepared, make_settings, log, monkeypatch):
+    for path in (prepared.exe, prepared.manifest, prepared.marker):
+        path.unlink()
+    monkeypatch.setattr(daemon_module, "free_gb", lambda _path: 9.0)
+    steam = FakeSteam(prepared, installed=None, available="1234567")
+    daemon = build_daemon(prepared, make_settings(), log, steam)
+    assert daemon.serve() == 1
+    state = read_state(prepared)
+    assert state is not None and state.state == State.FAILED.value
+    assert "9.0GiB available, 10GiB required" in state.message
+    assert not prepared.exe.exists()
+    assert not prepared.marker.exists()
 
 
 def test_steam_offline_with_a_verified_install_keeps_running(prepared, make_settings, log, fake_steam):
