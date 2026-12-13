@@ -1,0 +1,20 @@
+#!/usr/bin/env python3
+"""Stands in for the Workshop API. Logs `metadata mods ID ID ...`."""
+import json
+import re
+import sys
+from pathlib import Path
+
+FIXTURE = Path("/fixture")
+assert sys.argv[-1] == "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/", sys.argv
+ids = [match.group(1) for match in (re.match(r"publishedfileids\[\d+\]=(\d+)$", a) for a in sys.argv) if match]
+assert f"itemcount={len(ids)}" in sys.argv
+with open(FIXTURE / "requests.log", "a") as log:
+    log.write("metadata mods " + " ".join(ids) + "\n")
+if (FIXTURE / "api_down").exists():
+    print("curl: (6) Could not resolve host", file=sys.stderr)
+    sys.exit(6)
+details = json.loads((FIXTURE / "details.json").read_text())
+rows = [details.get(item, {"publishedfileid": item, "result": 9}) for item in ids]
+output = {"response": {"result": 1, "resultcount": len(rows), "publishedfiledetails": rows}}
+Path(sys.argv[sys.argv.index("-o") + 1]).write_text(json.dumps(output))
