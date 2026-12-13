@@ -87,10 +87,14 @@ def test_verified_install_passes_and_marker_mismatch_fails(paths, make_settings,
 def test_mods_check_names_missing_paks(paths, make_settings, log, monkeypatch):
     monkeypatch.setattr(platform, "machine", lambda: "x86_64")
     paths.mods_dir.mkdir(parents=True)
-    pak = paths.root / ".conand" / "mods" / "gens" / "abc" / "111" / "mod.pak"
+    # Deliberately the legacy directory name: a modlist written by an older
+    # build must still resolve, or a restored volume cannot start.
+    pak = paths.legacy_state_dir / "mods" / "gens" / "abc" / "111" / "mod.pak"
     pak.parent.mkdir(parents=True)
     pak.write_bytes(b"pak")
-    paths.modlist.write_text(f"Z:{pak}\nZ:{paths.root}/.conand/mods/gens/abc/222/missing.pak\n", encoding="utf-8")
+    paths.modlist.write_text(
+        f"Z:{pak}\nZ:{paths.legacy_state_dir}/mods/gens/abc/222/missing.pak\n", encoding="utf-8"
+    )
     check = by_id(run(make_settings(), paths, log))["mods"]
     assert check.status == FAIL and "missing" in check.detail
 

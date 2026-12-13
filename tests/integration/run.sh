@@ -144,7 +144,7 @@ export AUTO_UPDATE=false
 export BACKUP_ENABLED=false
 export SHUTDOWN_TIMEOUT=20
 
-rm -f "$CONAND_ROOT/.conand/update.json"
+rm -f "$CONAND_ROOT/conand/update.json"
 : > "$work/serve.log"
 /usr/local/bin/conand serve >>"$work/serve.log" 2>&1 &
 serve_pid=$!
@@ -171,7 +171,7 @@ check "world database was written" test -s "$db"
 # ---------------------------------------------------------------------------
 # a half-written update must fail closed
 # ---------------------------------------------------------------------------
-printf '{"phase": "installing", "expected": "999999"}\n' > "$CONAND_ROOT/.conand/update.json"
+printf '{"phase": "installing", "expected": "999999"}\n' > "$CONAND_ROOT/conand/update.json"
 check_output "unverified interrupted update fails closed" "half-updated" \
     bash -c 'timeout 60 /usr/local/bin/conand serve; exit 0'
 

@@ -224,7 +224,7 @@ at 2 a.m.
 | `CRASH_BRAKE_MAX_CRASHES` | `5` | 1–1000 | Crashes inside the window that engage the brake |
 | `CRASH_BRAKE_WINDOW_SECONDS` | `1800` | 60–604800 | The counting window |
 
-The brake decision is persisted (`/conanexiles/.conand/crash-state.json`) so an
+The brake decision is persisted (`/conanexiles/conand/crash-state.json`) so an
 external auto-healer restarting the container does not silently reset it. While
 it is engaged the container **stays up** with no game process: `conand status`,
 `doctor`, `diagnostics` and the container log all keep working, and the
@@ -237,7 +237,7 @@ docker exec -it <container> conand crash-brake reset
 That single command:
 
 * queues one authenticated-by-file-permissions request in the volume
-  (`/conanexiles/.conand/maintenance-request.json`, mode `0600`);
+  (`/conanexiles/conand/maintenance-request.json`, mode `0600`);
 * the live supervisor acknowledges it, clears the **in-memory** lockout, clears
   the persisted one and launches the verified game **once**;
 * the command prints the supervisor's own outcome — `accepted: the game is
@@ -271,14 +271,14 @@ Notes that matter:
 * **A healthy server is never bounced.** `reset` on a running server clears the
   (already clear) brake and leaves the process alone.
 * **Crash evidence is kept.** Each crash writes a bounded report under
-  `/conanexiles/.conand/crash-reports/` (exit code and signal, startup phase,
+  `/conanexiles/conand/crash-reports/` (exit code and signal, startup phase,
   uptime, build, mod generation, A2S freshness, cgroup memory counters when
   readable, the last 40 game-log lines). Ten reports are retained; neither a
   reset nor disabling the brake deletes them.
 * **Docker restart still works** as a fallback after a reset, for example when
   you changed environment variables that only a new container picks up. It is a
   fallback, not the recovery workflow.
-* Deleting `/conanexiles/.conand/crash-state.json` is never the recommended
+* Deleting `/conanexiles/conand/crash-state.json` is never the recommended
   path: it also throws away the record of what happened.
 
 ## INI mapping
@@ -414,7 +414,7 @@ An unknown or stale player count is treated as **unknown**, never as zero.
 the next slot and the last result. `conand maintenance request` asks the running
 daemon for one immediate restart and `conand maintenance cancel` cancels a
 countdown; both use a service-user-owned request file under
-`/conanexiles/.conand/`, never a network endpoint. See
+`/conanexiles/conand/`, never a network endpoint. See
 [automation.md](automation.md).
 
 ## Discord notifications

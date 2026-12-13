@@ -25,7 +25,7 @@ Saved/game.db                  consistent SQLite snapshot (plus any other world 
 Saved/game.db (…-wal removed)  a snapshot never carries -wal/-shm sidecars
 Saved/Config/WindowsServer/*.ini
 Mods/modlist.txt
-.conand/mods/gens/*/manifest.json
+conand/mods/gens/*/manifest.json
 ```
 
 Not included, on purpose: logs, `game_backup_*.db` autosaves (large, and the

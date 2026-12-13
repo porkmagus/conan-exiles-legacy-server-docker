@@ -60,7 +60,16 @@ mkdir -p /conanexiles /wine /backups /run/conand /home/conan
 chown "$PUID:$PGID" /run/conand || fail "cannot prepare /run/conand"
 chown "$PUID:$PGID" /home/conan || fail "cannot prepare /home/conan"
 
-STATE_DIR="/conanexiles/.conand"
+# Container-managed runtime state lives in a visible directory. A volume created
+# by an older image still has it under the hidden dot-name; move it here, as
+# root, before anything starts. Same filesystem, so this is one atomic rename
+# and it preserves every file, owner and timestamp inside.
+STATE_DIR="/conanexiles/conand"
+LEGACY_STATE_DIR="/conanexiles/.conand"
+if [[ -d "$LEGACY_STATE_DIR" && ! -e "$STATE_DIR" ]]; then
+    mv "$LEGACY_STATE_DIR" "$STATE_DIR" || fail "cannot migrate $LEGACY_STATE_DIR to $STATE_DIR"
+    echo "entrypoint: runtime state moved to $STATE_DIR" >&2
+fi
 mkdir -p "$STATE_DIR" || fail "cannot create $STATE_DIR (is the volume writable?)"
 OWNERSHIP_FILE="$STATE_DIR/ownership.txt"
 

@@ -68,7 +68,7 @@ docker compose exec conan conand mods collection 3051482503 --offline   # last v
 
 The preview lists every child with its status, the ordered ids, duplicates,
 warnings and the exact `MOD_IDS` equivalent. The last validated resolution is
-cached atomically in `/conanexiles/.conand/collection-cache.json`; a cached
+cached atomically in `/conanexiles/conand/collection-cache.json`; a cached
 response is used for previews and diagnostics only and never authorises a new
 active generation.
 
@@ -94,12 +94,12 @@ A transient Steam failure never clears or replaces the active generation.
 
 1. The ordered ids are fixed from `MOD_IDS` or the resolved collection.
 2. SteamCMD downloads the items into a staging directory under
-   `/conanexiles/.conand/mods/staging`.
+   `/conanexiles/conand/mods/staging`.
 3. Every item must produce at least one `.pak`; nested directories are searched
    recursively and sorted, so items that ship several paks or put them in
    subdirectories work deterministically.
 4. A per-item SHA-256 is computed, then a **generation** directory is
-   materialised: `/conanexiles/.conand/mods/gens/<id>/<workshop-id>/<file>.pak`
+   materialised: `/conanexiles/conand/mods/gens/<id>/<workshop-id>/<file>.pak`
    with a `manifest.json` recording ids, paths, sizes and hashes.
 5. Only after every item succeeded is `modlist.txt` replaced — atomically, in a
    single rename, pointing at the generation.
@@ -129,7 +129,7 @@ plan:
 | `unchanged` | id and content are identical |
 | `unavailable` | id could not be staged and policy allowed the rest to proceed |
 
-The plan is logged and stored in `/conanexiles/.conand/mods-state.json`. Metadata
+The plan is logged and stored in `/conanexiles/conand/mods-state.json`. Metadata
 timestamps are only a cheap hint; they are never proof that content is unchanged.
 
 ```bash
@@ -137,18 +137,65 @@ docker compose exec conan conand mods plan            # stage + compare, do not 
 docker compose exec conan conand mods plan --json
 ```
 
+### Incremental sync: what costs a transfer
+
+Every start records the exact identity of each item's paks (path, size, SHA-256)
+against the generation that holds them. A sync therefore resolves the requested
+selection against **verified local bytes first** and asks SteamCMD only for the
+difference:
+
+| Situation | Workshop content transfer |
+| --- | --- |
+| Server restart, unchanged selection and build | none |
+| Recreated container, same volumes | none |
+| One item added to a 49-item pack | that one item |
+| One item removed | none |
+| Load order changed | none |
+| Removed item re-added while its generation is retained | none |
+| One pak corrupted on disk | that one item |
+| Upstream content of one item changed, metadata noticed | that one item |
+| `conand mods apply --force` | every selected item (explicit) |
+
+The startup line states what was proven rather than what SteamCMD was asked:
+`Workshop | 50 requested | 49 locally verified | 1 needs download`, then
+`[WORKSHOP] 50/50 verified | 1 newly fetched | 49 reused locally | 0 failed |
+generation <id> activated`. Every file is hash-verified before it is reused, so
+a same-size edit, a symlink or a half-written pak is downloaded again instead of
+being trusted.
+
+`SteamCMD`'s `validate` argument is only sent on an explicit refresh: it
+re-checksums the whole item and re-fetches whatever does not match, which is the
+expensive thing an operator asks for deliberately, never a side effect of a
+start.
+
+The reuse index lives at `/conanexiles/conand/mods/cache/index.json`. It holds
+**no pak bytes** — only the identity of the retained generations — so it costs no
+extra volume and never becomes a second copy of the Workshop content. It is
+bounded by `MOD_KEEP_GENERATIONS`: a generation the index points at is protected
+from pruning, and the index never pins more generations than that setting
+already allows. A corrupt or missing index costs one download, never a wrong
+activation.
+
 ### Polling
 
 * `MOD_UPDATE_CHECK=false` (default): mods are prepared on start or when a game
-  update restarts the server.
-* `MOD_UPDATE_CHECK=true`: every update tick re-downloads the configured items
-  and compares content hashes. This costs bandwidth.
-* `MOD_CHECK_INTERVAL=1800` (optional): an independent mod poll. For a
-  collection, the runtime first resolves metadata (two small API calls). If
-  `time_updated` and order are unchanged, it does not download or restart. If
-  they changed, the change becomes a maintenance reason and the normal staging +
-  hash comparison decides what actually activates. Manual lists have no metadata
-  source, so they fall back to the content check.
+  update restarts the server. Local reuse is always allowed, so this costs no
+  bandwidth when nothing changed.
+* `MOD_UPDATE_CHECK=true`: every update tick asks Steam's public metadata for
+  each item's `time_updated` and compares it with the record from the last check.
+  Only items whose hint moved are fetched; everything else keeps its verified
+  local bytes. This is a change *hint*, not proof: the content hashes still
+  decide what activates.
+* `MOD_CHECK_INTERVAL=1800` (optional): the same check on an independent cadence,
+  for collections as well as manual lists.
+* When Steam metadata is unavailable the answer is `freshness unknown`: the last
+  verified bytes are preserved and nothing is downloaded. A missing endpoint is
+  not evidence that the mods changed.
+* To re-fetch regardless of hints, including a full SteamCMD re-validation:
+  `docker compose exec conan conand mods apply --force`.
+
+An existing volume that predates the reuse index is bootstrapped from the
+generations it already has on disk, so the upgrade costs no full-pack download.
 
 A change is activated only through the single lifecycle owner: the server stops,
 the generation is staged and hashed, and the daemon restarts once. No SteamCMD

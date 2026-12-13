@@ -26,7 +26,7 @@ from .diagnostics import export as export_diagnostics
 from .doctor import run as run_doctor
 from .encryption import AgeCipher
 from .envcfg import Settings, apply_timezone, load_settings
-from .errors import ConanError, ConfigError
+from .errors import ConanError, ConfigError, ModsError
 from .events import Event, NotificationService, NotifyConfig
 from .fsutil import lock_is_held
 from .ini import write_text_atomic
@@ -159,7 +159,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     mods = sub.add_parser("mods", help="apply the managed Workshop selection, then exit")
     mods_sub = mods.add_subparsers(dest="mods_command")
-    mods_sub.add_parser("apply", help="download and activate MOD_IDS or MOD_COLLECTION_ID")
+    mods_apply = mods_sub.add_parser(
+        "apply", help="download and activate MOD_IDS or MOD_COLLECTION_ID"
+    )
+    mods_apply.add_argument(
+        "--force",
+        action="store_true",
+        help=(
+            "re-fetch and SteamCMD-validate every selected item instead of reusing "
+            "the verified local copy (default: reuse; only the delta is transferred)"
+        ),
+    )
     mods_status = mods_sub.add_parser("status", help="read-only diagnostics for the active mods")
     mods_status.add_argument("--json", action="store_true")
     mods_status.add_argument("--verify", action="store_true", help="re-hash every active .pak")
@@ -171,7 +181,8 @@ def build_parser() -> argparse.ArgumentParser:
     mods_collection.add_argument("--json", action="store_true")
     mods_collection.add_argument("--offline", action="store_true", help="use the last cached resolution")
     mods_lock = mods_sub.add_parser("lock", help="record the active generation as a versioned hash lock")
-    mods_lock.add_argument("--output", type=Path, help="destination (default: .conand/mod-locks/<generation>.json)")
+    mods_lock.add_argument("--output", type=Path, help="destination (default: conand/mod-locks/<generation>.json)")
+
     mods_lock.add_argument("--json", action="store_true")
     mods_export = mods_sub.add_parser("export", help="export the intent (ids) or the observed hash lock")
     mods_export.add_argument("--ids-only", action="store_true", help="write MOD_IDS=… instead of a hash lock")
@@ -936,8 +947,20 @@ def cmd_mods_apply(args: argparse.Namespace) -> int:
     settings, paths, log = _settings_and_paths(args)
     daemon = Daemon(settings, paths, log, run_forever=False)
     paths.ensure()
+    selection = settings.mods
     try:
-        generation = daemon._prepare_mods()
+        if getattr(args, "force", False):
+            if not selection.managed:
+                raise ModsError(
+                    "no managed mod selection to refresh",
+                    hint="set MOD_IDS or MOD_COLLECTION_ID first",
+                )
+            log.warn("mods: forcing a full re-fetch of the selected items")
+            result = daemon.mod_manager.sync_with_plan(selection, force=True)
+            daemon._mods_applied(result)
+            generation = result.generation
+        else:
+            generation = daemon._prepare_mods()
     except ConanError as error:
         log.error("mods failed", reason=error.message)
         return error.exit_code

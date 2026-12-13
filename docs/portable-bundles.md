@@ -103,9 +103,10 @@ every staged database before it replaces anything.
    (`conanexiles-<stamp>-pre-import.tar.gz`, verified like any backup).
 4. Writes `portable-import.json`, then copies `Saved/*.db`,
    `Saved/Config/WindowsServer/*.ini` and the modlist into the target.
-5. Rewrites modlist entries it recognises (`…/.conand/mods/gens/<id>/…`) to the
-   local generation directory. Absolute paths from another host are reported,
-   never silently invented.
+5. Rewrites modlist entries it recognises (`…/conand/mods/gens/<id>/…`, and the
+   legacy `…/.conand/mods/gens/<id>/…` from an older bundle) to the local
+   generation directory. Absolute paths from another host are reported, never
+   silently invented.
 6. Re-runs `PRAGMA quick_check` on the imported databases.
 7. Clears the journal.
 
@@ -143,7 +144,7 @@ conand-bundle.json          manifest (schema, kind, build, branch, mod ids,
 Saved/game.db               SQLite snapshot
 Saved/Config/WindowsServer/*.ini
 Mods/modlist.txt
-.conand/mods/gens/<id>/manifest.json
+conand/mods/gens/<id>/manifest.json
 Mods/paks/<id>/<mod>/<pak>  only with --include-mod-paks
 ```
 

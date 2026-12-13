@@ -52,7 +52,7 @@ bootstrapping ──▶ installing ──▶ preparing-mods ──▶ starting �
 ```
 
 Transitions are written to `/run/conand/state.json` (and mirrored into the
-volume's `.conand` directory at start). `conand status` reads that file; the
+volume's `conand` directory at start). `conand status` reads that file; the
 Docker healthcheck reads the same file and answers the only question a load
 balancer or an operator actually has: **did the query port answer recently?**
 
@@ -89,10 +89,10 @@ sources of truth, and all three must agree before the server is launched.
 
 | Lock | Held by | Protects |
 | --- | --- | --- |
-| `/conanexiles/.conand/locks/lifecycle.lock` | the running runtime | one owner per volume; restore refuses while held |
-| `/conanexiles/.conand/locks/steam.lock` | each SteamCMD invocation | no two SteamCMD runs, ever |
-| `/conanexiles/.conand/locks/backup.lock` | backup/restore | one snapshot or restore at a time |
-| `/conanexiles/.conand/locks/remote.lock` | the upload worker or a manual `remote sync` | one offsite transfer at a time across processes |
+| `/conanexiles/conand/locks/lifecycle.lock` | the running runtime | one owner per volume; restore refuses while held |
+| `/conanexiles/conand/locks/steam.lock` | each SteamCMD invocation | no two SteamCMD runs, ever |
+| `/conanexiles/conand/locks/backup.lock` | backup/restore | one snapshot or restore at a time |
+| `/conanexiles/conand/locks/remote.lock` | the upload worker or a manual `remote sync` | one offsite transfer at a time across processes |
 | threads in one process | the main loop | update/backup/restart coordination |
 
 Locks are `flock` on a file: the kernel releases them when the holder dies, so a
@@ -151,7 +151,7 @@ Steam client session inside the container.
 ├── ConanSandbox/Saved/                 world DBs, INIs, logs
 ├── ConanSandbox/Mods/modlist.txt       active mod list (the activation switch)
 ├── .legacy-build                       build id that was verified as launchable
-└── .conand/
+└── conand/
     ├── update.json                     update journal
     ├── ownership.txt                   one-time UID/GID adoption record
     ├── install.txt                     rendered SteamCMD script

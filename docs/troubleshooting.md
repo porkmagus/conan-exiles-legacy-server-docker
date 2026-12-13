@@ -27,6 +27,24 @@ answered.
 | `stopped` | clean exit | after `docker stop` |
 | `failed` | startup refused | the container exits |
 
+## Where the runtime keeps its state
+
+`/conanexiles/conand` — visible, next to the game files, on the same volume. It
+holds the mod generations, `modlist.txt`, the reuse index, crash reports, the
+recovery journal and the lock files. Nothing outside `/conanexiles` is needed.
+
+A volume created before this directory was renamed from the hidden `.conand`
+name is migrated automatically on the first start: one atomic rename plus a
+rewrite of the absolute `Z:` entries in `modlist.txt`. If it cannot be moved —
+the case where a container started from an older image is still running — the
+start is not broken: the runtime keeps using the old directory, logs
+`state directory was not migrated because a server started from an older image is
+still running`, and moves it on the next start. Nothing has to be typed by hand.
+
+If both `conand/` and `.conand/` exist, the visible one is used and the old one is
+left exactly as it was, with a warning. The runtime never merges or deletes an
+operator's data.
+
 ## Common failures
 
 ### `ADMIN_PASSWORD is required` / exit code 78
@@ -34,6 +52,25 @@ answered.
 The configuration is invalid. `conand` prints every problem it found in one go.
 Fix `.env` and start again. This is deliberate: a server with a placeholder admin
 password is worse than a server that does not start.
+
+### `Workshop | 49 requested | 0 locally verified | 49 needs download` on every start
+
+Older builds re-downloaded the whole pack on every start. If you still see a
+transfer with a build that has the incremental sync, the volume has no verified
+generation to reuse — check that `conand mods status` reports a generation and
+that `conand/mods/gens/<id>/` exists. A first start after the hotfix populates
+the reuse index from the generations already on disk and costs nothing.
+
+### A mod changes but the server keeps the old bytes
+
+The selection is unchanged and every file still matches its recorded hash, so
+nothing needs fetching. Steam's metadata hint decides *whether* to fetch; the
+hash decides what activates. Force it explicitly:
+
+```bash
+docker compose exec conan conand mods apply --force   # re-fetch + SteamCMD validate
+docker compose exec conan conand mods status --verify  # re-hash what is on disk
+```
 
 ### `SteamCMD returned no app info block` or `cannot read Legacy branch metadata`
 
@@ -57,7 +94,7 @@ version mismatch. Investigate before changing anything.
 ### `the game install was left half-updated and cannot be verified`
 
 The container died (or was killed) in the middle of an update. The journal file
-`/conanexiles/.conand/update.json` says what was being installed.
+`/conanexiles/conand/update.json` says what was being installed.
 
 - The runtime retries verification on every start and recovers automatically when
   the manifest and executable match the expected build.
@@ -272,10 +309,10 @@ test.
 
 | Path | Contents |
 | --- | --- |
-| `/conanexiles/.conand/state.json` → `/run/conand/state.json` | runtime state (JSON) |
-| `/conanexiles/.conand/update.json` | update journal (only during/after an update) |
-| `/conanexiles/.conand/locks/` | `lifecycle.lock`, `steam.lock` |
-| `/conanexiles/.conand/mods/gens/` | mod generations, newest last |
+| `/conanexiles/conand/state.json` → `/run/conand/state.json` | runtime state (JSON) |
+| `/conanexiles/conand/update.json` | update journal (only during/after an update) |
+| `/conanexiles/conand/locks/` | `lifecycle.lock`, `steam.lock` |
+| `/conanexiles/conand/mods/gens/` | mod generations, newest last |
 | `/conanexiles/ConanSandbox/Saved/` | world databases, INIs, logs |
 | `/conanexiles/ConanSandbox/Saved/Logs/` | engine logs, including `ConanSandbox.log` |
 | `/backups/` | world archives + `.sha256` sidecars |

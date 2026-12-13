@@ -58,6 +58,7 @@ from .envcfg import Settings
 from .errors import ConanError, RestoreError
 from .fsutil import file_lock, free_bytes, human_bytes, lock_is_held
 from .ini import IniDocument, write_text_atomic
+from .layout import STATE_DIR_NAME, STATE_DIR_NAMES
 from .log import Logger
 from .mods import Generation, ModFile, generation_id_for
 from .paths import Paths
@@ -79,7 +80,9 @@ MAX_DEPTH = 12
 AUTOSAVE_RE = re.compile(r"^game_backup[_-]?\d*\.db$", re.IGNORECASE)
 SECRET_KEYS = ("AdminPassword", "RconPassword", "ServerPassword")
 _ID_RUN_RE = re.compile(r"\d{3,20}")
-_GENS_MARKER_RE = re.compile(r"[\\/]\.conand[\\/]mods[\\/]gens[\\/]([A-Za-z0-9_.-]+)[\\/]", re.IGNORECASE)
+_GENS_MARKER_RE = re.compile(
+    r"[\\/](?:\.conand|conand)[\\/]mods[\\/]gens[\\/]([A-Za-z0-9_.-]+)[\\/]", re.IGNORECASE
+)
 
 # Source adapters only describe where the portable parts usually live. They do
 # not claim that a product was tested: the docs say which layouts the fixtures
@@ -686,7 +689,9 @@ def export_bundle(
                 manifest = directory / "manifest.json"
                 if not directory.is_dir() or not manifest.is_file():
                     continue
-                target = payload / ".conand" / "mods" / "gens" / directory.name / "manifest.json"
+                target = (
+                    payload / STATE_DIR_NAME / "mods" / "gens" / directory.name / "manifest.json"
+                )
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(manifest, target)
                 entries.append(_bundle_entry(target, payload, kind="generation"))
@@ -1108,8 +1113,12 @@ def _restore_mods(
 
 
 def _find_generation_manifest(root: Path, generation_id: str) -> Path | None:
-    candidate = root / ".conand" / "mods" / "gens" / generation_id / "manifest.json"
-    return candidate if candidate.is_file() else None
+    """Find a generation manifest in a bundle written by either build."""
+    for name in STATE_DIR_NAMES:
+        candidate = root / name / "mods" / "gens" / generation_id / "manifest.json"
+        if candidate.is_file():
+            return candidate
+    return None
 
 
 def _generation_from_manifest(generation_id: str, manifest: Path) -> Generation | None:

@@ -124,7 +124,7 @@ docker compose exec conan conand storage cleanup --yes      # delete the listed 
 ## `conand crash-brake status | reset`
 
 The crash brake stops automatic restarts after repeated crashes and is persisted
-in `/conanexiles/.conand/crash-state.json`, so an external auto-healer restart
+in `/conanexiles/conand/crash-state.json`, so an external auto-healer restart
 cannot reset it by accident.
 
 ```bash
@@ -161,7 +161,7 @@ brake also expires on its own once every recorded crash is older than the
 configured window (30 minutes by default).
 
 Crash evidence is separate from the decision: every crash writes a bounded report
-under `/conanexiles/.conand/crash-reports/` (ten kept), and neither a reset nor
+under `/conanexiles/conand/crash-reports/` (ten kept), and neither a reset nor
 `CRASH_BRAKE_ENABLED=false` deletes them.
 
 If an auto-healer (Arcane, Portainer, `docker restart`) is configured to restart
