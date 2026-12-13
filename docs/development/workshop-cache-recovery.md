@@ -25,11 +25,10 @@ A successful local hash verifies identity and carries no new evidence of
 upstream freshness. Explicit refresh and pinned verification still apply.
 Older releases can continue to use retained generations after downgrade.
 
-`conand storage cleanup` has its own inactive-generation enumeration. Its
-integration must apply `WorkshopStore.can_discard_generation` to valid candidates
-while holding lifecycle exclusion. Use the read-only mode for listing and
-`commit=True` when rechecking before deletion. The automatic `ModManager`
-prune and the `conand mods cache --prune` paths are covered here.
+Automatic generation pruning and `conand storage cleanup` share the
+verified replacement guard. A dry run omits generations whose removal would
+lose a usable copy. Apply verifies again under lifecycle exclusion and
+syncs the durable pointer before deleting a generation.
 
 ## Reproduction
 

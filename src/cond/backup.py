@@ -486,7 +486,10 @@ class BackupManager:
                     if name == MANIFEST_NAME:
                         if member.size > MAX_MANIFEST_BYTES:
                             raise InvalidBackup("backup manifest is too large")
-                        manifest = _decode_manifest(source.read(MAX_MANIFEST_BYTES + 1))
+                        raw_manifest = source.read(MAX_MANIFEST_BYTES + 1)
+                        manifest = _decode_manifest(raw_manifest)
+                        if extraction is not None:
+                            (extraction / MANIFEST_NAME).write_bytes(raw_manifest)
                         continue
                     _check_payload_name(name)
                     if extraction is not None:

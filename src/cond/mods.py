@@ -1478,8 +1478,7 @@ class ModManager:
         for path in entries:
             if path in retained or path.name in pinned:
                 continue
-            generation = read_generation(path)
-            if generation is not None and not store.can_discard_generation(generation, checked, commit=True):
+            if not store.can_discard_path(path, checked, commit=True):
                 self.log.warn("mods: retaining generation without a verified Workshop cache replacement",
                               generation=path.name)
                 continue

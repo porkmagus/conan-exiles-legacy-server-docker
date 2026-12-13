@@ -535,6 +535,18 @@ class WorkshopStore:
         _sync_directory(self.root.parent.parent)
         _sync_directory(self.root.parent.parent.parent)
 
+    def can_discard_path(
+        self, directory: Path, checked: dict[int, tuple[Generation, VerifiedFiles] | None],
+        *, commit: bool = False,
+    ) -> bool:
+        manifest = directory / "manifest.json"
+        generation = read_generation(directory)
+        if generation is None:
+            # A missing or damaged manifest must not silently turn an actual
+            # managed generation into disposable untracked bytes.
+            return not (manifest.exists() or manifest.is_symlink() or re.fullmatch(r"[0-9a-f]{12}", directory.name))
+        return self.can_discard_generation(generation, checked, commit=commit)
+
     def can_discard_generation(
         self, generation: Generation, checked: dict[int, tuple[Generation, VerifiedFiles] | None],
         *, commit: bool = False,
