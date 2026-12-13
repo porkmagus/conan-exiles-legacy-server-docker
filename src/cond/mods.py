@@ -52,6 +52,9 @@ ACTION_UNCHANGED = "unchanged"
 ACTION_UNAVAILABLE = "unavailable"
 ACTION_SKIPPED = "skipped"
 
+FileIdentity = tuple[int, int, int, int, int]
+VerifiedFiles = dict[tuple[int, str], FileIdentity]
+
 
 @dataclass(frozen=True)
 class ModFile:
@@ -275,9 +278,9 @@ class StagedPlan:
     created_at: float = 0.0
     verification: str = "content-hash"
     no_work: bool = False
-    # Files whose bytes were proven during planning, so materialisation does not
-    # hash the same 43 GB a second time within one sync.
-    proven: frozenset[tuple[int, str]] = frozenset()
+    # Hash proofs survive a long download only if the verified inode has
+    # stayed unchanged. This avoids a second read of unchanged large PAKs.
+    proven: VerifiedFiles = field(default_factory=dict)
 
     @property
     def requested(self) -> int:
@@ -371,7 +374,9 @@ def _plain_path(path: Path) -> bool:
         return False
 
 
-def _verify_item(generation: Generation, item: StagedItem) -> str | None:
+def _verify_item(
+    generation: Generation, item: StagedItem, *, identities: VerifiedFiles | None = None
+) -> str | None:
     """Prove one item's bytes are still what its manifest recorded.
 
     ``None`` means verified. Otherwise the reason is returned and the caller
@@ -398,6 +403,14 @@ def _verify_item(generation: Generation, item: StagedItem) -> str | None:
             return f"{entry.relative_path} is not a stable regular file"
         if digest != entry.sha256:
             return f"{entry.relative_path} does not match its recorded hash"
+        if identities is not None:
+            try:
+                identity = _file_identity(info)
+                if _file_identity(source.lstat()) != identity:
+                    return f"{entry.relative_path} changed during verification"
+            except OSError:
+                return f"{entry.relative_path} disappeared during verification"
+            identities[(item.mod_id, entry.relative_path)] = identity
     return None
 
 
@@ -408,7 +421,7 @@ def sha256_file(path: Path) -> str:
             digest.update(chunk)
     return digest.hexdigest()
 
-def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
+def _file_identity(info: os.stat_result) -> FileIdentity:
     """Race-safe identity of one file's bytes: device, inode, size and both clocks.
 
     Size and mtime alone are not identity (they can be restored); ctime moves
@@ -416,6 +429,15 @@ def _file_identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
     a matching tuple is sound evidence that the bytes are the ones hashed.
     """
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+def _proof_still_applies(directory: Path, entry: ModFile, identities: VerifiedFiles) -> bool:
+    identity = identities.get((entry.mod_id, entry.relative_path))
+    path = directory / str(entry.mod_id) / entry.relative_path
+    try:
+        return identity is not None and _plain_path(path) and _file_identity(path.lstat()) == identity
+    except OSError:
+        return False
+
 
 def _hash_stable(path: Path) -> tuple[str, int]:
     """Hash a regular file, capturing its identity around the read.
@@ -693,13 +715,13 @@ class ModManager:
         store = WorkshopStore(self.paths, self.log)
         active = self.active_generation()
         wanted = tuple(selection.ids)
-        staging = self._staging("stage")
+        proven: VerifiedFiles = {}
 
         if (active is not None and active.files and not force and wanted == active.ids
-                and self._verify_generation(active) is None):
+                and self._verify_generation(active, identities=proven) is None):
             return StagedPlan(
                 selection=selection,
-                staging=staging,
+                staging=self._staging("stage"),
                 items=active.items_in_order(),
                 needs_download=(),
                 sources=dict.fromkeys(active.ids, active.generation_id),
@@ -710,8 +732,10 @@ class ModManager:
                 created_at=time.time(),
                 verification="content-hash",
                 no_work=True,
+                proven=proven,
             )
 
+        proven.clear()
         active_items = active.items() if active is not None else {}
         legacy: dict[int, tuple[Generation, StagedItem]] | None = None
         items: list[StagedItem] = []
@@ -719,7 +743,6 @@ class ModManager:
         seeder: dict[int, str] = {}
         source_dirs: dict[int, Path] = {}
         rejected: dict[int, str] = {}
-        proven: set[tuple[int, str]] = set()
         for mod_id in wanted:
             if force:
                 needs.append(mod_id)
@@ -737,7 +760,7 @@ class ModManager:
                 needs.append(mod_id)
                 continue
             generation, item = found
-            reason = _verify_item(generation, item)
+            reason = _verify_item(generation, item, identities=proven)
             if reason is not None:
                 rejected[mod_id] = reason
                 needs.append(mod_id)
@@ -745,10 +768,9 @@ class ModManager:
             items.append(item)
             seeder[mod_id] = generation.generation_id
             source_dirs[mod_id] = generation.directory
-            proven.update((mod_id, entry.relative_path) for entry in item.files)
         return StagedPlan(
             selection=selection,
-            staging=staging,
+            staging=self._staging("stage"),
             items=tuple(items),
             needs_download=tuple(needs),
             sources=seeder,
@@ -758,13 +780,15 @@ class ModManager:
             build=self.steam.installed_build(),
             created_at=time.time(),
             verification="content-hash",
-            proven=frozenset(proven),
+            proven=proven,
         )
 
-    def _verify_generation(self, generation: Generation) -> str | None:
+    def _verify_generation(
+        self, generation: Generation, *, identities: VerifiedFiles | None = None
+    ) -> str | None:
         """One hash pass over every file of a retained generation."""
         for item in generation.items_in_order():
-            reason = _verify_item(generation, item)
+            reason = _verify_item(generation, item, identities=identities)
             if reason is not None:
                 return reason
         return None
@@ -785,7 +809,9 @@ class ModManager:
                 self._verify_pin(plan.items)
                 self._migrate_cache()
                 generation = self.active_generation()
-                if generation is None or generation.items_in_order() != plan.items:
+                if (generation is None or generation.items_in_order() != plan.items
+                        or not all(_proof_still_applies(generation.directory, entry, plan.proven)
+                                   for entry in generation.files)):
                     raise ModsError("the active generation changed during the sync")
                 change_plan = build_plan(
                     generation,
@@ -1223,7 +1249,7 @@ class ModManager:
         staging: Path,
         *,
         source_dirs: dict[int, Path] | None = None,
-        proven_files: frozenset[tuple[int, str]] | None = None,
+        proven_files: VerifiedFiles | None = None,
     ) -> tuple[Generation, ModPlan]:
         self._verify_pin(staged)
         active = self.active_generation()
@@ -1313,7 +1339,7 @@ class ModManager:
         staging: Path,
         *,
         source_dirs: dict[int, Path] | None = None,
-        proven_files: frozenset[tuple[int, str]] | None = None,
+        proven_files: VerifiedFiles | None = None,
     ) -> Generation:
         """Copy the staged bytes into the content-addressed generation directory.
 
@@ -1334,10 +1360,10 @@ class ModManager:
         directory.mkdir(parents=True, exist_ok=True)
         parents: set[Path] = set()
         sources = source_dirs or {}
-        proven = proven_files or frozenset()
+        proven = proven_files or {}
         for item in items:
             retained = sources.get(item.mod_id)
-            if retained == directory and all((item.mod_id, entry.relative_path) in proven for entry in item.files):
+            if retained == directory and all(_proof_still_applies(directory, entry, proven) for entry in item.files):
                 # The verified bytes *are* the target: this generation is being
                 # rebuilt as itself (a repair, or a no-op), so writing would
                 # only rewrite identical bytes.

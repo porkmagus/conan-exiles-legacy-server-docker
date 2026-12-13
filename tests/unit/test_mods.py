@@ -622,3 +622,18 @@ def test_workshop_download_scans_missing_items_once(paths, make_settings, log, t
     client._invoke = fake_invoke  # type: ignore[method-assign]
     client.workshop_download((111, 222), install_dir)
     assert scans == [(111, 222)]
+
+
+def test_staged_noop_rejects_manual_same_size_edit_before_activation(paths, fake_steam, make_settings, log):
+    manager = ModManager(make_settings(), paths, fake_steam, log)
+    selected = ModSelection(managed=True, ids=(111,))
+    generation = manager.sync(selected)
+    plan = manager.stage(selected)
+    assert plan.no_work
+    pak = generation.directory / "111" / generation.files[0].relative_path
+    before = pak.stat()
+    flip_byte(pak)
+    os.utime(pak, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ModsError, match="active generation changed"):
+        manager.finish_plan(plan)
+    assert paths.modlist.read_text().splitlines() == generation.modlist_lines()
