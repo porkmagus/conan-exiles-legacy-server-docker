@@ -26,6 +26,12 @@ Suggested topics:
 
 ## 1. Prepare the version
 
+Repository owners configure a required PR review and required CI on `main`,
+restrict direct pushes and bypasses, and restrict the `release` environment
+to `main` with required reviewer approval and self-review prevention.
+Review current settings before dispatching a package-writing workflow.
+[Release evidence policy](development/release-evidence-policy.md).
+
 1. `src/cond/__init__.py` → `__version__ = "X.Y.Z"` (or keep it if the candidate
    is a pure rebuild).
 2. `CHANGELOG.md` → move `Unreleased` items under the version, date them.
@@ -53,8 +59,8 @@ The job:
 
 **Record the digest.** Everything downstream is keyed to it.
 
-Pushing a tag like `vX.Y.Z-rc.1` triggers the same workflow, with the version
-taken from the tag.
+Dispatch candidate builds from `main` after CI succeeds on its exact commit.
+Record the candidate run ID together with the digest.
 
 ## 3. Make it pullable
 
@@ -94,7 +100,12 @@ Then, on a disposable host with a Legacy client:
 - [ ] `conand backup`, `conand restore --yes` on a stopped server (G9)
 - [ ] Kill the game process twice; it comes back (G7)
 
-Write the evidence into the release notes. If a gate is skipped, say so there.
+Record the digest, build and results for the short functional checks in a
+sanitized evidence link. Dispatch **Accept release artifact** on `main` with
+the candidate run ID, digest, evidence link and completed checks. The workflow
+checks the exact digest's provenance, SBOM and smoke behavior, then records an
+acceptance run ID. Record incomplete checks explicitly and wait for the required
+short checks before accepting the artifact.
 
 ## 5. Promote
 
@@ -104,11 +115,13 @@ Actions → **Promote release** → *Run workflow*:
 | --- | --- |
 | source_version | `X.Y.Z-rc.1` |
 | expected_digest | the digest from step 2 |
+| acceptance_run_id | successful acceptance run ID from step 4 |
 | target_version | `X.Y.Z` |
 | publish_latest | `true` only if this is the release you want new users to get |
 | confirm | `promote` |
 
-The job verifies that `source_version` still resolves to `expected_digest`, then
+The job verifies completed acceptance and candidate evidence for the digest,
+then confirms that `source_version` still resolves to `expected_digest` and
 copies that manifest to the target tag with `skopeo` and re-checks the result.
 The copy is byte-identical, so the stable tag carries the same digest you pasted;
 `imagetools create` is deliberately not used because it wraps a single-manifest
@@ -122,6 +135,9 @@ Result:
 - the image's OCI `version` label still says `X.Y.Z-rc.1`, because that is what
   was built. That is intentional: the **tag** records the release decision, the
   **label** records the build. Note the mapping in the release.
+
+The **Retag latest** dispatch also requires the successful acceptance run ID
+for the exact digest being retagged.
 
 ## 6. Publish the release
 

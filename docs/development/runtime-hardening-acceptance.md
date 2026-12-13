@@ -2,8 +2,8 @@
 
 Candidate version suggestion is **v1.6.0**, for the intentional fail-closed
 selection change, offline CLI mutation rule, and durable storage semantics.
-**No-go for production promotion** until the hosted candidate checks, native
-acceptance and unresolved high-impact data/release findings have been reviewed.
+Use the [PR #24 remediation report](pr24-remediation.md) for the current
+merge, candidate and promotion recommendation.
 
 ## Reproduce the automated evidence
 
@@ -36,8 +36,7 @@ heartbeats and restart paths. No Conan executable or production data enters
 those tests. Existing tests also exercise local SQLite WAL backup/restore,
 checksum and path rejection, archive retention, mock remote retry, malformed
 network input, process escalation, online collection policies and brake reset.
-Additional interrupted-cache coverage is targeted at item-record write failure.
-Full power-loss, quota and concurrent-operation fault injection remain open.
+See the remediation report for expanded interruption, storage and concurrency evidence.
 
 On a Linux/AMD64 Docker runner, use the same Docker and S3 integration commands
 defined in [CI](../../.github/workflows/ci.yml) and
@@ -45,7 +44,7 @@ defined in [CI](../../.github/workflows/ci.yml) and
 Hosted integration runs use disposable mock stores and a throwaway registry.
 They do not provide native Wine/UE4 acceptance.
 
-## Results
+## Historical audit results
 
 Local Python 3.14.11 passed 763 unit tests in 22.77 seconds. Ruff, compileall,
 shell syntax and ShellCheck, documentation, workflow structure, Compose settings
@@ -80,16 +79,15 @@ vulnerabilities in the local run. [Hosted run and artifacts](https://github.com/
   and the incident's known-good 44-item pack only if its exact versions are
   available. Identify any substituted pack separately.
 - [ ] Test disposable world backup/restore, including DB integrity and expected
-  in-world content. Run a 24–72 hour soak with resource and loop-lag sampling as
-  the host permits. Track game child exits, Docker restarts, anonymous memory,
-  file cache, and OOM events separately.
+  in-world content. During these checks record game child exits, Docker
+  restarts, anonymous memory, file cache and OOM events separately.
 - [ ] Repeat upgrade and rollback against copies of the intended storage. Stop
-  the candidate and restore the previous pinned image digest and previous
-  ordered selection. Preserve the cache volume. Inspect the modlist and hash
+  the candidate, resolve any pending transaction with that same image, and
+  restore the previous pinned digest and ordered selection. Preserve the cache volume. Inspect the modlist and hash
   lock. Older runtimes can re-fetch items beyond retained rollback history.
 - [ ] Remove the isolated stack and its disposable storage. Retain sanitized
   evidence of results and unresolved limits. Use the owner-controlled
   [release runbook](../release-runbook.md) only after approval.
 
-No native login, character creation, production mod compatibility, soak,
-production backup restore, or production deploy was executed in this audit.
+The historical audit ran no native login, character creation, production mod
+compatibility, production backup restore or production deployment.

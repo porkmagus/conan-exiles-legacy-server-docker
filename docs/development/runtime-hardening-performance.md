@@ -100,8 +100,8 @@ docker buildx imagetools inspect --raw \
 
 Native Steam metadata and transfer latency, Wine/UE4 boot, effective cache
 allocation and reflink coverage on production filesystems, game RSS, idle CPU
-and real A2S latency need an isolated AMD64 host. A client, representative
-world and longer soak are required to measure save and backup interference.
+and real A2S latency need an isolated AMD64 host. A representative world and
+a short save and backup exercise can measure workload interference.
 Candidate image builds and vulnerability results come from hosted CI.
 Compressed registry size and unpacked image size require distinct reports at
 the same digest. No image-size or native start-time improvement is asserted.

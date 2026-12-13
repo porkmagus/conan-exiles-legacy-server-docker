@@ -1,5 +1,8 @@
 # Independent runtime audit
 
+The [PR #24 remediation report](pr24-remediation.md) records the current
+status and regression evidence for these historical findings.
+
 Reviewed on 2026-12-13 at [7ac5d53200a7a207b97a7ee1a501b843cf0d8105](https://github.com/porkmagus/conanexileslegacy/tree/7ac5d53200a7a207b97a7ee1a501b843cf0d8105) in the Conan Exiles Legacy fork, `porkmagus/conanexileslegacy`. All repository paths and line numbers below refer to that revision.
 
 The first fixes should protect world data during restore and migration, keep the offsite copy recoverable after retries or pruning, and tighten the release and root-startup trust boundaries. The ledger is ordered by priority. **P1** covers credible data loss, credential disclosure, or a privileged trust boundary. **P2** covers reliability, verification, and defense-in-depth gaps. **P3** covers tooling and operator-facing discrepancies. Every item is open at the audited revision.

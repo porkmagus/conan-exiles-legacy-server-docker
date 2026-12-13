@@ -1,5 +1,8 @@
 # Speed/stability/efficiency pass — evidence log (2026-12-12)
 
+> Historical engineering record. Follow the [current acceptance checklist](runtime-hardening-acceptance.md)
+> for release decisions. Endurance monitoring is optional and owner-managed.
+
 This pass integrated five workstreams onto `feat/speed-stability-pass` in one
 session: supervisor/worker concurrency robustness, workshop integrity and
 startup efficiency, backup/remote/retention integrity, observability, and a

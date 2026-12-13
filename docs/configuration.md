@@ -451,3 +451,12 @@ Values are logged only for keys the runtime considers non-secret. Anything whose
 name contains `password`, `secret`, `token` or `key` is printed as `***`. RCON
 passwords are not passed on a command line (they would show in `ps` and in
 `docker inspect`); the CLI reads them from the environment.
+
+`RCON_PASSWORD_FILE` can point to a small UTF-8 secret file readable by the service UID. Leave `RCON_PASSWORD` empty when using it.
+
+
+The root Compose file uses `STOP_GRACE_SECONDS` (180 by default) for both
+the container stop grace and the supervisor budget. Set the same value in any
+custom stack if you change its stop grace. The runtime reserves time for
+escalation and bounds its wait for the shutdown backup. Use scheduled backups
+for recovery when a short stop budget expires.

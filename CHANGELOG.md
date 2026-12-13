@@ -5,11 +5,34 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Restore, security and release readiness
+
+- Hold lifecycle exclusion through offline restore, import, repair, Steam
+  mutations and cache cleanup. Resume interrupted world changes with
+  `conand restore --recover --yes` using the durable undo set.
+- Verify archive file sets and SHA-256 hashes before applying them. Allow a
+  missing local checksum sidecar only with the explicit opt-in, and keep
+  staging and default redacted bundle output private.
+- Preserve encrypted upload material across retries, reconcile ambiguous
+  remote commits, and retain recoverable backups when remote metadata is
+  missing or contradictory.
+- Scope privileged volume adoption to the mounted roots and keep ownership
+  records in private container state. Honor `SKIP_OWNERSHIP_FIX` on all
+  data mounts and verify the SteamCMD bootstrap hash before extraction.
+- Bound runtime log backpressure, shutdown work, RCON deadlines and metrics
+  request concurrency. Claim maintenance requests before decoding and
+  acknowledge the result in status.
+- Read `RCON_PASSWORD_FILE` and validate effective ports through startup and
+  `conand config validate`. Keep optional listeners private by default.
+- Require reviewed main source, exact candidate digest and short functional
+  acceptance evidence for promotion and latest retags.
+
 ### Durable Workshop cache and exact activation
 
 - Retain verified Workshop PAKs independently of rollback generations. Seed
   from surviving generations before pruning and report superseded objects
-  with `conand mods cache`.
+  with `conand mods cache`. Repair a damaged record from a verified retained
+  generation only when its content and version evidence agree.
 - Block launch when startup cannot apply a configured selection. Preserve the
   old modlist and report the requested and retained IDs. A failed automatic
   refresh can relaunch the same verified manual selection.

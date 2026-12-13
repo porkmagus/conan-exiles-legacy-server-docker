@@ -172,6 +172,40 @@ The install on disk stays at the new build; the world is what gets rolled back.
 If you also need the old binaries, that is a Steam depot question, not a
 backup question — and Steam only serves the current Legacy build.
 
+## Recover an interrupted restore or import
+
+A restore or import stages replacement files, saves an undo copy of each
+overwritten file and SQLite sidecar, and syncs the transaction journal before
+the first replacement. The journal stays under `server-files/conand` (or the
+corresponding server volume). Startup and offline writes refuse to proceed
+while that journal is present.
+
+Keep the volume, its `world-undo-*` directory and the pre-change backup.
+With the server stopped, use the same image version that began the operation.
+
+```bash
+docker compose stop
+docker compose run --rm --no-deps conan restore --recover --yes
+```
+
+Interrupted staging or apply recovers the previous files. Recovery verifies an
+already committed change before clearing its journal. The same command can be
+repeated if interrupted. If it cannot finish, keep the journal and archives,
+fix available space or permissions, and retry. A legacy `portable-import.json`
+journal lacks per-file undo data. Keep it for manual review and recover from
+its recorded safety archive before moving it aside.
+
+Resolve all pending operations before downgrading. Older images do not check
+the new journal and can start a partially replaced world. Use supported local
+filesystems with advisory locks, atomic replacement and directory fsync. A
+restore requires room for extracted data, adjacent staged files and the undo
+copies in addition to the safety archive.
+
+For a trusted older schema-1 archive missing its outer checksum sidecar, preview
+with `--allow-unverified` and include `--yes` when ready to apply. A present
+invalid or contradictory checksum still fails. Manifest member names, sizes
+and content hashes are checked for both options.
+
 ## Testing your backups
 
 A backup you have never restored is a hope. Once, on a disposable copy:

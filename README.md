@@ -459,7 +459,7 @@ exercised against the real Legacy depot on a native AMD64 host (install, config,
 Workshop, restart, crash recovery, save-on-stop, backup/restore); v1.2 added
 encrypted offsite backups, remote restore, metrics and storage management. v1.3
 adds portability, mod locks, profiles, admin/repair and the Ubuntu 26.04 / Wine 10
-/ Python 3.14 runtime — its native client, real-provider migration and soak gates
+/ Python 3.14 runtime — its native client and real-provider migration checks
 are open, and listed in the [evidence log](docs/development/v1.3-evidence.md) and
 [handoff](docs/development/v1.3-release-handoff.md). Nothing is marked passed
 without evidence.

@@ -1,5 +1,8 @@
 # Runtime performance sprint — evidence
 
+> Historical engineering record. Follow the [current acceptance checklist](runtime-hardening-acceptance.md)
+> for release decisions. Endurance monitoring is optional and owner-managed.
+
 Baseline: `main` at `04c8aa6d096556b370de43bdfe6ba03916a1aa4a` (all seven CI
 jobs green, run 48936726786, 492 unit tests). Every number below was measured in
 this pass or is explicitly marked unavailable.
