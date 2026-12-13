@@ -76,7 +76,9 @@ def test_a_fatal_marker_is_counted_separately_from_asset_warnings():
     classifier.feed(FATAL_LINE)
     summary = classifier.summary()
     assert summary["fatal_events"] == 1
-    assert summary["last_fatal"] == FATAL_LINE
+    # The message is kept, and the source position is reported separately -
+    # ``last_fatal`` must never be only "the last line that matched".
+    assert "Assertion failed: IsValid()" in summary["last_fatal"]
     assert summary["missing_package_events"] == 5
 
 
@@ -149,3 +151,59 @@ def test_reset_starts_a_clean_slate_for_a_new_process():
     summary = classifier.summary()
     assert summary["missing_package_events"] == 0
     assert summary["fatal_events"] is None
+
+# ---------------------------------------------------------------------------
+# the incident fixture: a real multi-line UE4 AsyncLoading block
+# ---------------------------------------------------------------------------
+from pathlib import Path  # noqa: E402
+
+from cond.logscan import summarise  # noqa: E402
+
+FIXTURE = Path(__file__).parent / "fixtures" / "ue4-asyncloading-usesrgb.log"
+
+
+def fixture_summary() -> dict:
+    return summarise(FIXTURE.read_text(encoding="utf-8").splitlines())
+
+
+def test_the_incident_fixture_counts_every_missing_package_event():
+    summary = fixture_summary()
+    assert summary["missing_package_events"] == 117
+    groups = {item["namespace"]: item for item in summary["namespaces"]}
+    assert groups["GCam"]["count"] == 108
+    # Engine-owned paths requested by a mod asset belong to the requester.
+    assert groups["SudoExile"]["count"] == 7
+    assert groups["SudoExile"]["kind"] == "shared"
+    assert summary["shared_namespaces"] == ["SudoExile"]
+    # Two engine-only references name no mod at all and stay unmapped.
+    assert summary["missing_package_unmapped"] == 2
+    assert summary["mod_mapping"] == "unknown"
+
+
+def test_the_fatal_block_becomes_one_meaningful_signature():
+    summary = fixture_summary()
+    assert summary["fatal_events"] == 1
+    signature = summary["fatal_signatures"][0]
+    assert signature["message"] == "Could not find SuperStruct UseSRGB to create UseSRGB"
+    assert signature["source"] == "AsyncLoading.cpp:3485"
+    assert signature["thread"] == "FAsyncLoadingThread"
+    # The dependency chain is what an operator can act on, not the callstack.
+    assert any("Missing Dependency" in entry for entry in signature["dependency_chain"])
+    assert any("EA_W_ColorPicker_Abstract" in entry for entry in signature["dependency_chain"])
+    assert summary["thread_crashes"] == {"FAsyncLoadingThread": 1}
+
+
+def test_the_fatal_block_is_not_reported_as_asset_noise():
+    summary = fixture_summary()
+    assert summary["missing_package_events"] == 117
+    assert summary["fatal_events"] == 1, "one block is one event, not one per marker line"
+    assert summary["warning_signatures"] is None
+
+
+def test_a_repeated_fatal_block_is_counted_as_one_signature_per_attempt():
+    lines = FIXTURE.read_text(encoding="utf-8").splitlines()
+    summary = summarise([*lines, *lines])
+    assert summary["fatal_events"] == 2
+    signature = summary["fatal_signatures"][0]
+    assert signature["count"] == 2
+    assert signature["message"] == "Could not find SuperStruct UseSRGB to create UseSRGB"

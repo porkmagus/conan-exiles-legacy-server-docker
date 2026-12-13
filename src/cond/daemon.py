@@ -93,7 +93,15 @@ from .maintenance import (
     next_threshold,
 )
 from .metrics import MetricsService, ResourceEvent
-from .mods import Generation, ModManager, ModPlan, PreparedMods, read_mods_state, record_mods_failure
+from .mods import (
+    Generation,
+    ModManager,
+    ModPlan,
+    PreparedMods,
+    StagedPlan,
+    read_mods_state,
+    record_mods_failure,
+)
 from .paths import Paths
 from .progress import StartupProgress, format_duration
 from .rcon import broadcast as rcon_broadcast
@@ -152,6 +160,11 @@ class ModCheckResult:
     changed: bool
     prepared: PreparedMods | None = None
     signature: Any = None
+    # How the answer was reached: "metadata" (Steam agreed the items are the
+    # ones we hold), "unknown" (no upstream answer, local bytes preserved),
+    # "collection" (collection signature) or "local" (verified locally only).
+    freshness: str = "local"
+    checked: int | None = None
 
 
 @dataclass
@@ -1688,7 +1701,6 @@ class Daemon:
                         reason=error.message,
                     )
                 else:
-                    shutil.rmtree(prepared.staging, ignore_errors=True)
                     self._mods_applied(result)
                     return result.generation
                 finally:
@@ -1696,10 +1708,21 @@ class Daemon:
             else:
                 self.log.info("mods: discarding the prepared candidate", reason=reason)
                 shutil.rmtree(prepared.staging, ignore_errors=True)
-        self._workshop_stage(selection.ids)
-        self._enter(State.PREPARING_MODS, f"{len(selection.ids)} workshop item(s)")
+        return self._sync_selection(selection)
+
+    def _sync_selection(self, selection: ModSelection) -> Generation | None:
+        """Resolve local bytes, download only the delta, activate, report.
+
+        The stage line is rendered from the same :class:`StagedPlan` the sync
+        then executes, so the counts an operator reads cannot drift from the
+        work that runs. Nothing is activated until every requested item is
+        verified, and a failure leaves the previous generation untouched.
+        """
+        plan = self.mod_manager.stage(selection)
+        self._workshop_stage(plan)
+        self._enter(State.PREPARING_MODS, f"{plan.requested} workshop item(s)")
         try:
-            result = self.mod_manager.sync_with_plan(selection)
+            result = self.mod_manager.finish_plan(plan)
         except (ModsError, SteamError) as error:
             if self._mods_failure_keeps_previous(error):
                 return None
@@ -1707,32 +1730,42 @@ class Daemon:
         self._mods_applied(result)
         return result.generation
 
-    def _workshop_stage(self, ids: tuple[int, ...]) -> None:
-        """Stage 3 line plus the per-item batch size.
+    def _workshop_stage(self, plan: StagedPlan) -> None:
+        """Render the Workshop stage line from a resolved plan.
 
-        ``local content`` is a hint, not a verification: it only says SteamCMD
-        already holds files for that item, which is why the mod pipeline still
-        hashes everything it stages.
+        Every number here is an observation about local bytes: ``local_verified``
+        items were hash-checked and copied into staging, ``transfer_needed`` is
+        the exact remainder that will be asked of SteamCMD. It is never derived
+        from SteamCMD's own cache count — that hint is not a verification, and
+        trusting it is how a "0 with local content" line appears above a 43 GB
+        re-download.
         """
-        total = len(ids)
-        present = 0
-        probe = getattr(self.steam, "workshop_item_present", None)
-        if probe is not None and total:
-            for item in ids:
-                try:
-                    if probe(item, self.paths.root):
-                        present += 1
-                except OSError:  # pragma: no cover - an unreadable cache is not fatal
-                    continue
-        self.progress.expect_items(total, requested=total, order=list(ids), cached=present)
-        if not total:
+        if not plan.requested:
+            self.progress.expect_items(0, requested=0, order=[])
             self.progress.stage("Workshop", "no managed Workshop items")
             return
-        pending = total - present
-        self.progress.stage(
-            "Workshop",
-            f"{total} requested | {present} with local content | {pending} require transfer",
+        freshness = self.mod_freshness_label()
+        self.progress.workshop_resolution(
+            requested=plan.requested,
+            local_verified=plan.local_verified,
+            transfer_needed=len(plan.needs_download),
+            order=list(plan.selection.ids),
+            rejected=plan.rejected,
+            freshness=freshness,
+            source=plan.selection.source,
         )
+        for mod_id, reason in plan.rejected.items():
+            self.log.warn(
+                "mods: local copy rejected; it will be downloaded again",
+                mod_id=mod_id,
+                reason=reason,
+            )
+
+    def mod_freshness_label(self) -> str:
+        """How current the local bytes are *believed* to be — never a promise."""
+        if self.settings.mods_update_check or self.settings.mods_check_interval:
+            return "checked"
+        return "assumed-current"
 
 
     def _prepared_rejection(self, prepared: PreparedMods, selection: ModSelection, build: str | None) -> str | None:
@@ -1811,13 +1844,11 @@ class Daemon:
             ) from error
         self.last_collection = resolved
         try:
-            result = self.mod_manager.sync_with_plan(chosen)
+            return self._sync_selection(chosen)
         except (ModsError, SteamError) as error:
             if self._mods_failure_keeps_previous(error):
                 return None
             raise ModsError(error.message, hint=error.hint) from error
-        self._mods_applied(result)
-        return result.generation
 
     def _mods_failure_keeps_previous(self, error: ConanError) -> bool:
         """Report a mod failure. Returns True when the previous set can keep running."""
@@ -1857,11 +1888,14 @@ class Daemon:
         )
         requested = self.progress.requested or len(self.progress.item_order)
         if requested:
+            verified = len(result.generation.ids)
             self.progress.workshop_summary(
-                resolved=requested - len(result.skipped),
+                verified=verified,
                 total=requested,
-                cached=self.progress.cached,
+                newly_fetched=result.fetched,
+                reused=result.reused,
                 failed=len(result.skipped),
+                generation=result.generation.generation_id,
             )
         self.progress.stage(
             "Mod generation",
@@ -2159,8 +2193,10 @@ class Daemon:
                     self.child = None
                     self._record_loop_lag(loop_started)
                     continue
-                if not self._handle_crash(exited):
+                stale_pid = self.child.pid() if self.child is not None else None
+                if not self._handle_crash(exited, game_pid=stale_pid):
                     self.child = None
+
                 self._record_loop_lag(loop_started)
                 continue
 
@@ -2196,9 +2232,19 @@ class Daemon:
             if pid == 0:
                 return
 
-    def _handle_crash(self, exit_code: int) -> bool:
-        """Return True when a restart should be attempted."""
-        self._publish(health_ok=False, health_error=f"process exited with {exit_code}")
+    def _handle_crash(self, exit_code: int, *, game_pid: int | None = None) -> bool:
+        """Return True when a restart should be attempted.
+
+        ``game_pid`` is the pid that *was* running: the caller has already
+        dropped its ``Child`` handle, so nothing here can report a stale pid as
+        the live server.
+        """
+        self._publish(
+            health_ok=False,
+            health_error=f"process exited with {exit_code}",
+            game_pid=None,
+        )
+
         signal_name = _signal_name(exit_code)
         self._publish(
             last_exit_code=exit_code,
@@ -2210,7 +2256,8 @@ class Daemon:
         else:
             self.log.error("game process exited", code=exit_code, signal=signal_name or "none")
         now = self.timing.now_delay()
-        report = self._write_crash_report(exit_code, signal_name)
+        report = self._write_crash_report(exit_code, signal_name, game_pid=game_pid)
+
         count, locked = self.brake.record(
             self.timing.wall(),
             exit_code=exit_code,
@@ -2293,7 +2340,10 @@ class Daemon:
     # ------------------------------------------------------------------
     # crash evidence and operator recovery
     # ------------------------------------------------------------------
-    def _write_crash_report(self, exit_code: int, signal_name: str | None) -> str:
+    def _write_crash_report(
+        self, exit_code: int, signal_name: str | None, *, game_pid: int | None = None
+    ) -> str:
+
         """Write one bounded, redacted crash report. Returns its file name.
 
         The report is evidence, not a diagnosis: it records what the runtime
@@ -2323,7 +2373,14 @@ class Daemon:
             "exit_signal": signal_name,
             "build": self.state.build,
             "generation": self.state.generation,
-            "game_pid": (child.pid() if child is not None else None),
+            "game_pid": game_pid if game_pid is not None else (child.pid() if child is not None else None),
+            "game_pid_state": "exited" if game_pid is not None else None,
+            "game_rss": None,
+            "game_rss_note": (
+                "no game RSS sample: the process had already exited when the report "
+                "was written and the runtime does not poll /proc in the supervision "
+                "loop; use the cgroup numbers below"
+            ),
             "health": {
                 "ok": self.state.health_ok,
                 "checked_at": self.state.health_checked_at,
@@ -2334,6 +2391,11 @@ class Daemon:
             "startup": self.progress.snapshot(),
             "game_log": self.game_log.summary(),
             "cgroup": _cgroup_memory(),
+            "measurements": {
+                "taken_at": self.timing.wall(),
+                "source": "/sys/fs/cgroup + runtime observation",
+                "process_exit": {"code": exit_code, "signal": signal_name},
+            },
             "last_lines": [line[:400] for line in recent[-CRASH_REPORT_LINES:]],
         }
         try:
@@ -2523,11 +2585,22 @@ class Daemon:
             return self.steam.app_info()
 
     def _mods_check_job(self) -> ModCheckResult:
-        """Worker job: detect a change and, for a manual list, prepare a candidate.
+        """Worker job: detect a *change*, without downloading the whole pack.
 
-        The candidate is downloaded and hashed once. When it differs from the
-        active generation it is retained, so maintenance activates those bytes
-        instead of downloading and hashing the same pack again.
+        The order matters and is the whole point of this job:
+
+        1. Resolve the selection against verified local bytes. If the local set
+           is intact and Steam says no item was updated since we last looked,
+           there is no change and nothing is transferred.
+        2. Ask Steam's public metadata for the items' ``time_updated``. That is
+           a change *hint*, never proof: it decides whether to download, and the
+           content hashes still decide what gets activated.
+        3. Download only the items whose hint changed, seed the rest from the
+           same verified generations, and prepare one candidate from the result.
+
+        When metadata is unavailable the answer is "freshness unknown" and the
+        last verified bytes are preserved. Downloading forty mods because a
+        metadata endpoint is down would be the incident again.
         """
         selection = self.settings.mods
         if not selection.managed:
@@ -2536,24 +2609,97 @@ class Daemon:
             resolved = self.workshop.resolve_collection(selection.collection_id)
             cached = CollectionCache(self.paths.collection_cache).load(selection.collection_id)
             changed = cached is None or cached.signature() != resolved.signature()
-            return ModCheckResult("collection", changed, signature=resolved.signature())
+            return ModCheckResult(
+                "collection", changed, signature=resolved.signature(), freshness="collection"
+            )
         if not selection.ids:
             return ModCheckResult("manual", False)
         active = self.mod_manager.active_generation()
         if active is None:
             return ModCheckResult("manual", False)
-        staging = self.paths.staging_dir / f"prepared-{int(self.timing.wall())}-{os.getpid()}"
-        shutil.rmtree(staging, ignore_errors=True)
+
+        from .modcache import ModCache
+
+        cache = ModCache(self.paths, self.log)
+        index = cache.load()
+        plan = self.mod_manager.stage(selection)
         try:
-            self.mod_manager.download_only(selection.ids, staging)
-            prepared = self.mod_manager.prepare(selection, staging, build=self.steam.installed_build())
+            if plan.rejected:
+                self.log.warn(
+                    "mods: a local copy no longer verifies; it will be re-fetched",
+                    items=", ".join(map(str, plan.rejected)),
+                )
+            stale, freshness = self._stale_items(selection.ids, index, cache)
+            if not stale and not plan.needs_download:
+                self.log.info(
+                    "mods: no upstream change detected",
+                    items=len(selection.ids),
+                    freshness=freshness,
+                )
+                return ModCheckResult("manual", False, freshness=freshness, checked=len(selection.ids))
+            targets = tuple(dict.fromkeys((*plan.needs_download, *stale)))
+            self.log.info(
+                "mods: change detected",
+                items=len(targets),
+                freshness=freshness,
+                reason="local copy missing or upstream metadata moved",
+            )
+            self.mod_manager.download_only(targets, plan.staging)
+            prepared = self.mod_manager.prepare(
+                selection, plan.staging, build=self.steam.installed_build()
+            )
         except (SteamError, ModsError):
-            shutil.rmtree(staging, ignore_errors=True)
+            shutil.rmtree(plan.staging, ignore_errors=True)
             raise
         if prepared.fingerprint == active.generation_id:
-            shutil.rmtree(staging, ignore_errors=True)
-            return ModCheckResult("manual", False)
-        return ModCheckResult("manual", True, prepared=prepared)
+            shutil.rmtree(plan.staging, ignore_errors=True)
+            self.log.info(
+                "mods: refreshed bytes match the active generation",
+                generation=active.generation_id,
+                freshness=freshness,
+            )
+            return ModCheckResult("manual", False, freshness=freshness, checked=len(selection.ids))
+        return ModCheckResult(
+            "manual",
+            True,
+            prepared=prepared,
+            freshness=freshness,
+            checked=len(selection.ids),
+        )
+
+    def _stale_items(
+        self, ids: tuple[int, ...], index: Any, cache: Any
+    ) -> tuple[list[int], str]:
+        """Items Steam says changed since we last looked, plus the freshness label.
+
+        A local item with no recorded ``time_updated`` is adopted as the baseline
+        without transferring: we hold verified bytes, we have no evidence they
+        are wrong, and an upgrade migration must not cost a full-pack download.
+        The operator's explicit refresh (``conand mods apply --force``) is the
+        deliberate way to re-fetch everything regardless of the hints.
+        """
+        client = self.workshop
+        try:
+            metadata = client.published_file_details(list(ids))
+        except ConanError as error:
+            self.log.warn(
+                "mods: upstream metadata unavailable; keeping locally verified bytes",
+                reason=error.message,
+            )
+            return [], "unknown"
+        stale: list[int] = []
+        observed: dict[int, int] = {}
+        for item_id, entry in metadata.items():
+            if entry.time_updated is None:
+                continue
+            observed[item_id] = int(entry.time_updated)
+            known = index.get(item_id)
+            if known is None or known.time_updated is None:
+                continue
+            if known.time_updated != entry.time_updated:
+                stale.append(item_id)
+        cache.record_freshness(observed, checked_at=self.timing.wall())
+        return stale, "metadata"
 
     def _maybe_start_update_check(self, now: float, *, force: bool = False) -> bool:
         if not force and (not self.settings.auto_update or now < self.next_update_check):
@@ -2834,23 +2980,24 @@ def _signal_name(exit_code: int) -> str | None:
 def _cgroup_memory() -> dict[str, Any] | None:
     """Read the container's memory counters when they are observable.
 
-    Also reports the cgroup's own ``oom_kill`` counter. It is *not* an answer to
-    "why did it die": a non-zero value is evidence of a kill, a zero value is
-    not evidence of the absence of memory pressure, and no reading here can
-    attribute a crash to memory.
+    Also reports the cgroup's own ``oom_kill`` counter and the anonymous/file
+    split from ``memory.stat``. None of it is an answer to "why did it die":
+    a non-zero ``oom_kill`` is evidence of a kill, a zero value is not evidence
+    of the absence of memory pressure, and a high peak with a cache-heavy
+    workload is normal. Nothing here can attribute a crash to memory, and the
+    report says so rather than implying it.
     """
     root = Path("/sys/fs/cgroup")
-    report: dict[str, Any] = {"source": str(root)}
+    report: dict[str, Any] = {"source": str(root), "read_at": time.time()}
+    for name, key in (("memory.peak", "peak_bytes"), ("memory.current", "current_bytes")):
+        try:
+            report[key] = int((root / name).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            report[key] = None
     try:
-        peak = (root / "memory.peak").read_text(encoding="utf-8").strip()
-        report["peak_bytes"] = int(peak)
+        report["limit_bytes"] = int((root / "memory.max").read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
-        report["peak_bytes"] = None
-    try:
-        current = (root / "memory.current").read_text(encoding="utf-8").strip()
-        report["current_bytes"] = int(current)
-    except (OSError, ValueError):
-        report["current_bytes"] = None
+        report["limit_bytes"] = None
     events: dict[str, int] = {}
     try:
         for line in (root / "memory.events").read_text(encoding="utf-8").splitlines():
@@ -2860,9 +3007,27 @@ def _cgroup_memory() -> dict[str, Any] | None:
     except OSError:
         events = {}
     report["events"] = events or None
+    # anon vs file is what separates "the game allocated this" from "the page
+    # cache made the peak look big"; both are counted in memory.current.
+    stat: dict[str, int] = {}
+    try:
+        for line in (root / "memory.stat").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition(" ")
+            if key in {"anon", "file", "kernel", "slab", "pgfault", "pgmajfault"} and value.strip().isdigit():
+                stat[key] = int(value.strip())
+    except OSError:
+        stat = {}
+    report["stat"] = stat or None
+    report["oom_kill"] = (events or {}).get("oom_kill")
+    report["attribution"] = "unproven"
+    report["note"] = (
+        "peak includes page cache; a high peak is not an OOM and oom_kill=0 is "
+        "not proof that memory pressure was absent"
+    )
     if not report["peak_bytes"] and not report["current_bytes"] and not events:
         return None
     return report
+
 
 
 def read_state(paths: Paths) -> RuntimeState | None:

@@ -17,7 +17,7 @@ and it is never executed.
 
 ```sh
 conand mods status --json          # what is active now
-conand mods lock                   # writes .conand/mod-locks/<generation>.json
+conand mods lock                   # writes conand/mod-locks/<generation>.json
 conand mods lock --output /backups/pack.json
 ```
 
@@ -62,7 +62,7 @@ Set `MOD_LOCK_FILE` to a lock's path. The runtime then:
 3. refuses a mismatch and leaves the previous generation active.
 
 ```sh
-MOD_LOCK_FILE=/conanexiles/.conand/mod-locks/9f1c2ab34d56.json
+MOD_LOCK_FILE=/conanexiles/conand/mod-locks/9f1c2ab34d56.json
 ```
 
 A pinned start never "unlocks itself" because Steam now serves different bytes.
@@ -103,7 +103,7 @@ serves now) or restore a bundle that contains the paks.
 ## Retention and disk
 
 * The active generation is always protected.
-* A generation referenced by any lock in `.conand/mod-locks/` is protected from
+* A generation referenced by any lock in `conand/mod-locks/` is protected from
   `MOD_KEEP_GENERATIONS` pruning and from `conand storage cleanup`.
 * Locks are never deleted automatically. Each retained generation costs its pak
   size on disk; remove a lock file (and then run `conand storage cleanup`) when

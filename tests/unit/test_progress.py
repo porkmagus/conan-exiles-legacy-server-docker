@@ -69,12 +69,36 @@ def test_per_item_lines_use_the_requested_order(progress):
 
 def test_workshop_summary_separates_local_content_from_transfer(progress):
     reporter, stream, _clock = progress
-    reporter.expect_items(49, requested=49, cached=48)
-    reporter.workshop_summary(resolved=49, total=49, cached=48, failed=0)
+    reporter.expect_items(50, requested=50, cached=49)
+    reporter.workshop_summary(
+        verified=50, total=50, newly_fetched=1, reused=49, failed=0, generation="abc123"
+    )
     out = [message(line) for line in lines(stream)]
     assert out[0] == (
-        "[WORKSHOP] 49/49 resolved | 48 already local (no transfer) | 1 transferred | 0 failed"
+        "[WORKSHOP] 50/50 verified | 1 newly fetched | 49 reused locally | 0 failed "
+        "| generation abc123 activated"
     )
+
+
+def test_workshop_resolution_line_states_verified_and_needed(progress):
+    reporter, stream, _clock = progress
+    reporter.workshop_resolution(requested=50, local_verified=49, transfer_needed=1, source="manual")
+    out = [message(line) for line in lines(stream)]
+    assert out[0].endswith(
+        "Workshop | 50 requested | 49 locally verified | 1 needs download | source manual"
+    )
+    snapshot = reporter.snapshot()
+    assert snapshot["requested"] == 50
+    assert snapshot["local_verified"] == 49
+    assert snapshot["transfer_needed"] == 1
+
+
+def test_workshop_resolution_never_renders_unknown_transfer_as_zero(progress):
+    reporter, stream, _clock = progress
+    reporter.workshop_resolution(requested=10, local_verified=0, transfer_needed=None)
+    out = [message(line) for line in lines(stream)]
+    assert "transfer need unknown" in out[0]
+    assert "0 needs download" not in out[0]
 
 
 def test_progress_without_a_denominator_reports_no_percentage(progress):

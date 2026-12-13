@@ -29,6 +29,7 @@ from pathlib import Path, PurePosixPath
 from .envcfg import Settings
 from .errors import BackupError, RestoreError
 from .fsutil import file_lock, free_bytes, human_bytes, lock_is_held
+from .layout import STATE_DIR_NAME, repair_modlist
 from .log import Logger
 from .mods import sha256_file
 from .paths import Paths
@@ -267,7 +268,12 @@ class BackupManager:
             for generation in sorted(self.paths.gens_dir.iterdir()):
                 manifest = generation / MANIFEST_NAME
                 if manifest.is_file():
-                    destination = payload / ".conand" / "mods" / "gens" / generation.name / MANIFEST_NAME
+                    # The visible state directory name: these manifest copies are
+                    # evidence for a human reading the archive, and a bundle from
+                    # an older build (".conand/…") still verifies and restores.
+                    destination = (
+                        payload / STATE_DIR_NAME / "mods" / "gens" / generation.name / MANIFEST_NAME
+                    )
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(manifest, destination)
                     entries.append(_entry(destination, payload))
@@ -508,6 +514,10 @@ class BackupManager:
         if modlist_source.is_file():
             jobs.append((modlist_source, self.paths.modlist))
         self._install_files(jobs)
+        # An archive written by an older build carries modlist entries that point
+        # into the legacy state directory. Rewrite them before the world is
+        # allowed to start, or the game cannot find a single pak.
+        repair_modlist(self.paths.modlist, self.log)
         for database in self._world_databases():
             _sqlite_quick_check(database, RestoreError)
 

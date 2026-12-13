@@ -157,8 +157,11 @@ What it does on first start:
 2. For `/conanexiles`, `/wine`, `/backups`, `/opt/steamcmd`: scan for files whose
    owner or group differs; only if some exist run `chown -R` **on that mount
    point**.
-3. Record the adopted ids in `/conanexiles/.conand/ownership.txt`. Later starts
+3. Record the adopted ids in `/conanexiles/conand/ownership.txt`. Later starts
    skip the scan entirely.
+   A volume created before the state directory was renamed from `.conand` to
+   `conand` is moved here, before anything starts: one atomic `mv` on the same
+   filesystem, so every file, owner and timestamp inside it is preserved.
 4. `setpriv --reuid/--regid --init-groups` and drop every capability before
    `conand` starts.
 
@@ -192,8 +195,9 @@ behaviour and the same named volumes. You do not need to change anything.
 To adopt the new features:
 
 1. Pull the new image (or build the candidate) and start it with the same
-   volumes. The runtime writes new files under `.conand/` only; it does not
-   migrate or delete world data.
+   volumes. The runtime writes new files under `conand/` only; it does not
+   delete world data. A volume from a build that used the hidden `.conand`
+   directory is migrated automatically on that first start.
 2. Pick one mod source: `MOD_IDS` (existing) or `MOD_COLLECTION_ID` (new). Never
    both. A collection is resolved on start; the first resolve writes
    `collection-cache.json`.

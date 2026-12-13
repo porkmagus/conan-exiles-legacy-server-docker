@@ -122,7 +122,7 @@ def test_mod_failure_keeps_the_previous_generation(
 
     fake_steam.fail_update = True
 
-    def down(ids: tuple[int, ...], install_dir: Path) -> None:
+    def down(ids: tuple[int, ...], install_dir: Path, **_kwargs) -> None:
         raise SteamError("steam is down")
 
     fake_steam.workshop_download = down  # type: ignore[method-assign]

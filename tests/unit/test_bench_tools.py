@@ -350,12 +350,14 @@ def test_noop_mod_sync_hashes_once_per_pak_and_copies_nothing(paths, log, make_s
     copies.clear()
     second = manager.sync_with_plan(selection)
     assert second.plan is not None and not second.plan.has_changes
-    # A verified no-op pays 2 hashes per pak (scan + hash proof of the existing
-    # target) and copies zero bytes: reuse is proven by content, never metadata.
-    assert len(hashes) == 6
+    # A verified no-op pays exactly one hash pass (the integrity proof of the
+    # retained generation), copies zero bytes and - the point of the hotfix -
+    # asks SteamCMD for nothing at all.
+    assert len(hashes) == 3
     assert copies == []
     assert links == []
-    assert len(fake_steam.workshop_calls) == 2  # one download per sync
+    assert len(fake_steam.workshop_calls) == 1  # only the cold sync downloaded
+    assert second.reused == 2 and second.fetched == 0
 
 
 def test_mods_diagnostics_hashes_only_with_verify(paths, log, make_settings, fake_steam, monkeypatch) -> None:

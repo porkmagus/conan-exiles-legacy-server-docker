@@ -46,7 +46,7 @@ value is a configuration error, not a silent fallback.
    again from the installed build and existing mod generations.
 5. **Result.** The plan, its reasons and the result are visible in
    `conand maintenance status` and recorded in
-   `/conanexiles/.conand/maintenance.json`.
+   `/conanexiles/conand/maintenance.json`.
 
 A scheduled restart does **not** re-download the game or the mods. SteamCMD runs
 only when the plan also carries a game update (or a mod reason triggered a
@@ -104,7 +104,7 @@ docker compose exec conan conand maintenance cancel
 ```
 
 A request has an id, is consumed once, and a replayed id is ignored. The request
-file lives at `/conanexiles/.conand/maintenance-request.json` with mode `0600`.
+file lives at `/conanexiles/conand/maintenance-request.json` with mode `0600`.
 `conand maintenance request` requires a running daemon to act on it; it reports
 `queued` immediately.
 
