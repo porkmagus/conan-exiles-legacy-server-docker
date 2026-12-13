@@ -1,6 +1,6 @@
 # Runtime hardening acceptance
 
-Candidate version suggestion is **v1.5.0**, for the intentional fail-closed
+Candidate version suggestion is **v1.6.0**, for the intentional fail-closed
 selection change, offline CLI mutation rule, and durable storage semantics.
 **No-go for production promotion** until the hosted candidate checks, native
 acceptance and unresolved high-impact data/release findings have been reviewed.
@@ -44,6 +44,20 @@ defined in [CI](../../.github/workflows/ci.yml) and
 [CONTRIBUTING](../../CONTRIBUTING.md). Review each candidate job individually.
 Hosted integration runs use disposable mock stores and a throwaway registry.
 They do not provide native Wine/UE4 acceptance.
+
+## Results
+
+Local Python 3.14.11 passed 763 unit tests in 22.77 seconds. Ruff, compileall,
+shell syntax and ShellCheck, documentation, workflow structure, Compose settings
+and OCI label checks passed. Compose passed 25 checks. The standalone
+Workshop harness passed all six gates.
+
+The hosted run at runtime commit `ac49c59e579e9be14dc577ee45a8c9cf45e3ba53`
+passed static checks, Python 3.14 unit tests, S3 service integration,
+AMD64 build and container smoke, Trivy, and the release promotion dry run.
+Trivy reported zero high or critical findings within the configured
+ignore-unfixed filter on both the audit image and published 1.5.0.
+The filter and advisory mode limit that result. [Hosted run and artifacts](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090674668).
 
 ## Manual gates on a disposable Linux/AMD64 stack
 

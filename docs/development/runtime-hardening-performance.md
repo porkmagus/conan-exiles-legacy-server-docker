@@ -79,6 +79,23 @@ rounding to 1.00. Tool-reported RSS reached 66 MiB through archive checks and
 with no real world data, network or concurrent game. Compression defaults
 were preserved.
 
+## Image measurements
+
+The hosted candidate inventory measured **2,698,553,439 unpacked bytes**.
+Its runtime inventory reports Ubuntu 26.04.1, Python 3.14.4 and Ubuntu Wine
+10.0. The published Linux/amd64 manifests total **990,377,222 compressed
+layer bytes** for 1.4.0 and **990,431,293** for 1.5.0, each with 12 layers.
+These totals exclude manifests and attestations. The draft CI candidate is
+a local CI image, so a comparable compressed registry value was unavailable.
+[Hosted inventory](https://github.com/porkmagus/conanexileslegacy/actions/runs/49090674668).
+
+```bash
+docker buildx imagetools inspect ghcr.io/porkmagus/conanexileslegacy:1.5.0
+docker buildx imagetools inspect --raw \
+  ghcr.io/porkmagus/conanexileslegacy@sha256:257abdac85bdd2958a17e72635a3ff4db3ea59de1909c067ca007ba1d2c30840 |
+  python3.14 -c 'import json,sys; print(sum(l["size"] for l in json.load(sys.stdin)["layers"]))'
+```
+
 ## Outstanding measurements
 
 Native Steam metadata and transfer latency, Wine/UE4 boot, effective cache

@@ -10,13 +10,17 @@ passed. [Original main CI](https://github.com/porkmagus/conanexileslegacy/action
 [PR #23 CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49074744565),
 [post-merge CI](https://github.com/porkmagus/conanexileslegacy/actions/runs/49088400744).
 
-The stable promotion run recorded the v1.4.0 source index digest
-`sha256:b6ba50ae7fe1c54b028aad3c45689e145aefc4cb8408920fa29edef2443afafc`
-and the Linux/amd64 image digest
+GHCR was inspected using its unprefixed SemVer tags. The incident deployment
+reported v1.4.0. The `1.4.0` tag resolved to the OCI index
+`sha256:59364e3fafd23e8a2c5febb68eef548cf7f64672b1005be6cb282fa20c80b29c`
+and Linux/amd64 manifest
+`sha256:6f671a73a0a297605108f38a0b75b9eeb73df3bf09b252c61cba5b819d7f97f0`.
+The already published `1.5.0` and `latest` both resolved to
+`sha256:b6ba50ae7fe1c54b028aad3c45689e145aefc4cb8408920fa29edef2443afafc`,
+with Linux/amd64 manifest
 `sha256:257abdac85bdd2958a17e72635a3ff4db3ea59de1909c067ca007ba1d2c30840`.
-The unauthenticated registry probe on this host returned `not found`; the
-recorded release workflow is the evidence for the digests. No release action
-was taken. [Candidate run](https://github.com/porkmagus/conanexileslegacy/actions/runs/49064693012),
+The recorded promotion moved `1.5.0-rc.1` to `1.5.0` and `latest` at the
+same digest before the audit. [Candidate run](https://github.com/porkmagus/conanexileslegacy/actions/runs/49064693012),
 [promotion run](https://github.com/porkmagus/conanexileslegacy/actions/runs/49065678125).
 
 Local host was Apple M4, Darwin 27.2.0 ARM64, APFS SSD. Python 3.14.11 with the
