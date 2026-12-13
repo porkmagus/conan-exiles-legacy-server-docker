@@ -89,22 +89,8 @@ jobs:
           python -m pip install --disable-pip-version-check pip-audit
           python -m pip_audit -r src/requirements.txt
 
-      - name: No secrets or build output committed
-        run: |
-          set -euo pipefail
-          if git ls-files | grep -Eq '(^|/)(\.env|\.venv|__pycache__|node_modules|.*\.pyc)$'; then
-            echo "tracked file that must not be committed:"
-            git ls-files | grep -E '(^|/)(\.env|\.venv|__pycache__|node_modules|.*\.pyc)$'
-            exit 1
-          fi
-          # Tests and docs use obviously fake fixtures ("integration-secret").
-          # The real risk is a literal secret in shipped code, compose files or
-          # workflows, so those are the paths that are checked.
-          if git grep -nE '(ADMIN_PASSWORD|RCON_PASSWORD|SERVER_PASSWORD)=[^$[:space:]]{8,}' \
-              -- src '*.yml' '*.yaml' ':!tests' ':!docs' ':!.github' ':!*.md' ':!*.example'; then
-            echo "a password value appears to be committed in shipped files"
-            exit 1
-          fi
+      - name: Tracked runtime password and build-output heuristics
+        run: python3 tools/check_tracked_files.py
 
   unit:
     # One interpreter, on purpose: the container ships Python 3.14 (a root-owned
@@ -224,7 +210,12 @@ jobs:
           print("labels ok:", {key: labels[key] for key in required})
           '
           docker run --rm --platform linux/amd64 "$IMAGE" --version
-          docker image inspect "$IMAGE" --format '{{json .Config.Healthcheck}}' | grep -q healthcheck
+          docker image inspect "$IMAGE" --format '{{json .Config.Healthcheck.Test}}' | python3 -c '
+          import json, sys
+          command = json.load(sys.stdin)
+          if not command or command[0] not in {"CMD", "CMD-SHELL"} or not any("conand healthcheck" in arg or arg == "healthcheck" for arg in command):
+              raise SystemExit("missing conand image healthcheck")
+          '
 
       # The userspace change (24.04 -> 26.04, Wine 9 -> 10, Python 3.12 -> 3.14)
       # is measured against a control build of the same Dockerfile. The control
@@ -302,30 +293,7 @@ jobs:
           set -euo pipefail
           docker run --rm --platform linux/amd64 --entrypoint /opt/conand/venv/bin/python "$IMAGE" \
             -c "import sys, boto3, prometheus_client; print('python', sys.version.split()[0], 'boto3', boto3.__version__)"
-          for command in "profile list --json" "config validate --json" "mods status --json" \
-                         "storage status --json" "doctor --json"; do
-            echo "--- conand $command"
-            # Through the entrypoint: it remaps the conan user to PUID/PGID, which
-            # a bare `--entrypoint conand` would skip.
-            docker run --rm --platform linux/amd64 \
-              -e ADMIN_PASSWORD=ci-password-1 \
-              "$IMAGE" $command > /tmp/out.json || true
-            python3 - <<'PY'
-          import json
-          data = json.load(open("/tmp/out.json"))
-          if isinstance(data, list):
-              print("json list, entries:", len(data))
-          else:
-              print("json keys:", sorted(data)[:8])
-          PY
-          done
-          # `status --json` is documented to print a sentence (not JSON) when the
-          # runtime has never started; assert that contract instead.
-          status_out="$(docker run --rm --platform linux/amd64 -e ADMIN_PASSWORD=ci-password-1 \
-            "$IMAGE" status --json 2>/dev/null || true)"
-          echo "--- conand status --json"
-          echo "$status_out"
-          grep -q "no runtime state" <<< "$status_out"
+          python3 tools/check_image_cli.py "$IMAGE"
 
       - name: SteamCMD 32-bit bootstrap works
         run: |
@@ -369,8 +337,9 @@ jobs:
       # One scan per image. The code-scanning SARIF is rendered from the JSON
       # report by `trivy convert` instead of walking the same layers a third
       # time (31 s), and `scanners: vuln` drops the secret scanner: it re-reads
-      # every layer looking for credentials -- pure wall-clock on a server image
-      # -- while the static job already fails on a committed secret.
+      # every layer looking for credentials. Image layers and Git history are
+      # outside this scan; the static job only runs a tracked-input heuristic.
+      # Findings are advisory (fixed HIGH/CRITICAL only), scanner errors fail CI.
       - name: Scan the candidate (JSON, advisory)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
@@ -548,8 +517,12 @@ jobs:
           # Verify the file survives the removal of the one-shot container.
           docker compose -f docker-compose.yml -f docker-compose.build.yml down
           test -f server-files/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini
-          docker compose -f docker-compose.yml -f docker-compose.build.yml \
-            run --rm --no-deps conan status --no-query || true
+          set +e
+          state="$(docker compose -f docker-compose.yml -f docker-compose.build.yml \
+            run --rm --no-deps conan status --no-query)"
+          code=$?
+          set -e
+          [[ "$code" -eq 1 && "$state" == 'no runtime state yet (has the container started?)' ]]
           docker compose -f docker-compose.yml -f docker-compose.build.yml down -v
 
   release-logic:
