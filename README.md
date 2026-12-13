@@ -5,121 +5,115 @@
 <h1 align="center">Conan Exiles Legacy Server</h1>
 
 <p align="center">
-  <strong>A Legacy (UE4) Conan Exiles server that behaves like infrastructure.</strong><br>
-  One container. Verified installs. Safe mods. Real backups. Restarts that respect your players.
-</p>
-
-<p align="center">
   <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/workflows/ci.yml"><img src="https://github.com/porkmagus/conan-exiles-legacy-server-docker/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
-  <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker"><img src="https://img.shields.io/static/v1?label=image&amp;message=ghcr.io%2Fporkmagus%2Fconan-exiles-legacy-server-docker%3Alatest&amp;color=C98A3C&amp;logo=docker&amp;logoColor=white" alt="Container image: ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest"></a>
-  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/source_runtime-1.4.0-C98A3C" alt="Source runtime version 1.4.0"></a>
+  <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker"><img src="https://img.shields.io/badge/image-ghcr.io-C98A3C?logo=docker&amp;logoColor=white" alt="Container image on ghcr.io"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-E7DCC7" alt="License: MIT"></a>
-  <a href="#requirements"><img src="https://img.shields.io/badge/platform-linux%2Famd64-2A3038" alt="Platform: linux/amd64"></a>
-  <a href="https://github.com/porkmagus/conan-exiles-legacy-server-docker/issues"><img src="https://img.shields.io/badge/support-issues-E7DCC7" alt="Support: GitHub issues"></a>
 </p>
 
-**Legacy (UE4) only.** The container verifies Steam app `443030` on the
-`conan-exiles-legacy` branch and runs the Windows server under WineHQ stable
-(64-bit WoW64) on Linux AMD64. Connect with a Legacy client.
+A Docker image for the **Legacy (UE4)** Conan Exiles dedicated server. Legacy
+clients can join it; Enhanced clients cannot.
 
-## Start here
+Every start and restart asks Steam for the current Legacy server build and the
+current version of every mod you selected, downloads only what changed, and then
+launches the server. To update, restart.
 
-The prebuilt stacks use `ghcr.io/porkmagus/conan-exiles-legacy-server-docker:latest`.
-It becomes available after the first approved stable release in this package.
-For a source build, use [the build overlay](docker-compose.build.yml) with the
-main Compose file.
+## Start
 
-Use Docker Engine 24+ with Compose v2 and at least 15 GiB free for a fresh
-install. Allow additional space for mods, backups and updates.
+You need a Linux AMD64 host with Docker Engine 24 or newer and Compose v2, about
+15 GB of free disk and 6 GB of free memory.
 
-### Docker Compose
+1. Save [docker-compose.yml](docker-compose.yml) in an empty folder and set
+   `SERVER_NAME` and `ADMIN_PASSWORD`. Every supported setting is in this file,
+   with an explanation.
+2. Run `docker compose up -d`, then `docker compose logs -f`. The first start
+   downloads several gigabytes. The log says `READY` once the server answers
+   Steam queries.
+3. In a Legacy client, choose **Direct Connect** and enter `<host-ip>:7777`.
+   For players outside your network, forward UDP 7777, 7778 and 27015.
 
-1. Save [docker-compose.yml](docker-compose.yml) in a project directory and set
-   `ADMIN_PASSWORD` to a unique password of at least eight characters. You can
-   replace the value in the file or supply it from the shell.
-2. Run `docker compose up -d` and follow `docker compose logs -f conan`.
-   The first start downloads the Legacy depot. `ready` means the game answered
-   A2S with the configured identity.
-3. In a Legacy client, use **Direct Connect** to `<host-ip>:7777`. The stack
-   publishes UDP 7777, 7778 and 27015. For internet access, forward those ports
-   at your router or firewall.
+**Arcane:** paste the same file as a new project and deploy it. Arcane must be
+allowed to read the project's files: see [permissions](docs/permissions.md).
 
-Keep `server-files/`, `wine/` and `backups/` beside the Compose file. When
-upgrading, keep your existing mounts and review the release notes before
-changing the image tag. [Published images](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker).
+**Portainer:** paste [the Portainer stack](deploy/portainer/stack.yml), which uses
+named volumes, and set `ADMIN_PASSWORD`.
 
-### Arcane
+**Upgrading from an image before 2.0?** Read [upgrading](docs/upgrading.md) first.
 
-Paste the [canonical Compose file](docker-compose.yml) into the project editor
-and set the password in the YAML or project variables. Deploy, then use
-**Project Workspace** to browse the three bind directories.
+## Files
 
-### Portainer
+| Folder | Contents |
+| --- | --- |
+| `server-files/` | The game. World, settings and mods are in `ConanSandbox/Saved` and `ConanSandbox/Mods`. |
+| `wine/` | Wine's Windows environment. |
+| `backups/` | World backups. |
 
-For the Docker Standalone web editor, paste [the Portainer stack](deploy/portainer/stack.yml)
-and set `ADMIN_PASSWORD` in the editor or its environment variables panel.
-This template uses named volumes. Keep those mounts on upgrades and avoid
-`docker compose down -v` when they contain server data.
+## Settings
 
-### Requirements
+Settings in `docker-compose.yml` are written to the game's INI files on every
+start. Everything else in those files is yours. To change one of the game's other
+settings:
 
-Use a Linux AMD64 Docker host. The image supports a nonroot service UID/GID
-and keeps Docker init enabled in the shipped Compose files. For existing
-Windows or Docker worlds, see [migration](docs/migration.md).
+1. `docker compose stop` (the running server overwrites the files).
+2. Edit `server-files/ConanSandbox/Saved/Config/WindowsServer/ServerSettings.ini`.
+3. `docker compose up -d`
 
-## Configuration
-
-[docker-compose.yml](docker-compose.yml) is the configuration reference. It
-lists every supported setting with its default, accepted values and effect.
-Only the password, server identity, ports and file ownership are active; to use
-anything else, uncomment its line and edit the value. An existing project
-`.env` keeps working. [How settings are applied](docs/configuration.md).
+If a setting exists in both places, Compose wins. `docker compose up -d` also
+applies changes to `docker-compose.yml`; `docker compose restart` does not read
+that file again.
 
 ## Mods
 
-Uncomment `MOD_IDS` and list Workshop IDs in load order. Leaving it commented
-preserves the existing list. `MOD_IDS: ""` launches vanilla and keeps the
-Workshop cache. Use only one source when choosing a collection or lockfile.
-`conand mods status` shows the active generation and last change. [Workshop guide](docs/mods.md).
+List Workshop ids in load order and start again:
 
-## Backups
+```yaml
+MODS: "880454836,1823412793"
+```
 
-The server takes local backups by default. Run
-`docker compose exec conan conand backup` for an immediate snapshot, or
-`docker compose exec conan conand backups list` to find an archive.
-Stop the service before applying a restore. [Restore and recovery](docs/backups-and-restore.md).
+Removing a mod from the list keeps its files, so adding it again needs no
+download. `MODS: ""` runs without mods. More: [mods and HamCult Sync](docs/mods.md).
 
-## Help
+## Everyday commands
 
-Run these from the project directory.
+Run these in the project folder.
 
-| Check | Command |
+| Task | Command |
 | --- | --- |
-| Startup state and game query | `docker compose exec conan conand status` |
-| Configuration, paths and recovery hints | `docker compose exec conan conand doctor` |
-| Recent logs | `docker compose logs --tail 100 conan` |
-| Resume after correcting a crash-loop cause | `docker compose exec conan conand crash-brake reset` |
+| Follow the log | `docker compose logs -f` |
+| Update server and mods | `docker compose restart` |
+| Stop (saves and backs up) | `docker compose stop` |
+| Ask the server for its name and players | `docker compose exec conan conan status` |
+| Back up now | `docker compose exec conan conan backup` |
+| List backups | `docker compose run --rm conan backups` |
+| Restore a backup | `docker compose stop`, then `docker compose run --rm conan restore NAME` |
+| Give all files back to PUID:PGID | `docker compose stop`, then `docker compose run --rm conan fix-permissions` |
+| Update the image | `docker compose pull`, then `docker compose up -d` |
 
-If a world transaction was interrupted, see [offline recovery](docs/backups-and-restore.md).
-For other problems, see [troubleshooting](docs/troubleshooting.md) and the
-[CLI reference](docs/operations-cli.md) for flags and JSON output.
+The world is backed up every six hours, on every stop and before a server update.
+Copies on another machine are up to you. More: [backups](docs/backups.md).
 
-## Documentation
+## Two servers on one host
 
-[Documentation map](docs/index.md) · [Automation](docs/automation.md) ·
-[Offsite backups](docs/remote-backup.md) · [Monitoring](docs/monitoring.md) ·
-[Portable bundles](docs/portable-bundles.md) · [Changelog](CHANGELOG.md)
+Copy the whole folder, change `name:` in `docker-compose.yml`, and give the second
+server its own `GAME_PORT` (for example 7787), `QUERY_PORT` (27025) and matching
+`ports:`. Never let two servers share `server-files/`; the second one refuses to
+start.
 
-## Project
+## More
 
-- **Support:** [GitHub issues](https://github.com/porkmagus/conan-exiles-legacy-server-docker/issues).
-- **Contributing:** [CONTRIBUTING.md](CONTRIBUTING.md) — tests first.
-- **Security:** [SECURITY.md](SECURITY.md) — private advisory.
-- **License:** MIT. Original image and configuration mechanism by Paul Steinlechner
-  ([alinmear/docker-conanexiles](https://github.com/alinmear/docker-conanexiles));
-  see [LICENSE](LICENSE) and [UPSTREAM.md](UPSTREAM.md). Artwork is original
-  ([assets/](assets/README.md)), MIT, no game art.
+[Upgrading](docs/upgrading.md) ·
+[Mods and HamCult Sync](docs/mods.md) ·
+[Backups](docs/backups.md) ·
+[Permissions and Arcane](docs/permissions.md) ·
+[Troubleshooting](docs/troubleshooting.md) ·
+[How a start works](docs/development/startup.md) ·
+[Changelog](CHANGELOG.md) ·
+[Contributing](CONTRIBUTING.md) ·
+[Security](SECURITY.md)
 
-Conan Exiles is a trademark of Funcom. Unofficial community project, not
-affiliated with or endorsed by Funcom. No game files are distributed: the server
-is downloaded from Steam at runtime under Steam's terms.
+MIT license. The original image was made by Paul Steinlechner
+([alinmear/docker-conanexiles](https://github.com/alinmear/docker-conanexiles)); see
+[LICENSE](LICENSE) and [UPSTREAM.md](UPSTREAM.md). The artwork is
+[original](assets/README.md).
+
+Conan Exiles is a trademark of Funcom. This is an unofficial community project. It
+contains no game files; the server is downloaded from Steam under Steam's terms.

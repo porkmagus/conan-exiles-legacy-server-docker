@@ -1,39 +1,25 @@
-# Security policy
+# Security
 
-## Supported versions
+Only the newest release gets fixes.
 
-Only the most recent image tag receives fixes. This is a hobby-scale project
-maintained by one person; that is the honest scope.
+## Report a vulnerability
 
-## Reporting a vulnerability
+Use [GitHub's private report form](https://github.com/porkmagus/conan-exiles-legacy-server-docker/security/advisories/new),
+not a public issue. Include the image tag, your Compose file without passwords, and the
+steps to reproduce.
 
-Use [GitHub’s private reporting flow](https://github.com/porkmagus/conan-exiles-legacy-server-docker/security/advisories/new). Do not open a public issue for anything that could be exploited
-on a running server.
+In scope: the scripts in `src/`, the Dockerfile, the Compose files, and the release
+workflows. Report problems in Conan Exiles, Wine, SteamCMD or Ubuntu to their makers.
 
-Please include:
+## What to know when you run a server
 
-- the image tag or commit,
-- the shape of your compose file and which ports are published (redact
-  passwords),
-- reproduction steps and what you observed,
-- whether the server was reachable from the internet at the time.
-
-## What is in scope
-
-- The container runtime (`src/cond`), entrypoint, Dockerfile and compose files.
-- Secret handling: anything that leaks a password into logs, process arguments,
-  image layers or backups' metadata.
-- Path traversal, archive handling and restore logic.
-- CI workflows and the publish path (supply chain).
-
-## What is out of scope
-
-- Vulnerabilities in Conan Exiles, Wine, SteamCMD or Ubuntu packages — report
-  those upstream. We will still ship a base-image update when one is available.
-- Players exploiting the game itself (duplication, cheats). That is Funcom's
-  domain, and BattlEye is disabled by this image because it does not work under
-  Wine.
-- Anything that requires an already-root shell on the host.
-
-See [docs/security.md](docs/security.md) for the full threat model and the
-hardening options that ship with the image.
+- The container starts as root to set up file ownership. The game, SteamCMD, Wine and
+  backups run as `PUID:PGID`.
+- The game's INI files and the backups contain your passwords. Only `PUID` and `PGID`
+  can read them. The Compose file contains them too, and `docker inspect` shows them to
+  everyone who may use Docker on the host.
+- RCON is off. It sends its password unencrypted; never publish its port to the internet.
+- Mods are code from strangers that runs inside the server. Choose them with care.
+- BattlEye does not work under Wine, so the server has no anti-cheat.
+- The image pins its base image, its Wine version, and the checksums of Wine's signing key
+  and SteamCMD. SteamCMD then updates itself from Valve.

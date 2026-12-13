@@ -18,7 +18,7 @@ by these workflows.
 - Require a successful push-triggered CI run for the exact source commit.
 - Refuse existing version tags or ambiguous registry lookup failures.
 - Build AMD64 once with SBOM and provenance. Stage and pull the exact digest,
-  verify OCI identity and metadata, and run the container smoke suite before
+  verify OCI identity and metadata, and run `tools/smoke.sh` on it before
   creating a stable tag. Trivy findings remain advisory.
 - Copy that exact manifest with skopeo --all --preserve-digests, verify the
   destination, and optionally update latest. No rebuild after testing.

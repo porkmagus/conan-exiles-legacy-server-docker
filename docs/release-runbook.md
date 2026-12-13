@@ -18,7 +18,7 @@ automatic checks and repository settings.
 
 Suggested description:
 
-> Conan Exiles Legacy Server for Docker, with verified UE4 installs, atomic Workshop mods and WAL-safe backups.
+> Conan Exiles Legacy (UE4) Server for Docker. Updates the server and Workshop mods on every restart, with local backups.
 
 Suggested topics:
 
@@ -46,8 +46,9 @@ is required.
 
 The workflow validates the stable version, requires exact-commit CI, refuses
 existing tags, builds once with provenance and SBOM, pushes a staging image,
-and verifies the exact digest's CLI, Wine prefix, entrypoint ownership and
-container integration tests. It scans that digest (findings advisory), then
+and tests exactly that digest with [`tools/smoke.sh`](../tools/smoke.sh): image
+contents, SteamCMD, 64-bit and 32-bit Wine, and the whole server lifecycle with a fake
+Steam and game. It scans that digest (findings advisory), then
 copies the verified digest to the immutable stable tag and optionally to
 `latest`. The run summary and release.json record the digest.
 
@@ -109,21 +110,3 @@ digest in the release notes. Never overwrite a stable version.
 Fix the problem and publish a new patch version. If a stable tag already
 exists, it is immutable. Pin a previously known-good digest for a deployment
 rollback; do not silently move stable tags.
-
-## v1.2 specifics
-
-These notes describe the historical v1.2 release.
-
-1. The candidate is `1.2.0-rc.1`; the runtime reports `1.2.0` and the README
-   still says v1.1 is published. Promote only after the v1.2 gates in the
-   [release checklist](release-checklist.md#v120-gates) and
-   [handoff](development/v1.2-release-handoff.md) are recorded.
-2. The image now installs `age` and hash-locked Python dependencies. The image
-   job asserts both before any acceptance run.
-3. Run the offsite drill twice: once against the local pinned service (CI) and
-   once against the owner's real bucket/prefix. The first proves the code path;
-   the second proves the provider.
-4. Encrypted backups are only restorable with the matching `age` identity. Keep
-   a v1.2 image and the identity for as long as those backups matter.
-5. Rollback to v1.1 is safe for the world and the local archives, but v1.1
-   cannot read encrypted remote backups.

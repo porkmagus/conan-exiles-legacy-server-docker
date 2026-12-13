@@ -2,7 +2,7 @@ blank_issues_enabled: false
 contact_links:
   - name: Troubleshooting guide
     url: https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docs/troubleshooting.md
-    about: States, log lines and the most common failures, before you open an issue.
+    about: The common problems and their fixes.
   - name: Configuration reference
-    url: https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docs/configuration.md
-    about: Every variable, its range and the INI key it writes.
+    url: https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docker-compose.yml
+    about: Every setting, its default and its range.

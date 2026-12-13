@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Most install problems are one of: a missing `ADMIN_PASSWORD`, a blocked
+        Most install problems are one of: a folder the server may not write to, a blocked
         UDP port, or a client that is not the Legacy build. The troubleshooting
         guide covers each: https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docs/troubleshooting.md
 
@@ -17,19 +17,11 @@ body:
       label: Where are you stuck?
       options:
         - The container exits during startup
-        - It stays in "installing"
-        - It stays in "starting" and never becomes ready
+        - The download does not finish
+        - The log never says READY
         - It is ready but my client cannot find or join it
         - The mods do not load
         - Something else
-    validations:
-      required: true
-  - type: textarea
-    id: status
-    attributes:
-      label: Runtime state
-      description: Output of `docker compose exec conan conand status --json`.
-      render: json
     validations:
       required: true
   - type: textarea

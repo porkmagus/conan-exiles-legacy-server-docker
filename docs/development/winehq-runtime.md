@@ -7,6 +7,10 @@ pinned Ubuntu 26.04 (`resolute`) base. This replaced the distribution's Wine 10
 architecture. There is one production build path; the previous published image
 digest is the rollback.
 
+These trials ran with the management program used before version 2.0 (`conand`). Its commands,
+variables and tests no longer exist; the image's Wine and SteamCMD packages are unchanged.
+For version 2.0 see [the evidence](simplified-runtime-evidence.md).
+
 Everything below was observed on one host, `server2`. The **Native trials**
 section describes it. Nothing here comes from a Mac, an emulator or a mock.
 
@@ -319,7 +323,7 @@ rendered result:
 * **A Legacy game client joining the server, vanilla or modded.** No client
   was available on this host. The server-side evidence ends at A2S identity,
   a world save and the game's own log of the mod PAK. A native client join is
-  still the release gate in [the acceptance checklist](runtime-hardening-acceptance.md).
+  still open.
 * **Hosted CI.** These results come from `server2`. The GitHub-hosted image
   job (with a layer cache), the Trivy scan and the release workflows run on
   the pull request.

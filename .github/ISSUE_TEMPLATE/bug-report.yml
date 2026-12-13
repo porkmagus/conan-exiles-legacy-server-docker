@@ -6,13 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. Before filing, please read the logs with
-        `docker compose logs --tail 200 conan` and run
-        `docker compose exec conan conand status --json`.
-
-        **Redact secrets.** Never paste `ADMIN_PASSWORD`, `RCON_PASSWORD` or a
-        full `.env`. The runtime redacts its own log lines, but your compose file
-        and shell history do not.
+        The [troubleshooting guide](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docs/troubleshooting.md)
+        covers the common problems. Remove passwords and IP addresses from anything you paste.
   - type: input
     id: image
     attributes:
@@ -48,18 +43,10 @@ body:
     validations:
       required: true
   - type: textarea
-    id: state
-    attributes:
-      label: Runtime state
-      description: Output of `docker compose exec conan conand status --json` (it contains no secrets).
-      render: json
-    validations:
-      required: true
-  - type: textarea
     id: logs
     attributes:
       label: Relevant logs
-      description: The last lines around the failure. Remove passwords and player identifiers.
+      description: From `docker compose logs`, starting with the line "asking Steam for the current Legacy build".
       render: text
     validations:
       required: true
@@ -69,8 +56,8 @@ body:
       label: Configuration that differs from the defaults
       description: Variable names and non-secret values only. Say "defaults" if nothing was changed.
       placeholder: |
-        GAME_PORT=7800
-        MOD_IDS=880454836
+        GAME_PORT: "7800"
+        MODS: "880454836"
     validations:
       required: true
   - type: checkboxes

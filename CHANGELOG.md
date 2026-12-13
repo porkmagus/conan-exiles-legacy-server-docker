@@ -3,7 +3,44 @@
 All notable changes to this project are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow SemVer.
 
-## Unreleased
+## Unreleased (2.0)
+
+**Read [upgrading](docs/upgrading.md) before you change the image.** The game folder moved
+inside the container, and several features were removed.
+
+### Changed
+
+- `conand` is replaced by a few shell scripts. Every start and restart asks Steam for the
+  current Legacy build and the version of every mod in `MODS`, and downloads only what
+  changed. There are no check intervals. See [how a start works](docs/development/startup.md).
+- The game folder is mounted at `/home/steam/server-files` (was `/conanexiles`). The folder
+  on the host stays `./server-files`.
+- Mods are real files in `ConanSandbox/Mods/<id>/`, and `modlist.txt` uses relative paths, as in
+  the Enhanced image from Indifferent Broccoli. The HamCult profile publisher can read them
+  without changes.
+- `MODS` is the new name of `MOD_IDS`. The old name still works, with a warning.
+- `docker-compose.yml` lists every setting with a plain value. `.env` is not used any more.
+- New files are readable and writable for the group `PGID`, so Arcane and other tools can
+  share them. Backups were private to one user before.
+- `AUTO_UPDATE: "false"` skips only the server check. Mods are always checked.
+- The admin password is optional. A new world starts with the game's own defaults instead of PvE.
+- A failed mod download keeps the previous mods and stops the start. Before, a mod update
+  that could not be downloaded started the old version.
+
+### Added
+
+- `fix-permissions` gives all files to `PUID:PGID`.
+- Mods downloaded by older images are reused without a download.
+
+### Removed
+
+- Offsite S3 backups, backup encryption, Discord messages, metrics and resource warnings,
+  scheduled restarts and maintenance rules, the crash brake, profiles, portable bundles, mod
+  collections and lock files, `CONANEXILES_*` INI variables, and instance names. The start stops
+  if a removed setting protected your data or chose your world; other removed settings are
+  named in the log.
+
+## Unreleased changes before 2.0
 
 ### Repository and image
 
@@ -24,7 +61,7 @@ All notable changes to this project are documented here. Format loosely follows
   `lib32stdc++6` and `libc6-i386`.
 - The game is launched with `wine` (WineHQ has no `wine64` command).
 - **Upgrading converts the Wine prefix** (`./wine`). Keep a copy of it before
-  the first start if you may roll back; see [migration](docs/migration.md).
+  the first start if you may roll back; see [migration](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/migration.md).
 - Removed the experimental `WINE32` and `WINE_FLAVOR` build arguments, the
   Wine variants workflow and the 24.04 control build. Rollback is the previous
   published image digest.
@@ -129,7 +166,7 @@ The operator blocker was a container start that re-downloaded the whole 49–50 
 pack every time. It now resolves the selection against verified local bytes first
 and asks SteamCMD only for the difference. Evidence, per-gate status and the
 measured start cost are in
-[docs/development/workshop-cache-hotfix-evidence.md](docs/development/workshop-cache-hotfix-evidence.md).
+[docs/development/workshop-cache-hotfix-evidence.md](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/development/workshop-cache-hotfix-evidence.md).
 
 **Fixed**
 
@@ -181,9 +218,9 @@ A follow-up pass on top of the speed/stability work above: live startup
 progress, a crash brake that is configuration and recoverable with one command,
 and a deployment file that is the whole contract. The evidence record, gate
 statuses (`U1`–`U16`) and what could not be run on the dev host are in
-[docs/development/startup-hardening-evidence.md](docs/development/startup-hardening-evidence.md);
+[docs/development/startup-hardening-evidence.md](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/development/startup-hardening-evidence.md);
 the observable behaviour changes are listed in
-[docs/compatibility.md](docs/compatibility.md).
+[docs/compatibility.md](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/compatibility.md).
 
 **Added**
 
@@ -254,9 +291,9 @@ benchmark schema plus soak instrument — plus a build/dependency audit (Agent F
 §9 of the evidence log). Everything below is backed by new unit tests (512 →
 614 green on Python 3.12 and 3.14, 617 with Agent F's three). The evidence
 record, gate statuses and measured numbers are in
-[docs/development/speed-stability-evidence.md](docs/development/speed-stability-evidence.md);
+[docs/development/speed-stability-evidence.md](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/development/speed-stability-evidence.md);
 the one observable behaviour change is flagged in
-[docs/compatibility.md](docs/compatibility.md).
+[docs/compatibility.md](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/compatibility.md).
 
 ### Fixed
 
@@ -353,7 +390,7 @@ the one observable behaviour change is flagged in
 - **All 31 code-scanning alerts are dispositioned** (29 fixed on 2026-12-12 —
   22 by the Dockerfile's `apt-get upgrade` build, 7 by the pebble removal — and
   2 dismissed `won't fix` with evidence; see
-  [the evidence log](docs/development/speed-stability-evidence.md) §9). All
+  [the evidence log](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/82e362051d46ec96f7fd4f71cd5ef1d96a7891c2/docs/development/speed-stability-evidence.md) §9). All
   eight `src/requirements.txt` pins are current and every `--hash` matches the
   published wheel.
 

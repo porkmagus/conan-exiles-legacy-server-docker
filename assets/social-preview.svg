@@ -45,9 +45,9 @@
     <text x="2" y="402" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="26" font-weight="700" fill="#E7DCC7" letter-spacing="0.8" opacity="1" text-anchor="start">RUN THE LEGACY SERVER.</text>
     <text x="2" y="440" font-family="'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="24" font-weight="400" fill="#E7DCC7" letter-spacing="0.4" opacity="0.82" text-anchor="start">Not a second job.</text>
   </g>
-  <text x="64" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E7DCC7" letter-spacing="1.0" opacity="1" text-anchor="start">WORKSHOP COLLECTIONS</text>
-  <text x="408" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E8B76B" letter-spacing="0" opacity="1" text-anchor="start">·</text>
-  <text x="440" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E7DCC7" letter-spacing="1.0" opacity="1" text-anchor="start">SCHEDULED MAINTENANCE</text>
-  <text x="784" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E8B76B" letter-spacing="0" opacity="1" text-anchor="start">·</text>
-  <text x="816" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E7DCC7" letter-spacing="1.0" opacity="1" text-anchor="start">SAFE BACKUPS</text>
+  <text x="64" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E7DCC7" letter-spacing="1.0" opacity="1" text-anchor="start">UPDATES ON RESTART</text>
+  <text x="350" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E8B76B" letter-spacing="0" opacity="1" text-anchor="start">·</text>
+  <text x="390" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E7DCC7" letter-spacing="1.0" opacity="1" text-anchor="start">WORKSHOP MODS</text>
+  <text x="610" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E8B76B" letter-spacing="0" opacity="1" text-anchor="start">·</text>
+  <text x="650" y="598" font-family="'SFMono-Regular', 'Cascadia Mono', Menlo, Consolas, monospace" font-size="20" font-weight="500" fill="#E7DCC7" letter-spacing="1.0" opacity="1" text-anchor="start">SAFE BACKUPS</text>
 </svg>

@@ -1,58 +1,35 @@
 # Release notes template
 
-Copy this into the GitHub release. Fill every field; delete nothing that is
-unverified, mark it instead.
+Copy this into the GitHub release. If something was not tested, say so.
 
-```markdown
-## vX.Y.Z — YYYY-MM-DD
+````markdown
+## vX.Y.Z
 
-**Image**
+`ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z`
+`@sha256:<digest from the Publish release summary>`
 
-```
-ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z
-ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>
-```
+`latest` points to this version: yes / no
 
-Record whether `latest` points at the same digest. The stable image's OCI version label is `X.Y.Z`. Optional candidate builds have distinct labels and may have different digests.
-
-**Highlights**
+### Changes
 
 - …
 
-**Verified**
-
-| Gate | Result |
-| --- | --- |
-| CI (static, unit, image, integration, compose) | green — run <link> |
-| G1 fresh Legacy download | pass, build `<steam build id>` |
-| G2 Legacy client connect / play / reconnect | pass / not run (reason) |
-| G3 live configuration mapping | pass |
-| G4 public server-browser listing | pass / not run (reason) |
-| G5 Workshop stack + modded client | pass / partial (what is missing) |
-| G6 update and restart | pass |
-| G7 crash / crash-loop brake | pass |
-| G8 save survives restart | pass |
-| G9 backup / restore | pass |
-
-**Upgrade**
+### Upgrade
 
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-Your world, INIs, modlist and backups are untouched by an image upgrade. Nothing
-in this release changes the volume layout.
+Coming from a version before 2.0? Follow
+[upgrading](https://github.com/porkmagus/conan-exiles-legacy-server-docker/blob/main/docs/upgrading.md)
+first: the game folder's path inside the container changed.
 
-**Known limitations**
+### Tested
 
-- Legacy (UE4) only; Enhanced clients cannot join.
-- Public server-browser listing depends on your own port forwarding.
-- …
+- CI and release tests with a fake Steam and game: <link to the run>
+- Real Legacy server, build <id>: installed / started / saved / not tested
+- Legacy client joined: yes / no / not tested
 
-**Licence and credit**
-
-MIT. Original image and configuration mechanism by Paul Steinlechner
-(alinmear/docker-conanexiles). Unofficial community project, not affiliated with
-Funcom.
-```
+Unofficial community project, not affiliated with Funcom.
+````
