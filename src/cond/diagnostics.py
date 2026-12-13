@@ -56,6 +56,9 @@ _KV_SECRET = re.compile(
     r"(?i)\b([a-z0-9_]*(?:password|secret|token|api[_-]?key|access[_-]?key)[a-z0-9_]*)\s*[=:]\s*(\S+)"
 )
 
+_STEAM_PLAYER_ID = re.compile(r"\b7656119\d{10}\b|\bSTEAM_[0-5]:[01]:\d+\b|\[U:1:\d+\]")
+_PLAYER_LOG = re.compile(r"(?i)\b(?:LogChat|LogPlayerChat):")
+
 
 def redact_text(text: str) -> str:
     """Remove the secret shapes that can appear in logs or error strings."""
@@ -64,7 +67,23 @@ def redact_text(text: str) -> str:
     text = _AWS_KEY.sub("<aws-access-key>", text)
     text = _AUTH_HEADER.sub(lambda match: f"{match.group(1)} <redacted>", text)
     text = _KV_SECRET.sub(lambda match: f"{match.group(1)}=<redacted>", text)
-    return text
+    return _STEAM_PLAYER_ID.sub("<player-id>", text)
+
+
+def redact_evidence(value: Any, secrets: tuple[str, ...] = ()) -> Any:
+    """Apply the same redaction to exported lines and structured evidence."""
+    if isinstance(value, str):
+        if _PLAYER_LOG.search(value):
+            return "<chat omitted>"
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "<redacted>")
+        return redact_text(value)
+    if isinstance(value, list):
+        return [redact_evidence(entry, secrets) for entry in value]
+    if isinstance(value, dict):
+        return {key: redact_evidence(entry, secrets) for key, entry in value.items()}
+    return value
 
 
 def _sanitize_settings(settings: Settings) -> dict[str, Any]:
@@ -178,6 +197,8 @@ def _status_view(paths: Paths) -> dict[str, Any]:
         "players",
         "max_players",
         "health_ok",
+        "query_reachable",
+        "query_identity_matches",
         "health_checked_at",
         "health_error",
         "generation",
@@ -223,7 +244,8 @@ def _bounded_mods(state: Any) -> Any:
         "result": state.get("result"),
         "generation": state.get("generation"),
         "ids": state.get("ids"),
-        "error": state.get("error"),
+        "requested_ids": state.get("requested_ids"),
+        "error": redact_evidence(state.get("error")),
         "plan": (
             {
                 key: plan.get(key)
@@ -310,7 +332,8 @@ def _log_tail(settings: Settings) -> bytes | None:
         return None
     text = data.decode("utf-8", errors="replace")
     lines = text.splitlines()[-MAX_LOG_LINES:]
-    return redact_text("\n".join(lines) + "\n").encode("utf-8")
+    secrets = (settings.admin_password, settings.rcon_password, settings.server_password)
+    return ("\n".join(redact_evidence(lines, secrets)) + "\n").encode("utf-8")
 
 
 def export(

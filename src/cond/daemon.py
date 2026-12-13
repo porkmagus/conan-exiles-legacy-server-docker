@@ -2434,7 +2434,7 @@ class Daemon:
                 "players": self.state.players,
             },
             "startup": self.progress.snapshot(),
-            "game_log": self.game_log.summary() if stdout_complete is not False else self.state.game_log or {},
+            "game_log": self.game_log.summary(),
             "stdout_complete": stdout_complete,
             "cgroup": _cgroup_memory(),
             "measurements": {
@@ -2444,6 +2444,11 @@ class Daemon:
             },
             "last_lines": [line[:400] for line in recent[-CRASH_REPORT_LINES:]],
         }
+        from .diagnostics import redact_evidence
+
+        report = redact_evidence(report, (
+            self.settings.admin_password, self.settings.rcon_password, self.settings.server_password,
+        ))
         try:
             from .ini import write_text_atomic
 
