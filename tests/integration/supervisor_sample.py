@@ -68,7 +68,7 @@ def sample(seconds: int) -> dict[str, object]:
         try:
             with (
                 patch.object(runtime, "read_mods_state", observe("mods_state_reads", runtime.read_mods_state)),
-                patch.object(daemon.game_log, "summary", observe("log_snapshots", daemon.game_log.summary)),
+                patch.object(runtime.GameLogClassifier, "summary", observe("log_snapshots", runtime.GameLogClassifier.summary)),
                 patch.object(daemon.worker, "stats", observe("worker_snapshots", daemon.worker.stats)),
                 patch.object(runtime.RuntimeState, "as_dict", observe("status_writes", runtime.RuntimeState.as_dict)),
             ):
