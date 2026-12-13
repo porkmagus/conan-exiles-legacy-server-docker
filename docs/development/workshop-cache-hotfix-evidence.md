@@ -3,8 +3,9 @@
 Every number in this file was produced by a command on the workstation that ran
 the test, and every gate states where it ran. Nothing here is a projection.
 
-Host: macOS (arm64), Python 3.12 (repo `.venv`), `commandcode` build.
-Date: 2026-12-12. Commit series on `fix/workshop-cache-incremental`.
+Host: macOS (arm64), Python 3.12 (repo `.venv`) and 3.14 (`/tmp/venv314`),
+`commandcode` build. CI: AMD64 container job, green.
+Date: 2026-12-12. Commit series on `fix/workshop-cache-incremental`, PR #18.
 
 Two things this hotfix does **not** claim:
 
@@ -57,7 +58,9 @@ require transfer` even when a verified 49-item generation was active.
 | G8 accurate counters and phase ordering | PASS (unit) | `test_progress.py::test_workshop_resolution_line_states_verified_and_needed`, `…_never_renders_unknown_transfer_as_zero`, `test_workshop_summary_separates_local_content_from_transfer`, and the daemon summary built from `ModSyncResult.reused/fetched`. |
 | G9 GCam + SudoExile fatal fixture | PASS (unit) | `tests/unit/fixtures/ue4-asyncloading-usesrgb.log` (sanitized incident excerpt): `117` missing-package events, `GCam x108` (owner), `SudoExile x7` (**shared**, attributed from the dependent path), `2` unmapped, `fatal_events == 1` with message `Could not find SuperStruct UseSRGB to create UseSRGB`, source `AsyncLoading.cpp:3485`, thread `FAsyncLoadingThread`, and the three-line dependency chain. |
 | G10 crash-brake regression | PASS (unit) | `test_crashbrake.py`, `test_cli_brake.py`, `test_crash_recovery.py` unchanged and green; `_cgroup_memory` now records the anon/file split and refuses to imply OOM. |
-| G11 backward compatibility / security / CI | PASS (local) | `ruff`, `compileall`, `check_docs.py`, `check_compose.sh`, `check_workflows.py`, `bash -n entrypoint.sh` and the full unit suite: **724 passed**. Volumes, Compose file, `.env` (still optional), non-root runtime, generation manifests, lockfiles, backup archives and the single lifecycle owner are unchanged. No new environment variable. |
+| G11 backward compatibility / security / CI | PASS (local + CI) | `ruff`, `compileall`, `check_docs.py`, `check_compose.sh`, `check_workflows.py`, `check_base_labels.py`, `bash -n` + `shellcheck` over every shell script, the committed-junk and secret scans, and the full unit suite: **724 passed** on Python **3.12 and 3.14**. In CI: Static checks, Unit tests 3.12, Unit tests 3.14, Remote S3 drill, Release promotion dry run, Build linux/amd64 image + container tests, Entrypoint and compose smoke test — all green. Volumes, Compose file, `.env` (still optional), non-root runtime, generation manifests, lockfiles, backup archives and the single lifecycle owner are unchanged. No new environment variable. |
+| G11b `conand` state directory, in a real container | PASS (CI, AMD64 image) | `tests/integration/run.sh` builds a legacy volume (hidden `.conand`, a generation pak, a crash report, a modlist pointing into it), asserts a **read-only** command does not move it, then runs a write path and asserts: `conand/` exists, `.conand` is gone, the pak and crash report survived, and the modlist entries were rewritten to a path that resolves. |
+
 | G12 native 49–50 mod benchmark and client acceptance | **NOT RUN** | Needs the authorized isolated AMD64 host with Wine + the Legacy depot. Runbook below. |
 
 ### Measured start cost (host harness, 49 items, 1 MiB base pak size)
@@ -158,11 +161,9 @@ path — the daemon start, or the entrypoint, before anything else runs.
   (~1 disk read of the pack), which is why G12 exists.
 * **Team/Friends-only items** still fail as before (`MOD_SKIP_UNAVAILABLE`
   behaviour unchanged); the delta path does not change that contract.
-* **Container integration** (`tests/integration/run.sh`, which includes the
-  entrypoint's `mv`) was not run: no Docker daemon on the workstation. The
-  rename itself is exercised by `tests/unit/test_layout_migration.py` and by the
-  CLI run above; the entrypoint block is three lines of `[[ -d ]]`/`mv`/`mkdir`
-  and passes `bash -n` plus `shellcheck --severity=warning`.
+* **Container integration** was originally unavailable on the workstation (no
+  Docker daemon). CI now runs it on the real AMD64 image, including the
+  `conand/` migration assertion; it is green on this PR.
 * **The metadata hint** could in principle miss a change if Steam does not move
   `time_updated`; `conand mods apply --force` is the deliberate escape hatch and
   the log says `freshness unknown` rather than claiming currency.
