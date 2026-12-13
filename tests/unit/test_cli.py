@@ -110,6 +110,30 @@ def test_config_error_is_reported_without_a_traceback(env_paths, monkeypatch, ca
     assert "ADMIN_PASSWORD is required" in capsys.readouterr().err
 
 
+def test_offline_config_apply_preserves_the_last_supervisor_status(env_paths, monkeypatch, capsys):
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-secret-1")
+    monkeypatch.setenv("SERVER_NAME", "Offline settings edit")
+    write_state(env_paths, state="stopped", generation="abc123")
+    status = env_paths.state_file.read_bytes()
+
+    assert cli.main(["config"]) == 0
+    assert json.loads(capsys.readouterr().out)["changes"]
+    assert env_paths.state_file.read_bytes() == status
+    assert "ServerName=Offline settings edit" in (env_paths.config_dir / "Engine.ini").read_text()
+
+
+def test_cli_help_lists_everyday_and_recovery_commands(capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--help"])
+    assert error.value.code == 0
+    help_text = capsys.readouterr().out
+    everyday, all_commands = help_text.split("all commands:", 1)
+    for command in ("status", "doctor", "mods cache", "backups list", "restore --recover --yes", "crash-brake reset"):
+        assert command in everyday
+    for command in ("server", "recovery", "repair"):
+        assert command in all_commands
+
+
 def test_rcon_requires_a_password(env_paths, monkeypatch, capsys):
     monkeypatch.setenv("ADMIN_PASSWORD", "admin-secret-1")
     monkeypatch.delenv("RCON_PASSWORD", raising=False)
