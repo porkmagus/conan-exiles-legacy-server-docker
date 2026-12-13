@@ -52,6 +52,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 
 from . import APP_ID, BRANCH, __version__
+from .archive import BoundedTarInfo, check_zip_index
 from .backup import MAX_MANIFEST_BYTES, BackupManager, _sqlite_quick_check, _verify_payload, snapshot_sqlite
 from .envcfg import Settings
 from .errors import ConanError, RestoreError
@@ -380,7 +381,7 @@ def _extract_tar(archive: Path, destination: Path) -> int:
     total = 0
     seen: set[str] = set()
     compressed = archive.stat().st_size
-    with tarfile.open(archive, "r|*", stream=True) as tar:
+    with tarfile.open(archive, "r|*", stream=True, tarinfo=BoundedTarInfo) as tar:
         for index, member in enumerate(tar, 1):
             _check_member_budget(index, total + max(member.size, 0), compressed)
             name = _clean_member(member.name)
@@ -411,28 +412,30 @@ def _extract_tar(archive: Path, destination: Path) -> int:
 def _extract_zip(archive: Path, destination: Path) -> int:
     total = 0
     seen: set[str] = set()
-    with zipfile.ZipFile(archive) as bundle:
-        infos = bundle.infolist()
-        _check_member_budget(len(infos), sum(max(info.file_size, 0) for info in infos), archive.stat().st_size)
-        for info in infos:
-            name = _clean_member(info.filename)
-            if not name:
-                continue
-            mode = (info.external_attr >> 16) & 0xFFFF
-            if stat.S_ISLNK(mode):
-                raise RestoreError(f"archive member is a symlink: {info.filename}")
-            lowered = name.casefold()
-            if lowered in seen:
-                raise RestoreError(f"archive has duplicate or case-colliding entry: {name}")
-            seen.add(lowered)
-            target = destination / name
-            if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with bundle.open(info) as source, open(target, "wb") as sink:
-                shutil.copyfileobj(source, sink, length=1024 * 1024)
-            total += info.file_size
+    with archive.open("rb") as handle:
+        check_zip_index(handle, MAX_MEMBERS)
+        with zipfile.ZipFile(handle) as bundle:
+            infos = bundle.infolist()
+            _check_member_budget(len(infos), sum(max(info.file_size, 0) for info in infos), archive.stat().st_size)
+            for info in infos:
+                name = _clean_member(info.filename)
+                if not name:
+                    continue
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise RestoreError(f"archive member is a symlink: {info.filename}")
+                lowered = name.casefold()
+                if lowered in seen:
+                    raise RestoreError(f"archive has duplicate or case-colliding entry: {name}")
+                seen.add(lowered)
+                target = destination / name
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(info) as source, open(target, "wb") as sink:
+                    shutil.copyfileobj(source, sink, length=1024 * 1024)
+                total += info.file_size
     return total
 
 
@@ -441,11 +444,11 @@ def extract_archive(archive: Path, destination: Path) -> int:
     archive = archive.expanduser()
     if not archive.is_file():
         raise ConanError(f"archive not found: {archive}")
-    if zipfile.is_zipfile(archive):
-        return _extract_zip(archive, destination)
     try:
+        if zipfile.is_zipfile(archive):
+            return _extract_zip(archive, destination)
         return _extract_tar(archive, destination)
-    except tarfile.TarError as error:
+    except (tarfile.TarError, zipfile.BadZipFile) as error:
         raise ConanError(f"{archive.name} is not a readable tar.gz or zip archive: {error}") from None
 
 

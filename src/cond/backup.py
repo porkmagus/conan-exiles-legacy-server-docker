@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from .archive import BoundedTarInfo
 from .envcfg import Settings
 from .errors import BackupError, ConanError, RestoreError
 from .fsutil import file_lock, free_bytes, fsync_directory, human_bytes
@@ -468,7 +469,7 @@ class BackupManager:
         seen: set[str] = set()
         total = 0
         try:
-            with tarfile.open(archive, "r|gz", stream=True) as tar:
+            with tarfile.open(archive, "r|gz", stream=True, tarinfo=BoundedTarInfo) as tar:
                 for index, member in enumerate(tar, 1):
                     _check_member(member)
                     name = str(PurePosixPath(member.name))

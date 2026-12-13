@@ -594,3 +594,26 @@ sys.exit(cli.main(["migrate", "import", sys.argv[1], "--yes"]))
     with closing(sqlite3.connect(database)) as connection:
         assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
     assert config.read_text(encoding="utf-8").endswith("Welcome=previous\n")
+
+
+def test_archive_extension_metadata_is_bounded_before_extraction(tmp_path, monkeypatch):
+    import zipfile
+
+    from cond import archive as archive_reader
+
+    source = tmp_path / "metadata.tar.gz"
+    _tar(source, {"directory/" + "n" * 155 + ".txt": b"data"})
+    monkeypatch.setattr(archive_reader, "MAX_TAR_HEADER", 32)
+    target = tmp_path / "tar-target"
+    with pytest.raises(RestoreError, match="extension headers exceed metadata limits"):
+        extract_archive(source, target)
+    assert not target.exists()
+
+    source = tmp_path / "metadata.zip"
+    with zipfile.ZipFile(source, "w") as archive:
+        archive.writestr("directory/item.txt", b"data")
+    monkeypatch.setattr(archive_reader, "MAX_ZIP_INDEX", 32)
+    target = tmp_path / "zip-target"
+    with pytest.raises(RestoreError, match="central directory exceeds metadata limits"):
+        extract_archive(source, target)
+    assert not target.exists()
