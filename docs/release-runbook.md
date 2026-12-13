@@ -1,17 +1,17 @@
 # Release runbook
 
-The exact sequence for the maintainer. Nothing here is automated end to end on
-purpose: every irreversible step (public package, stable tag, `latest`) is a
-human action with a check before it.
+The owner reviews and approves publication, promotion and changes to `latest`.
+Use the [release evidence policy](development/release-evidence-policy.md) for
+required records and repository settings.
 
 ## 0. Once, before the first release
 
 | Task | Where | Why |
 | --- | --- | --- |
 | **Enable Issues** | Settings → Features → Issues | The support templates and README support links assume the tracker exists. It is currently **disabled**, which is why the README points at the repository rather than `/issues`. |
-| Create the `release` environment | Settings → Environments → `release` → required reviewers: yourself | The publish and promote workflows run only after that approval. |
+| Configure the `release` environment | Settings → Environments → `release` | Restrict dispatches to `main` and require reviewer approval. Review the self-review setting and reviewer availability before dispatch. An exception to independent approval is an owner policy decision. |
 | Decide on Discussions | Settings → Features | Optional. Code of conduct/support questions can live there instead of issues. |
-| Protect `main` | Settings → Branches | Recommended: require the CI checks, no force pushes. |
+| Protect `main` | Settings → Branches | Require review and CI checks. Disable force pushes. |
 | Confirm GHCR namespace | Packages | The first publish creates the package as **private**; making it public is a separate manual step. |
 | Repository About | Settings → General | Paste the description and topics below. |
 | Social preview | Settings → General → Social preview | Upload a 1280×640 image if one exists; GitHub builds a text card otherwise. No asset is shipped with the repository. |
@@ -150,9 +150,7 @@ Use [release-notes-template.md](release-notes-template.md). Include:
 
 ## 7. After publication
 
-- Update the README release status block, the version badge and the "v1.1"
-  markers; the follow-up checklist is in
-  [development/v1.1-release-handoff.md](development/v1.1-release-handoff.md).
+- Update the README published-version badge.
 - Keep `latest` a valid, moving tag with the **Retag latest** workflow when you
   want new users to get the current tested digest without a version number. It
   copies the digest; it never builds or moves a stable version tag.

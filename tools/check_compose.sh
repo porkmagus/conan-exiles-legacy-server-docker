@@ -15,7 +15,7 @@ mkdir -p "$root"
 cd "$source_root"
 for file in .env.example docker-compose*.yml deploy/portainer/*.yml \
     examples/*/docker-compose.yml examples/*/.env.example examples/resource-profiles/*.yml \
-    docs/development/acceptance/compose.yml tools/check_compose_settings.py src/cond/envcfg.py src/entrypoint.sh; do
+    docs/development/acceptance/compose.yml; do
     mkdir -p "$root/$(dirname "$file")"
     cp "$file" "$root/$file"
 done
@@ -55,13 +55,11 @@ expect_ok "docker-compose.yml (prebuilt)" docker compose config --quiet
 expect_ok "docker-compose.yml + build overlay" \
     docker compose -f docker-compose.yml -f docker-compose.build.yml config --quiet
 
-# ---- the canonical file is the whole contract -----------------------------
-# Every public setting is present (active or commented), presence-sensitive
-# settings stay commented, the password is required and no env_file is needed.
+# ---- Compose and configuration reference contract -------------------------
 if python3 "$source_root/tools/check_compose_settings.py" >"$scratch/settings" 2>&1; then
-    ok "docker-compose.yml documents every supported setting"
+    ok "Compose and the configuration reference cover the public settings"
 else
-    bad "docker-compose.yml does not document every supported setting"
+    bad "Compose or the configuration reference is missing a public setting"
     sed 's/^/     /' "$scratch/settings" | tail -10
 fi
 
@@ -95,6 +93,7 @@ for target, directory in (("/conanexiles", "server-files"), ("/wine", "wine"), (
     # omit the default from rendered JSON. An explicit false still fails.
     assert mount.get("bind", {}).get("create_host_path", True) is True, mount
 assert not config.get("volumes"), config.get("volumes")
+assert "MOD_IDS" not in config["services"]["conan"]["environment"]
 PY
 then
     ok "canonical Compose creates project-relative bind mount directories"
@@ -121,6 +120,23 @@ if docker compose -f docker-compose.yml -f "$legacy_overlay" config 2>"$scratch/
 else
     bad "the documented env_file overlay does not inject .env values"
     sed 's/^/     /' "$scratch/legacy.err" | tail -5
+fi
+rm -f "$legacy_overlay"
+
+# Quoted empty is a deliberate vanilla selection and must survive rendering.
+cat > "$legacy_overlay" <<'YAML'
+services:
+  conan:
+    environment:
+      MOD_IDS: ""
+YAML
+if ADMIN_PASSWORD=compose-check-password docker compose --env-file /dev/null \
+    -f docker-compose.yml -f "$legacy_overlay" config --format json >"$scratch/empty.json" &&
+    python3 -c 'import json, sys; assert json.load(sys.stdin)["services"]["conan"]["environment"]["MOD_IDS"] == ""' \
+        <"$scratch/empty.json"; then
+    ok "explicit empty MOD_IDS is passed through to the runtime"
+else
+    bad "explicit empty MOD_IDS did not survive Compose rendering"
 fi
 rm -f "$legacy_overlay"
 

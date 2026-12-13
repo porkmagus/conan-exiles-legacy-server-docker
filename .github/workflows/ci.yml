@@ -40,9 +40,6 @@ jobs:
       - name: Ruff
         run: ruff check src tests tools
 
-      - name: Compose settings contract
-        run: python3 tools/check_compose_settings.py
-
       - name: Python compiles
         run: python -m compileall -q src/cond
 
@@ -73,7 +70,7 @@ jobs:
       - name: Compose files are valid
         run: ./tools/check_compose.sh
 
-      - name: Documentation links, identity and Portainer embed
+      - name: Documentation links and identity
         run: python3 tools/check_docs.py
 
       - name: Workflow structure
@@ -269,10 +266,6 @@ jobs:
                     f"os={data['os']}, wine={data['wine']}, python={data['python']}")
           PY
           cat inventory/candidate.md inventory/control.md | tee runtime-inventory.txt
-          docker pull -q ubuntu:26.04 >/dev/null
-          docker pull -q ubuntu:24.04 >/dev/null
-          docker image inspect ubuntu:26.04 --format 'base_26_04_size_bytes={{.Size}}' | tee -a runtime-inventory.txt
-          docker image inspect ubuntu:24.04 --format 'base_24_04_size_bytes={{.Size}}' | tee -a runtime-inventory.txt
 
       - name: Upload the attribution
         if: always()
@@ -287,6 +280,15 @@ jobs:
             runtime-inventory.txt
           retention-days: 90
           if-no-files-found: warn
+
+      - name: Control comparison base image sizes
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          for release in 26.04 24.04; do
+            docker pull -q "ubuntu:$release" >/dev/null
+            docker image inspect "ubuntu:$release" --format "base_${release}_size_bytes={{.Size}}"
+          done
 
       - name: Production venv and CLI JSON contracts inside the image
         run: |
