@@ -24,7 +24,7 @@ from cond.log import Logger
 def sample(seconds: int) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="conand-supervisor-") as work:
         fixture = Harness(Path(work), item_bytes=4096)
-        settings = fixture.settings(auto_update=False, xvfb_enabled=False)
+        settings = fixture.settings(auto_update=False, xvfb_enabled=False, disk_min_free_gb=1)
         os.environ["CONAND_WINE_BIN"] = str(MOCK.with_name("fake-game.sh"))
         os.environ["FAKE_GAME_DB"] = str(fixture.paths.saved_dir / "game.db")
         counts: Counter[str] = Counter()
@@ -56,7 +56,8 @@ def sample(seconds: int) -> dict[str, object]:
 
             return call
 
-        log = Logger(stream=io.StringIO(), background=True)
+        output = io.StringIO()
+        log = Logger(stream=output, background=True)
         daemon = runtime.Daemon(
             settings, fixture.paths, log, timing=runtime.Timing(sleep=sleep),
             querier=lambda *_args, **_kwargs: SimpleNamespace(
@@ -71,9 +72,11 @@ def sample(seconds: int) -> dict[str, object]:
                 patch.object(daemon.worker, "stats", observe("worker_snapshots", daemon.worker.stats)),
                 patch.object(runtime.RuntimeState, "as_dict", observe("status_writes", runtime.RuntimeState.as_dict)),
             ):
-                assert daemon.serve() == 0 and first_ready and elapsed >= seconds
+                exit_code = daemon.serve()
         finally:
             log.close()
+        if exit_code or not first_ready or elapsed < seconds:
+            raise RuntimeError(output.getvalue()[-4000:])
         return {
             "selected_items": len(BASE_IDS), "sample_seconds": elapsed,
             "ready_after_seconds": first_ready - started, "cpu_ms": cpu * 1000,
