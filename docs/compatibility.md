@@ -4,6 +4,10 @@ Observed means "exercised and observed"; unverified means "not tested here and
 therefore not claimed". Nothing in this table is inferred from a similar-looking
 platform.
 
+The columns record the v1.2 → v1.3 change and are kept as observed history;
+`1.4.0` is the current published release. Check what is actually published with
+`python3 tools/published_baseline.py` rather than trusting a document.
+
 ## Runtime
 
 | Component | v1.2 (published 1.2.0) | v1.3 candidate | Status |

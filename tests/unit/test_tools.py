@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,3 +47,38 @@ def test_soak_summary_counts_readiness_and_players() -> None:
     assert summary["states"] == {"ready": 2, "starting": 1}
     assert summary["ready_fraction"] == 0.5
     assert summary["players"] == {"median": 4, "max": 5, "min": 3}
+
+
+# ---------------------------------------------------------------------------
+# published image baseline: CI must never compare against a stale release
+# ---------------------------------------------------------------------------
+def test_published_baseline_picks_the_highest_stable_tag() -> None:
+    baseline = _load("published_baseline")
+    tags = ["1.0.0", "1.4.0-rc.1", "1.2.0", "latest", "1.10.0", "1.9.0"]
+    assert baseline.newest(tags) == "1.10.0", "versions compare as numbers, not strings"
+    assert baseline.stable_tags(tags) == ["1.0.0", "1.2.0", "1.9.0", "1.10.0"]
+
+
+def test_published_baseline_ignores_candidates_and_latest() -> None:
+    baseline = _load("published_baseline")
+    assert baseline.newest(["1.4.0-rc.1", "latest"]) is None
+    assert baseline.newest(["latest", "1.4.0-rc.2", "1.3.0"]) == "1.3.0"
+
+
+def test_ci_resolves_the_baseline_instead_of_pinning_a_tag() -> None:
+    """A literal here is what made CI scan 1.2.0 after 1.4.0 shipped."""
+    import re
+
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    assert "tools/published_baseline.py" in text
+    pinned = re.findall(r"conanexileslegacy:\d+\.\d+\.\d+", text)
+    assert not pinned, f"ci.yml pins a published tag: {pinned}"
+
+
+def test_the_reported_version_matches_the_current_release_line() -> None:
+    """`conand --version` must not disagree with the tag operators pull."""
+    version = (ROOT / "src" / "cond" / "__init__.py").read_text(encoding="utf-8")
+    match = re.search(r'__version__ = "(\d+\.\d+\.\d+)"', version)
+    assert match is not None
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert f"published-{match.group(1)}-" in readme, "README badge and code version drifted"
