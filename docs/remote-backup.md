@@ -140,10 +140,10 @@ backup created (SQLite snapshot, manifest, sidecar)
         ├─ reason in BACKUP_REMOTE_QUEUE_REASONS? ──► journal entry (pending)
         │                                               │
         │                             worker thread ────┘
-        │                                   ├─ optional age encryption
+        │                                   ├─ prepare durable receipt and optional age ciphertext
         │                                   ├─ PUT archive (If-None-Match)
-        │                                   ├─ HEAD verify size + SHA-256
-        │                                   └─ PUT manifest.json (last)
+        │                                   ├─ HEAD verify size + SHA-256 metadata
+        │                                   └─ PUT and read back manifest.json (last)
         └─ local retention protects pending archives until they verify
 ```
 
@@ -155,7 +155,27 @@ Retries use exponential backoff with jitter (5 s → 15 min, 8 attempts). A
 permanent failure stays visible in the journal until you fix the cause and run
 `conand backups remote sync`. `BACKUP_REMOTE_MAX_BACKLOG` bounds the queue;
 `BACKUP_REMOTE_MIN_FREE_GB` pauses uploads (visibly) instead of filling the
-volume. Neither ever deletes your last good backup.
+volume. An operation with a prepared receipt can finish under the free-space
+threshold and release its staged ciphertext.
+
+Encrypted operations hold one ciphertext copy per prepared upload under
+`/backups/.remote`. The receipt in `remote-queue.json` binds the ciphertext
+size and SHA-256, archive identity, original age recipient and remote
+destination. Transfer retries and process restarts reuse the original bytes
+or finish publishing a manifest for an already matching object. A successful
+completion releases the local ciphertext. A failed or interrupted operation
+keeps its receipt and staging. Preserve both while troubleshooting and drain
+the queue before changing destinations or downgrading to an older runtime.
+
+An older upload that left an encrypted archive object without a completion
+manifest or a prepared receipt needs operator recovery. Keep the local
+archive and remote object. If you hold the decryption identity, download the
+object separately, decrypt it and compare its plaintext SHA-256 against the
+local sidecar before deciding how to recover it. A normal retry cannot infer
+that equivalence and refuses to overwrite the occupied key. A corrupt queue
+also needs operator recovery. Stop upload workers and preserve the journal
+and staging before repairing or restoring it; restarting keeps those files
+available.
 
 ## Commands
 
@@ -170,13 +190,30 @@ docker compose exec conan conand backups remote list
 docker compose exec conan conand backups remote verify 20260101T120000Z-1a2b3c4d
 docker compose exec conan conand backups remote verify 20260101T120000Z-1a2b3c4d --deep
 
-# retry failed uploads and drain due work now
+# retry failed uploads, find missed local enqueues and drain due work now
 docker compose exec conan conand backups remote sync
 ```
 
-`status`, `list` and `verify` are read-only. `sync` performs network writes
-(retries) and is safe to run while the daemon is up: a file lock makes one
-transfer owner at a time.
+`status`, `list` and `verify` leave remote objects unchanged. A shallow
+verification with missing checksum metadata reports `manifest-only` and
+`verified: false` in JSON. Use `--deep` to download and hash the actual bytes.
+
+`sync` can run while the daemon is up. The transfer lock serializes the daemon
+and CLI workers, and each worker checks the journal for due work after taking
+the lock. Sync inspects surviving local archives for configured queue
+reasons, verifies their checksums, and enqueues missing receipts up to the
+configured backlog. Successful receipts for surviving local archives are
+kept so sync does not recreate backups already pruned offsite. A missed
+enqueue can only be recovered while the local archive and sidecar survive.
+If backlog prevented all missing archives from being discovered, run sync
+again after pending transfers finish.
+
+Use a unique bucket prefix per installation. If a provider rejects
+conditional writes, the runtime checks the key before writing and verifies
+it afterward. That sequence requires a single writer per prefix across hosts
+and installations. Keep provider lifecycle rules and other writers from
+mutating the same prefix during a transfer or prune.
+[Amazon S3 conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
 
 ## Remote retention
 
@@ -191,12 +228,20 @@ docker compose exec conan conand backups remote prune
 docker compose exec conan conand backups remote prune --yes
 ```
 
-Protected: the newest N verified backups, every in-flight upload id, unknown
-objects, and any manifest whose archive does not match (reported, never
-deleted). An orphan manifest (archive already gone) is cleaned up. The archive
-is deleted before its manifest, so an interruption is detectable rather than
-silent. Bucket lifecycle rules, versioning and object lock are independent
-provider-side safeguards; this runtime never creates or changes them.
+The newest N backups with matching archive size and SHA-256 metadata count
+toward retention. Uploads still in the queue are protected, including
+exhausted retries. Unrecognized objects and archives with missing or
+contradictory checksum metadata are left untouched. An unreachable archive
+aborts planning before deletion. An orphan manifest can be removed after
+the provider confirms its archive is absent.
+
+The preview reads the queue and remote objects without changing either.
+Applying prune takes the transfer lock and checks the protection list again
+before deleting each archive and then its manifest. If the journal is
+unreadable, prune refuses to proceed. Retention trusts the provider's
+checksum metadata as shallow verification. Use deep verification to assess
+the archive contents independently. Bucket lifecycle rules, versioning and
+object lock follow the provider's policy.
 
 ## Restore
 
