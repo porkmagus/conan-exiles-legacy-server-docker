@@ -23,11 +23,10 @@ WORKFLOWS = ROOT / ".github" / "workflows"
 
 RELEASE_DISPATCHES = {
     "release-candidate.yml": "build",
-    "release-acceptance.yml": "accept",
-    "promote.yml": "promote",
+    "publish-release.yml": "publish",
     "retag-latest.yml": "retag",
 }
-PACKAGE_WRITERS = RELEASE_DISPATCHES.keys() - {"release-acceptance.yml"}
+PACKAGE_WRITERS = RELEASE_DISPATCHES.keys()
 
 
 def steps_of(workflow: dict) -> list[tuple[str, dict]]:
@@ -44,6 +43,10 @@ def main() -> int:
     if not files:
         print("no workflows found", file=sys.stderr)
         return 1
+
+    missing = RELEASE_DISPATCHES.keys() - {path.name for path in files}
+    if missing:
+        errors.append("missing release workflows: " + ", ".join(sorted(missing)))
 
     for path in files:
         name = path.name
@@ -90,7 +93,7 @@ def main() -> int:
                 errors.append(f"{name}/{job_name}: write permissions in a non-release workflow: {writes}")
             if job.get("uses") and name in RELEASE_DISPATCHES:
                 errors.append(f"{name}/{job_name}: external reusable workflow in a release path")
-            if name == "release-acceptance.yml" or job_permissions.get("packages") == "write":
+            if job_permissions.get("packages") == "write":
                 environment = job.get("environment")
                 environment_name = environment.get("name") if isinstance(environment, dict) else environment
                 if environment_name != "release":

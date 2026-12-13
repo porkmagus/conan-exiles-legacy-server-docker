@@ -4,9 +4,7 @@
 > [remediation and acceptance checklist](development/pr24-remediation.md) and
 > [exact-artifact release evidence policy](development/release-evidence-policy.md).
 
-A release needs two things: green automation, and a native acceptance run that
-proves the game actually works. This page records what is verified, what is not,
-and who has to decide the difference.
+This page records historical verification and owner-managed native checks. Stable publication now requires exact-source CI and automated exact-image smoke, not manual acceptance paperwork.
 
 ## Automated gates
 
@@ -25,8 +23,7 @@ and who has to decide the difference.
 | Advisory vulnerability scan | `image` | green (advisory) |
 | Entrypoint / Compose smoke | `image` (reuses the built image) | green |
 
-CI never pushes an image. Publishing is the `Release candidate` workflow; moving a
-tag is the `Promote release` workflow. Both sit behind the `release` environment.
+CI never pushes an image. Stable publication is the `Publish release` workflow; optional prereleases use `Release candidate`. Both use the `release` environment.
 
 ## Native acceptance gates
 
@@ -97,14 +94,10 @@ Step-by-step owner instructions, including the anonymous-pull test and the GHCR
 visibility change, live in [release-runbook.md](release-runbook.md). The short
 version:
 
-1. `Release candidate` workflow → publishes `X.Y.Z-rc.N`, prints a digest.
-2. Make the package public, pull it anonymously on a clean AMD64 host, run the
-   minimal compose against the digest.
-3. Finish the open gates on that artifact.
-4. `Promote release` workflow → retags **the same digest** as `X.Y.Z` (and
-   `latest` only when asked). Nothing is rebuilt.
-5. Create the GitHub release with the notes template, recording the digest and the
-   version label it was built as.
+1. Wait for exact-main CI.
+2. Dispatch `Publish release` with stable version, latest preference and confirmation.
+3. Verify the recorded digest and public pull. Document native results honestly.
+4. Optional: use `Release candidate` for experimental testing.
 
 ## Rollback
 

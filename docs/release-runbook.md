@@ -1,8 +1,8 @@
 # Release runbook
 
-The owner reviews and approves publication, promotion and changes to `latest`.
+The owner manually dispatches publication and changes to `latest`.
 Use the [release evidence policy](development/release-evidence-policy.md) for
-required records and repository settings.
+automatic checks and repository settings.
 
 ## 0. Once, before the first release
 
@@ -26,149 +26,89 @@ Suggested topics:
 
 ## 1. Prepare the version
 
-Repository owners configure a required PR review and required CI on `main`,
-restrict direct pushes and bypasses, and restrict the `release` environment
-to `main` with required reviewer approval and self-review prevention.
-Review current settings before dispatching a package-writing workflow.
-[Release evidence policy](development/release-evidence-policy.md).
+Merge the desired changes to main and wait for successful push CI on that exact
+commit. Update the changelog and source version when preparing release notes.
+The image uses the requested version as its build metadata.
 
-1. `src/cond/__init__.py` → `__version__ = "X.Y.Z"` (or keep it if the candidate
-   is a pure rebuild). Update the README source runtime badge in the same PR.
-2. `CHANGELOG.md` → move `Unreleased` items under the version, date them.
-3. Commit through a PR into `main` and let CI go green.
+## 2. Publish a stable release
 
-Do not tag yet. The tag is a release artifact, not a bookmark.
+Actions → **Publish release** → Run workflow on `main`.
 
-## 2. Build the candidate
-
-Actions → **Release candidate** → *Run workflow*:
-
-| Input | Value |
+| Input | Example |
 | --- | --- |
-| version | `X.Y.Z-rc.1` |
-| confirm | `build` |
+| version | `1.6.0` |
+| publish_latest | `true` |
+| confirm | `publish` |
 
-The job:
+Approve the existing release environment if GitHub requests it. No candidate
+run ID, separate acceptance workflow, gameplay attestation or evidence link
+is required.
 
-1. validates the version,
-2. refuses to continue if that tag already exists (and refuses if it cannot tell),
-3. builds `linux/amd64` with provenance and an SBOM,
-4. pushes `ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z-rc.1`,
-5. prints and uploads `candidate.json` with the digest,
-6. prints an advisory Trivy scan of the published image.
+The workflow validates the stable version, requires exact-commit CI, refuses
+existing tags, builds once with provenance and SBOM, pushes a staging image,
+and verifies the exact digest's CLI, Wine prefix, entrypoint ownership and
+container integration tests. It scans that digest (findings advisory), then
+copies the verified digest to the immutable stable tag and optionally to
+`latest`. The run summary and release.json record the digest.
 
-**Record the digest.** Everything downstream is keyed to it.
+A failed build or smoke test does not create the stable tag or move latest.
+Staging tags are retained for troubleshooting; they are not stable releases.
+If latest fails after a stable tag was created, use Retag latest rather than
+rebuilding or overwriting the stable version.
 
-Dispatch candidate builds from `main` after CI succeeds on its exact commit.
-Record the candidate run ID together with the digest.
+## 3. Optional candidate builds
 
-## 3. Make it pullable
+Actions → **Release candidate** → Run workflow on main. Enter
+`1.6.0-rc.1` and confirmation `build`. Candidates are optional and do not
+modify stable or latest. They are useful for owner-managed game testing.
+Publish release independently builds and tests the requested stable version;
+it does not claim that the stable build is byte-identical to a prior candidate.
+
+## 4. Make it pullable
 
 The first push creates a private GHCR package.
 
 1. Open the [package page](https://github.com/porkmagus/conan-exiles-legacy-server-docker/pkgs/container/conan-exiles-legacy-server-docker)
-   after the first owner-approved candidate publish.
+   after the first owner-approved publish.
 2. Confirm the package is linked to `porkmagus/conan-exiles-legacy-server-docker`.
    In **Package settings → Manage Actions access**, confirm that repository has
-   write access for promotion and retagging. Add it if access was not inherited.
+   write access for publication and retagging. Add it if access was not inherited.
 3. With owner approval, use **Package settings → Danger Zone → Change visibility → Public**
    for anonymous installs.
 
 Then prove it from a machine that has never logged in:
 
 ```bash
-DOCKER_CONFIG="$(mktemp -d)" docker pull ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z-rc.1
+DOCKER_CONFIG="$(mktemp -d)" docker pull ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z
 ```
 
 An authenticated `docker pull` proves nothing about public access. This one must
 work with an empty config directory on a native AMD64 host.
 
-## 4. Accept the artifact
+## 5. Retag latest
 
-Deploy **the digest**, not the tag, so nothing can move underneath you:
+If a stable version is already published, dispatch **Retag latest** on main
+with source_version (X.Y.Z), expected_digest (from the release summary) and
+confirm (`retag`). It verifies the source digest before copying it, and
+does not alter the stable tag. No acceptance record is required.
 
-```bash
-docker run --rm --platform linux/amd64 \
-  ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest> --version
-```
+## 6. Publish release notes
 
-Then, on a disposable host with a Legacy client:
-
-- [ ] Fresh install from the published image (G1)
-- [ ] `conand status` reaches `ready`
-- [ ] Legacy client joins, **creates a character**, plays, disconnects
-- [ ] `docker stop` → `docker start` → the character is still there (G2 + G8)
-- [ ] A modded stack downloads and a client with the mod joins (G5)
-- [ ] List the server in the browser if the ports are forwarded (G4), or record
-      the decision to release without it
-- [ ] `conand backup`, `conand restore --yes` on a stopped server (G9)
-- [ ] Kill the game process twice; it comes back (G7)
-
-Record the digest, build and results for the short functional checks in a
-sanitized evidence link. Dispatch **Accept release artifact** on `main` with
-the candidate run ID, digest, evidence link and completed checks. The workflow
-checks the exact digest's provenance, SBOM and smoke behavior, then records an
-acceptance run ID. Record incomplete checks explicitly and wait for the required
-short checks before accepting the artifact.
-
-## 5. Promote
-
-Actions → **Promote release** → *Run workflow*:
-
-| Input | Value |
-| --- | --- |
-| source_version | `X.Y.Z-rc.1` |
-| expected_digest | the digest from step 2 |
-| acceptance_run_id | successful acceptance run ID from step 4 |
-| target_version | `X.Y.Z` |
-| publish_latest | `true` only if this is the release you want new users to get |
-| confirm | `promote` |
-
-The job verifies completed acceptance and candidate evidence for the digest,
-then confirms that `source_version` still resolves to `expected_digest` and
-copies that manifest to the target tag with `skopeo` and re-checks the result.
-The copy is byte-identical, so the stable tag carries the same digest you pasted;
-`imagetools create` is deliberately not used because it wraps a single-manifest
-image in a new index and changes the digest. Nothing is built. If the target tag
-already exists with a different digest, the job refuses.
-
-Result:
-
-- `X.Y.Z` → `sha256:…` (the tested digest)
-- `latest` → same digest, only if requested
-- the image's OCI `version` label still says `X.Y.Z-rc.1`, because that is what
-  was built. That is intentional: the **tag** records the release decision, the
-  **label** records the build. Note the mapping in the release.
-
-The **Retag latest** dispatch also requires the successful acceptance run ID
-for the exact digest being retagged.
-
-## 6. Publish the release
-
-Use [release-notes-template.md](release-notes-template.md). Include:
-
-- image reference **by digest** as well as tag,
-- the version label it was built as,
-- which native gates passed, and which were waived with the reason,
-- upgrade notes (usually: pull the new image, `docker compose up -d`).
+Use [release-notes-template.md](release-notes-template.md). Record the image
+digest, CI run, automated checks, upgrade notes and the actual state of
+native client testing. The release workflow does not claim gameplay acceptance.
+Owner-managed short functional checks can be useful; endurance tests are optional.
 
 ## 7. After publication
 
-- Keep `latest` a valid, moving tag with the **Retag latest** workflow when you
-  want new users to get the current tested digest without a version number. It
-  copies the digest; it never builds or moves a stable version tag.
-- Re-run the anonymous pull test one final time against `X.Y.Z` and `latest`.
-- Keep the candidate digest in the release notes so a future reader can prove
-  that `latest` and `X.Y.Z` are the same bytes.
+Verify anonymous pulls of the stable tag and latest if requested. Keep the
+digest in the release notes. Never overwrite a stable version.
 
 ## If something is wrong
 
-- **Before promotion:** delete the candidate tag in the package, fix, publish a
-  new `-rc.N`.
-- **After promotion:** never move `X.Y.Z` or `latest` backwards. Publish `X.Y.Z+1`,
-  promote it, and state clearly in the release notes that the previous tag is
-  withdrawn. Deleting a published version is possible in the package settings and
-  is the nuclear option.
+Fix the problem and publish a new patch version. If a stable tag already
+exists, it is immutable. Pin a previously known-good digest for a deployment
+rollback; do not silently move stable tags.
 
 ## v1.2 specifics
 

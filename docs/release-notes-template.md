@@ -13,9 +13,7 @@ ghcr.io/porkmagus/conan-exiles-legacy-server-docker:X.Y.Z
 ghcr.io/porkmagus/conan-exiles-legacy-server-docker@sha256:<digest>
 ```
 
-`latest` points at the same digest. The image's OCI `version` label reads
-`X.Y.Z-rc.N`, because that is the build it was promoted from; the tag records the
-release decision.
+Record whether `latest` points at the same digest. The stable image's OCI version label is `X.Y.Z`. Optional candidate builds have distinct labels and may have different digests.
 
 **Highlights**
 
@@ -27,9 +25,9 @@ release decision.
 | --- | --- |
 | CI (static, unit, image, integration, compose) | green — run <link> |
 | G1 fresh Legacy download | pass, build `<steam build id>` |
-| G2 Legacy client connect / play / reconnect | pass / waived (reason) |
+| G2 Legacy client connect / play / reconnect | pass / not run (reason) |
 | G3 live configuration mapping | pass |
-| G4 public server-browser listing | pass / waived (reason) |
+| G4 public server-browser listing | pass / not run (reason) |
 | G5 Workshop stack + modded client | pass / partial (what is missing) |
 | G6 update and restart | pass |
 | G7 crash / crash-loop brake | pass |
