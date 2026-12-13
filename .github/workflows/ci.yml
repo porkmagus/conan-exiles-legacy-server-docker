@@ -186,8 +186,8 @@ jobs:
           tags: |
             ${{ env.IMAGE }}
             conanexileslegacy:local
-          # The Wine debs are ~200 MB of apt work; without a layer cache every
-          # run pays for them again (~176 s measured).
+          # The WineHQ debs are ~330 MB of apt work; without a layer cache every
+          # run pays for them again.
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
@@ -214,58 +214,25 @@ jobs:
               raise SystemExit("missing conand image healthcheck")
           '
 
-      # The userspace change (24.04 -> 26.04, Wine 9 -> 10, Python 3.12 -> 3.14)
-      # is measured against a control build of the same Dockerfile. The control
-      # is not published and is not a support claim: it exists so the size
-      # comparison is reproducible on one host/kernel.
-      #
-      # It is evidence, not a gate: archive.ubuntu.com occasionally stalls on the
-      # ~200 MB Wine debs (measured: 578 s + 491 s in one run). The build is
-      # time-bounded and allowed to fail so a slow mirror cannot hold the whole
-      # job hostage; the attribution step reports the control as absent.
-      - name: Build the 24.04 control image (evidence, non-blocking)
-        # Only on a manual dispatch: the comparison is milestone evidence, not a
-        # per-PR gate, and the Wine downloads make it slow on a shared runner.
-        if: github.event_name == 'workflow_dispatch'
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          control_digest="$(docker buildx imagetools inspect ubuntu:24.04 --format '{{.Manifest.Digest}}')"
-          echo "control base digest: $control_digest"
-          timeout 1200 docker build --platform linux/amd64 \
-            --build-arg UBUNTU_IMAGE="ubuntu:24.04@${control_digest}" \
-            --build-arg BASE_NAME=ubuntu:24.04 \
-            --build-arg BASE_DIGEST="$control_digest" \
-            -t "$IMAGE-control" ./src \
-            || echo "::warning::the 24.04 control build did not finish within 20 minutes; the size comparison will be skipped"
-
-      - name: Image attribution (candidate and control)
+      # One build path: WineHQ stable on the pinned resolute base. The rollback
+      # comparison is the previous published image digest, not a second build.
+      - name: Image attribution
         run: |
           set -euo pipefail
           mkdir -p inventory
           python3 tools/image_inventory.py --image "$IMAGE" --label candidate \
             --json-out inventory/candidate.json --markdown-out inventory/candidate.md >/dev/null
-          if docker image inspect "$IMAGE-control" >/dev/null 2>&1; then
-            python3 tools/image_inventory.py --image "$IMAGE-control" --label control \
-              --json-out inventory/control.json --markdown-out inventory/control.md \
-              --compare-to inventory/candidate.json >/dev/null
-          else
-            echo "control image absent (dispatch-only comparison); recording the candidate only" \
-              | tee inventory/control.md
-          fi
           python3 - <<'PY'
           import json
           from pathlib import Path
-          for name in ("candidate", "control"):
-              path = Path(f"inventory/{name}.json")
-              if not path.exists():
-                  print(f"{name}: absent (control build skipped)")
-                  continue
-              data = json.loads(path.read_text())
-              print(f"{name}: {data['size_bytes']} bytes, {len(data['packages'])} packages, "
-                    f"os={data['os']}, wine={data['wine']}, python={data['python']}")
+          data = json.loads(Path("inventory/candidate.json").read_text())
+          print(f"candidate: {data['size_bytes']} bytes, {len(data['packages'])} packages, "
+                f"os={data['os']}, wine={data['wine']}, python={data['python']}")
+          foreign = sorted({p["arch"] for p in data["packages"]} - {"amd64", "all"})
+          if foreign:
+              raise SystemExit(f"unexpected package architectures in the runtime image: {foreign}")
           PY
-          cat inventory/candidate.md inventory/control.md | tee runtime-inventory.txt
+          tee runtime-inventory.txt < inventory/candidate.md
 
       - name: Upload the attribution
         if: always()
@@ -275,20 +242,9 @@ jobs:
           path: |
             inventory/candidate.json
             inventory/candidate.md
-            inventory/control.json
-            inventory/control.md
             runtime-inventory.txt
           retention-days: 90
           if-no-files-found: warn
-
-      - name: Control comparison base image sizes
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          set -euo pipefail
-          for release in 26.04 24.04; do
-            docker pull -q "ubuntu:$release" >/dev/null
-            docker image inspect "ubuntu:$release" --format "base_${release}_size_bytes={{.Size}}"
-          done
 
       - name: Production venv and CLI JSON contracts inside the image
         run: |

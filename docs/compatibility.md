@@ -8,7 +8,17 @@ The columns record the v1.2 → v1.3 change and are kept as observed history;
 `1.4.0` is the current published release. Check what is actually published with
 `python3 tools/published_baseline.py` rather than trusting a document.
 
-## Runtime
+## Runtime (current: WineHQ stable)
+
+| Component | Previous (published 1.5.0-rc.1 and earlier) | Now | Status |
+| --- | --- | --- | --- |
+| Wine | distro 10.0 (`wine`, `wine64`, `wine32:i386`) | WineHQ stable `11.0.0.0~resolute-1` (amd64, WoW64) | native trials on Linux AMD64: install, launch, A2S, save/stop, mods, backup/restore, prefix upgrade and rollback; see [winehq-runtime](development/winehq-runtime.md) |
+| dpkg architectures | amd64 + i386 | amd64 only | asserted at build time |
+| SteamCMD 32-bit loader | `libc6:i386` | `libc6-i386` (amd64 multilib) via `lib32gcc-s1`, `lib32stdc++6` | live SteamCMD install of the Legacy depot observed |
+| Wine prefix | created by Wine 10 | updated in place by WineHQ 11 on first start; keep a copy for rollback | upgrade on a copy and rollback with the previous digest observed |
+| Legacy game client | — | — | **not run**: no client available for these trials; native client join remains a gate |
+
+## Runtime (v1.2 → v1.3 history)
 
 | Component | v1.2 (published 1.2.0) | v1.3 candidate | Status |
 | --- | --- | --- | --- |

@@ -19,8 +19,8 @@
 </p>
 
 **Legacy (UE4) only.** The container verifies Steam app `443030` on the
-`conan-exiles-legacy` branch and runs the Windows server under Wine on
-Linux AMD64. Connect with a Legacy client.
+`conan-exiles-legacy` branch and runs the Windows server under WineHQ stable
+(64-bit WoW64) on Linux AMD64. Connect with a Legacy client.
 
 ## Start here
 
@@ -64,16 +64,17 @@ Windows or Docker worlds, see [migration](docs/migration.md).
 
 ## Configuration
 
-Set common values such as `SERVER_NAME`, `SERVER_PASSWORD` and `MAX_PLAYERS`
-in the Compose environment. An empty join password allows open connections.
-The [configuration reference](docs/configuration.md) lists defaults, supported
-gameplay overrides, file-backed secrets, and how to keep an existing `.env`.
+[docker-compose.yml](docker-compose.yml) is the configuration reference. It
+lists every supported setting with its default, accepted values and effect.
+Only the password, server identity, ports and file ownership are active; to use
+anything else, uncomment its line and edit the value. An existing project
+`.env` keeps working. [How settings are applied](docs/configuration.md).
 
 ## Mods
 
-Set `MOD_IDS` to comma-separated Workshop IDs in load order. Omit the key to
-preserve the existing list, or set `MOD_IDS: ""` to launch vanilla and retain
-the Workshop cache. Choose one source when using a collection or lockfile.
+Uncomment `MOD_IDS` and list Workshop IDs in load order. Leaving it commented
+preserves the existing list. `MOD_IDS: ""` launches vanilla and keeps the
+Workshop cache. Use only one source when choosing a collection or lockfile.
 `conand mods status` shows the active generation and last change. [Workshop guide](docs/mods.md).
 
 ## Backups

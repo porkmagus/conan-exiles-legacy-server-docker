@@ -52,9 +52,30 @@ jobs:
               . /etc/os-release; echo "os=$PRETTY_NAME"; echo "version_id=$VERSION_ID"
               echo "python=$(python3 -V 2>&1)"
               echo "wine=$(wine --version 2>&1)"
-              dpkg-query -W python3 wine wine64 wine32 lib32gcc-s1 lib32stdc++6 xvfb xauth age sqlite3 curl tar gzip 2>/dev/null | sort
+              echo "foreign_architectures=[$(dpkg --print-foreign-architectures | tr "\n" " ")]"
+              dpkg-query -W python3 wine-stable winehq-stable lib32gcc-s1 lib32stdc++6 libc6-i386 xvfb xauth age sqlite3 curl tar gzip 2>/dev/null | sort
             '
           } | tee freshness.txt
+
+      # Wine never moves on a rebuild: WINE_VERSION in src/Dockerfile is pinned.
+      # This step only reports when the signed WineHQ repository offers a newer
+      # *stable* package, so a person can qualify it in a reviewed change. It
+      # uses the image's own keyring and sources file, so apt verifies the
+      # signature; staging, devel and release candidates are never considered.
+      - name: Report a newer WineHQ stable package (advisory)
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 --user root --entrypoint bash "$IMAGE" -c '
+            set -euo pipefail
+            pinned="$(python3 -c "import json; print(json.load(open(\"/etc/conand-image.json\"))[\"wine_version\"])")"
+            apt-get -qq update --error-on=any >/dev/null
+            newest="$(apt-cache madison winehq-stable | awk "{print \$3}" | sort -V | tail -1)"
+            echo "wine_pinned=$pinned"
+            echo "wine_newest_stable=$newest"
+            if dpkg --compare-versions "$newest" gt "$pinned"; then
+              echo "::warning::WineHQ stable $newest is available (pinned $pinned); qualify it before changing WINE_VERSION"
+            fi
+          ' | tee -a freshness.txt
 
       - name: Scan (advisory)
         uses: aquasecurity/trivy-action@v0.36.0

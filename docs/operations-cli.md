@@ -107,8 +107,8 @@ docker compose exec conan conand storage status --json
 `cleanup` removes only artifacts the runtime manages:
 
 * staging directories older than six hours,
-* inactive mod generations beyond `MOD_KEEP_GENERATIONS` (never one referenced
-  by `modlist.txt`),
+* inactive mod generations beyond the active and one previous (never one
+  referenced by `modlist.txt` or a saved lockfile),
 * abandoned `.work-*`, `.tmp-*`, `.restore-*` directories older than 24 hours.
 
 It never deletes world databases, archives kept by retention, manual mods,

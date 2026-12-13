@@ -273,7 +273,7 @@ def test_plan_against_nothing_is_all_added():
     assert plan.fingerprint_before is None
 
 
-def test_skip_unavailable_policy_activates_the_remaining_items(paths, fake_steam, make_settings, log):
+def test_an_unavailable_item_fails_closed_even_when_others_download(paths, fake_steam, make_settings, log):
     def partial(ids, install_dir, **_kwargs):
         content = install_dir / "steamapps" / "workshop" / "content" / "440900"
         item = content / "111"
@@ -282,16 +282,21 @@ def test_skip_unavailable_policy_activates_the_remaining_items(paths, fake_steam
         raise SteamError("Workshop items did not produce any .pak files: 222")
 
     fake_steam.workshop_download = partial  # type: ignore[method-assign]
-    settings = make_settings(
-        mods=ModSelection(managed=True, ids=(111, 222)),
-        mod_skip_unavailable=True,
-    )
+    paths.mods_dir.mkdir(parents=True, exist_ok=True)
+    paths.modlist.write_text("Z:/previous.pak\n", encoding="utf-8")
+    # The retired MOD_SKIP_UNAVAILABLE no longer loosens this policy.
+    settings = make_settings(mods=ModSelection(managed=True, ids=(111, 222)))
     mods = ModManager(settings, paths, fake_steam, log)
-    result = mods.sync_with_plan(ModSelection(managed=True, ids=(111, 222)))
-    assert result.generation is not None
-    assert result.generation.ids == (111,)
-    assert result.skipped == (222,)
-    assert "111" in paths.modlist.read_text()
+    with pytest.raises((SteamError, ModsError)):
+        mods.sync_with_plan(ModSelection(managed=True, ids=(111, 222)))
+    assert paths.modlist.read_text(encoding="utf-8") == "Z:/previous.pak\n"
+
+
+def test_an_empty_collection_or_lock_never_clears_the_active_set(paths, fake_steam, make_settings, log):
+    mods = ModManager(make_settings(), paths, fake_steam, log)
+    assert mods._allows_empty(ModSelection(managed=True)) is True
+    assert mods._allows_empty(ModSelection(managed=True, source="lock")) is False
+    assert mods._allows_empty(ModSelection(managed=True, source="collection", collection_id=7)) is False
 
 
 def test_without_skip_policy_a_partial_download_keeps_the_previous_generation(

@@ -31,7 +31,6 @@ from .errors import ConanError
 from .log import Logger
 
 STEAM_CHECK = "steam-check"
-MODS_CHECK = "mods-check"
 BACKUP = "backup"
 
 MAX_RESULTS = 16

@@ -104,11 +104,11 @@ serves now) or restore a bundle that contains the paks.
 
 * The active generation is always protected.
 * A generation referenced by any lock in `conand/mod-locks/` is protected from
-  `MOD_KEEP_GENERATIONS` pruning and from `conand storage cleanup`.
+  generation pruning and from `conand storage cleanup`.
 * Locks are never deleted automatically. Each retained generation costs its pak
   size on disk; remove a lock file (and then run `conand storage cleanup`) when
   you no longer need that exact set.
-* `MOD_KEEP_GENERATIONS` still bounds unpinned history.
+* Unpinned history is bounded to the active and one previous generation.
 
 ## What a lock does not promise
 

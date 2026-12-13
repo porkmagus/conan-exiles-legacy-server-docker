@@ -131,12 +131,14 @@ Design rules that keep this safe:
 ## Why the game runs under Wine
 
 The Legacy branch of app 443030 is Windows-only; Funcom never published a Legacy
-Linux depot. Wine 9 (Ubuntu 24.04's packages) runs the shipping executable. The
-image keeps Xvfb because Wine initialises better with a display, and the proven
-command line is unchanged:
+Linux depot. WineHQ stable (64-bit WoW64 packaging, pinned in the Dockerfile)
+runs the shipping executable from a `win64` prefix at `/wine`. WineHQ installs
+one launcher, `wine`, which runs 64-bit and 32-bit Windows code alike; there is
+no `wine64` command and no i386 Wine library. The image keeps Xvfb because Wine
+initialises better with a display:
 
 ```
-wine64 ConanSandboxServer-Win64-Shipping.exe -nosteamclient -game -server -log -Port=7777 -QueryPort=27015
+wine ConanSandboxServer-Win64-Shipping.exe -nosteamclient -game -server -log -Port=7777 -QueryPort=27015
 ```
 
 `-nosteamclient` is deliberate: the dedicated server must not try to start a

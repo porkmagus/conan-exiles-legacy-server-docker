@@ -31,7 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -610,37 +610,23 @@ class CollectionCache:
         write_text_atomic(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o640)
 
 
-@dataclass
-class ResolutionPolicy:
-    """How strictly a resolved collection is turned into a managed set."""
+def strict_collection_ids(resolved: ResolvedCollection) -> tuple[int, ...]:
+    """Return the collection's ids to activate, or raise :class:`WorkshopError`.
 
-    allow_empty: bool = False
-    skip_unavailable: bool = False
-    warnings: list[str] = field(default_factory=list)
-
-    def apply(self, resolved: ResolvedCollection) -> tuple[int, ...]:
-        """Return the ids to activate or raise :class:`WorkshopError`."""
-        problems = list(resolved.skipped)
-        if problems and not self.skip_unavailable:
-            described = ", ".join(
-                f"{item.item_id} ({item.status})" for item in problems
-            )
-            raise WorkshopError(
-                f"collection {resolved.collection_id} has {len(problems)} unusable entr"
-                f"{'y' if len(problems) == 1 else 'ies'}: {described}",
-                hint=(
-                    "remove them from the collection, or set MOD_SKIP_UNAVAILABLE=true to "
-                    "activate the remaining items deliberately"
-                ),
-            )
-        if problems and self.skip_unavailable:
-            self.warnings.extend(resolved.warnings)
-        if not resolved.items and not self.allow_empty:
-            raise WorkshopError(
-                f"collection {resolved.collection_id} resolves to no usable mods",
-                hint=(
-                    "refusing to clear the active mod set; fix the collection, or set "
-                    "MOD_ALLOW_EMPTY=true to activate an empty set deliberately"
-                ),
-            )
-        return resolved.items
+    Every entry must be usable and the result must not be empty: a broken or
+    emptied collection keeps the active mods instead of shrinking them.
+    """
+    problems = list(resolved.skipped)
+    if problems:
+        described = ", ".join(f"{item.item_id} ({item.status})" for item in problems)
+        raise WorkshopError(
+            f"collection {resolved.collection_id} has {len(problems)} unusable entr"
+            f"{'y' if len(problems) == 1 else 'ies'}: {described}",
+            hint="the active mods are unchanged; remove the entries from the collection",
+        )
+    if not resolved.items:
+        raise WorkshopError(
+            f"collection {resolved.collection_id} resolves to no usable mods",
+            hint='refusing to clear the active mod set; fix the collection, or set MOD_IDS: "" to run vanilla',
+        )
+    return resolved.items

@@ -33,6 +33,7 @@ _UNITS = {"B": 1, "kB": 1000, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 10
 # Directories worth measuring separately. Missing paths are reported as absent,
 # not as zero: "not installed" and "installed but empty" are different answers.
 WATCH_DIRS = (
+    "/opt/wine-stable",
     "/usr/lib/x86_64-linux-gnu/wine",
     "/usr/lib/i386-linux-gnu/wine",
     "/usr/lib/wine",
@@ -59,7 +60,7 @@ printf 'python\t%s\n' "$(python3 -V 2>&1)"
 printf 'wine\t%s\n' "$(wine --version 2>&1)"
 printf 'age\t%s\n' "$(age --version 2>&1)"
 dpkg-query -W -f='pkg\t${Package}\t${Version}\t${Architecture}\t${Installed-Size}\n' 2>/dev/null || true
-for d in /usr/lib/x86_64-linux-gnu/wine /usr/lib/i386-linux-gnu/wine /usr/lib/wine /usr/share/wine \
+for d in /opt/wine-stable /usr/lib/x86_64-linux-gnu/wine /usr/lib/i386-linux-gnu/wine /usr/lib/wine /usr/share/wine \
          /opt/conand/venv /opt/steamcmd /usr/lib/python3.14 /usr/lib/python3.13 /usr/lib/python3.12 \
          /usr/share/locale /usr/share/doc /usr/share/man /var/lib/apt/lists /var/cache/apt \
          /root/.cache /home/conan/.cache; do

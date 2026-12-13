@@ -81,8 +81,20 @@ three UDP ports.
   `base.name`/`base.digest` OCI labels are build arguments and
   `tools/check_base_labels.py` fails CI if they drift from the `FROM`
   reference, so a Dependabot bump cannot leave a misleading label.
-- Wine: the distribution's Wine 10.x packages, installed at build time. The
-  WineHQ alternative is an explicit, non-default build argument.
+- Wine: WineHQ stable, from `https://dl.winehq.org/wine-builds/ubuntu`
+  (suite `resolute`, amd64 only) at an exact pinned version (`WINE_VERSION`).
+  The archive key is fetched over HTTPS in a separate build stage, its primary
+  fingerprint must equal the pinned `D43F6401 45369C51 D786DDEA 76F1A20F F987672F`,
+  and it is installed as a dedicated `Signed-By` keyring: no `apt-key`, no
+  `trusted=yes`, no unsigned download. If the repository or the pinned version
+  is unavailable, the build fails; it never falls back to distro Wine. Wine is
+  never installed or upgraded at container start. See
+  [winehq-runtime](development/winehq-runtime.md).
+- The runtime has no i386 dpkg architecture. SteamCMD's 32-bit loader and
+  libraries come from the amd64 multilib packages `lib32gcc-s1`, `lib32stdc++6`
+  and `libc6-i386`. `gnupg` is present in the runtime only because WineHQ's hard
+  dependency chain (`libsane1` → poppler → `libgpgme45`) requires it; the build
+  stage that verified the key is discarded.
 - The Ubuntu 26.04 base ships Canonical's `pebble` service manager as an unused
   10.6 MB Go binary (not dpkg-owned). The runtime has its own supervisor, so the
   binary and its state directory are removed at build time; the build asserts it

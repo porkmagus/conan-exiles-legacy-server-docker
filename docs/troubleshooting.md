@@ -280,12 +280,12 @@ as set.
 
 One or more items are private, removed, nested or for another app. Startup
 preserves the previous modlist on disk and blocks launch. Remove the unusable
-entries or opt in to partial activation with `MOD_SKIP_UNAVAILABLE=true`.
+entries from the collection (partial activation is no longer offered).
 
 ### `collection ... resolves to no usable mods`
 
 The collection is empty (or every item is unusable). Nothing was cleared. Fix the
-collection, or set `MOD_ALLOW_EMPTY=true` deliberately.
+collection, or set `MOD_IDS: ""` to run vanilla deliberately.
 
 ### `cannot reach the Steam Web API`
 

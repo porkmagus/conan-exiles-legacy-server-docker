@@ -9,6 +9,9 @@
 #
 # Add ADMIN_PASSWORD under "Environment variables", then deploy. The build runs
 # on the Docker host (linux/amd64) and takes a few minutes.
+#
+# The root docker-compose.yml lists every supported setting with its default
+# and range; any of them can be added to `environment:` below unchanged.
 services:
   conan:
     image: conanexileslegacy:local

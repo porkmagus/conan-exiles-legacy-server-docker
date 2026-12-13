@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import contextlib
 import errno
-import hashlib
 import json
 import os
 import selectors
@@ -76,7 +75,7 @@ from .errors import (
 )
 from .events import Event, NotificationService, NotifyConfig
 from .fsutil import _LineSplitter, free_gb
-from .jobs import BACKUP, MODS_CHECK, STEAM_CHECK, BackgroundWorker, JobResult
+from .jobs import BACKUP, STEAM_CHECK, BackgroundWorker, JobResult
 from .layout import repair_modlist
 from .log import Logger
 from .logscan import GameLogClassifier
@@ -101,7 +100,6 @@ from .mods import (
     ModManager,
     ModPlan,
     ModSyncResult,
-    PreparedMods,
     StagedPlan,
     read_mods_state,
     record_mods_failure,
@@ -113,7 +111,7 @@ from .remote import S3Store
 from .remotequeue import RemoteQueue, RemoteUploader
 from .schedule import RestartSchedule, ScheduleState, local_iso, slot_key
 from .steam import SteamClient
-from .workshop import CollectionCache, ResolutionPolicy, ResolvedCollection, WorkshopClient
+from .workshop import CollectionCache, ResolvedCollection, WorkshopClient, strict_collection_ids
 from .worldapply import offline, require_resolved
 
 STATE_VERSION = 2
@@ -159,20 +157,6 @@ class State(StrEnum):
     FAILED = "failed"
 
 
-@dataclass(frozen=True)
-class ModCheckResult:
-    """What one background mod check found. The supervisor decides what to do."""
-
-    source: str
-    changed: bool
-    prepared: PreparedMods | None = None
-    signature: Any = None
-    # How the answer was reached: "metadata" (Steam agreed the items are the
-    # ones we hold), "unknown" (no upstream answer, local bytes preserved),
-    # "collection" (collection signature) or "local" (verified locally only).
-    freshness: str = "local"
-    checked: int | None = None
-
 
 @dataclass
 class RuntimeState:
@@ -200,7 +184,6 @@ class RuntimeState:
     generation: str | None = None
     next_update_check: float | None = None
     next_backup: float | None = None
-    next_mod_check: float | None = None
     next_restart: float | None = None
     next_restart_local: str | None = None
     maintenance: dict[str, Any] | None = None
@@ -430,7 +413,6 @@ class Daemon:
         self.next_health = 0.0
         self.next_update_check = 0.0
         self.next_backup = 0.0
-        self.next_mod_check = 0.0
         self.next_state_write = 0.0
         self.update_requested = False
         self.tick_seconds = TICK_SECONDS
@@ -447,8 +429,11 @@ class Daemon:
         self._state_lock = threading.RLock()
         # One background job at a time, for work that must not block health,
         # crash handling or shutdown. Lifecycle changes stay on this thread.
-        self.worker = BackgroundWorker(log, on_drop=self._release_job_result)
-        self.prepared_mods: PreparedMods | None = None
+        self.worker = BackgroundWorker(log)
+        # How current the Workshop bytes are believed to be after the last
+        # preparation: "metadata" (Steam agreed or the delta was fetched),
+        # "unknown" (Steam unreachable) or "local-only" (not checked).
+        self._mod_freshness = "local-only"
         self._backup_deferred_since: float | None = None
         # Restart-guard accounting: an exit caused by our own stop request is
         # planned and must never count as a crash, and a stop whose world save
@@ -881,6 +866,9 @@ class Daemon:
             mods="managed" if self.settings.mods.managed else "preserved",
             rcon=self.settings.rcon_enabled,
             collection=self.settings.mods.collection_id,
+            # Workshop items are checked against Steam whenever the server
+            # (re)starts; there is no background polling.
+            mod_update_check="at each start" if self._mods_check_upstream() else "off",
             schedule=len(self.settings.restart_schedule),
             player_policy=self.settings.maintenance_player_policy,
             notify=self.notification is not None,
@@ -1379,11 +1367,8 @@ class Daemon:
                             dedupe_key=f"backup:{info.sha256[:12]}",
                         )
             wants_game_update = REASON_GAME_UPDATE in reasons
-            wants_mods = (
-                REASON_MODS in reasons
-                or bool(self.settings.mods_check_interval)
-                or (self.settings.mods_update_check and self.settings.mods.managed)
-            )
+            # Every restart re-checks managed Workshop items against Steam.
+            wants_mods = REASON_MODS in reasons or self.settings.mods.managed
             stages = LAUNCH_STAGES + int(wants_game_update) + (2 if wants_mods else 0)
             self.progress.begin(stages)
             if wants_game_update:
@@ -1793,30 +1778,6 @@ class Daemon:
             return None
         if selection.source == "collection":
             return self._prepare_collection(selection)
-        prepared = self.prepared_mods
-        if prepared is not None:
-            self.prepared_mods = None
-            build = self.steam.installed_build()
-            reason = self._prepared_rejection(prepared, selection, build)
-            if reason is None:
-                self._enter(State.PREPARING_MODS, f"{len(selection.ids)} workshop item(s) (prepared)")
-                self.progress.stage(
-                    "Workshop",
-                    f"{len(selection.ids)} requested | reuse candidate from the check phase",
-                )
-                try:
-                    result = self.mod_manager.sync_prepared(selection, prepared)
-                except (ModsError, SteamError) as error:
-                    self._report_mod_failure(error, selection)
-                    raise ModsError(error.message, hint=error.hint) from error
-                else:
-                    self._mods_applied(result)
-                    return result.generation
-                finally:
-                    shutil.rmtree(prepared.staging, ignore_errors=True)
-            else:
-                self.log.info("mods: discarding the prepared candidate", reason=reason)
-                shutil.rmtree(prepared.staging, ignore_errors=True)
         return self._sync_selection(selection)
 
     def _sync_selection(self, selection: ModSelection) -> Generation | None:
@@ -1827,6 +1788,9 @@ class Daemon:
         work that runs. Nothing is activated until every requested item is
         verified, and a failure leaves the previous generation untouched.
         """
+        updated = self._apply_upstream_changes(selection)
+        if updated is not None:
+            return updated
         try:
             plan = self.mod_manager.stage(selection)
             self._workshop_stage(plan)
@@ -1871,19 +1835,78 @@ class Daemon:
 
     def mod_freshness_label(self) -> str:
         """How current the local bytes are *believed* to be — never a promise."""
-        return "local-only"
+        return self._mod_freshness
+
+    def _mods_check_upstream(self) -> bool:
+        """Whether a start asks Steam for Workshop updates.
+
+        ``AUTO_UPDATE`` covers the game and the mods alike. A lockfile is a pin
+        and never follows Steam; an empty list has nothing to check.
+        """
+        selection = self.settings.mods
+        return self.settings.auto_update and selection.managed and selection.source != "lock" and (
+            selection.source == "collection" or bool(selection.ids)
+        )
+
+    def _apply_upstream_changes(self, selection: ModSelection) -> Generation | None:
+        """At a (re)start, fetch only the Workshop items Steam says changed.
+
+        One public-metadata request compares each item's ``time_updated`` with
+        the value recorded when its bytes were verified. Only moved items are
+        downloaded; everything else is reused from the verified cache, and the
+        content hashes still decide what activates. Returns the activated
+        generation, or ``None`` when there is nothing to update (or the update
+        could not be applied), in which case the caller activates the verified
+        local bytes as usual: an unreachable Steam or a failed update download
+        never blocks a start that exact verified local bytes can satisfy.
+        """
+        if not self.settings.auto_update or selection.source == "lock" or not selection.ids:
+            return None
+        if self.mod_manager.active_generation() is None:
+            return None  # first activation: the normal sync downloads what is missing
+        from .modcache import ModCache
+
+        cache = ModCache(self.paths, self.log)
+        stamps: dict[int, int] = {}
+        stale, self._mod_freshness = self._stale_items(selection.ids, cache.load(), cache, changed_stamps=stamps)
+        if not stale:
+            if self._mod_freshness == "metadata":
+                self.log.info("mods: no Workshop update on Steam", items=len(selection.ids))
+            return None
+        self.log.info("mods: Workshop update found", items=", ".join(map(str, stale)))
+        self.progress.stage("Workshop", f"{len(selection.ids)} requested | {len(stale)} updated on Steam")
+        self._enter(State.PREPARING_MODS, f"updating {len(stale)} workshop item(s)")
+        plan = self.mod_manager.stage(selection)
+        try:
+            targets = tuple(dict.fromkeys((*plan.needs_download, *stale)))
+            self.mod_manager.download_only(targets, plan.staging)
+            prepared = self.mod_manager.prepare(
+                selection, plan.staging, build=self.steam.installed_build(),
+                reuse=plan, targets=targets, freshness_stamps=stamps,
+            )
+            result = self.mod_manager.sync_prepared(selection, prepared)
+        except (ConanError, OSError) as error:
+            self._mod_freshness = "unknown"
+            self.log.warn(
+                "mods: the Workshop update could not be applied; starting the verified installed version",
+                reason=getattr(error, "message", str(error)),
+                hint="the next start tries again",
+            )
+            return None
+        finally:
+            shutil.rmtree(plan.staging, ignore_errors=True)
+        self._mods_applied(result)
+        self._notify(
+            "mod-update-applied",
+            "mods",
+            "Workshop update applied",
+            f"{len(stale)} Workshop item(s) were updated during this start.",
+            fields=self._common_fields(),
+            dedupe_key=f"mods-updated:{result.generation.generation_id if result.generation else 'none'}",
+        )
+        return result.generation
 
 
-    def _prepared_rejection(self, prepared: PreparedMods, selection: ModSelection, build: str | None) -> str | None:
-        """Why a retained candidate cannot be used, or ``None`` when it can."""
-        if not prepared.matches(selection, build):
-            return "the selection or game build changed"
-        if not prepared.staging.is_dir():
-            return "the staging directory is gone"
-        age = time.time() - prepared.created_at
-        if prepared.created_at <= 0 or age > PREPARED_MODS_MAX_AGE:
-            return f"the candidate is {int(age)}s old"
-        return None
 
     def resolve_collection_selection(self) -> tuple[ModSelection, ResolvedCollection]:
         """Resolve ``MOD_COLLECTION_ID`` into an ordered managed selection.
@@ -1902,13 +1925,7 @@ class Daemon:
             CollectionCache(self.paths.collection_cache).store(resolved)
         except OSError as error:  # pragma: no cover - cache is best effort
             self.log.warn("cannot cache the Workshop resolution", reason=str(error))
-        policy = ResolutionPolicy(
-            allow_empty=self.settings.mod_allow_empty,
-            skip_unavailable=self.settings.mod_skip_unavailable,
-        )
-        ids = policy.apply(resolved)
-        for warning in policy.warnings:
-            self.log.warn(warning)
+        ids = strict_collection_ids(resolved)
         return (
             ModSelection(
                 managed=True,
@@ -2098,7 +2115,7 @@ class Daemon:
         return env
 
     def _game_command(self) -> list[str]:
-        wine = os.environ.get("CONAND_WINE_BIN") or "wine64"
+        wine = os.environ.get("CONAND_WINE_BIN") or "wine"
         argv = [
             wine,
             str(self.paths.exe),
@@ -2321,7 +2338,6 @@ class Daemon:
                 self.next_health = now + self.health_interval
 
             self._maybe_start_update_check(now)
-            self._maybe_start_mod_check(now)
             self._maybe_start_backup(now)
 
             self._maintenance_tick()
@@ -2721,19 +2737,7 @@ class Daemon:
         """Schedule the Steam build check. The check itself runs on the worker."""
         self._maybe_start_update_check(self.timing.now_delay(), force=True)
 
-    def _timer_mod_check(self) -> None:
-        """Schedule the Workshop poll. The poll itself runs on the worker."""
-        self._maybe_start_mod_check(self.timing.now_delay(), force=True)
 
-    def _mods_changed(self) -> bool:
-        """Synchronous content check, for callers that cannot use the worker."""
-        try:
-            result = self._mods_check_job()
-        except (SteamError, ModsError):
-            return False
-        if result.prepared is not None:
-            shutil.rmtree(result.prepared.staging, ignore_errors=True)
-        return result.changed
 
     def _timer_backup(self) -> None:
         """Schedule a backup. The snapshot and compression run on the worker."""
@@ -2751,91 +2755,6 @@ class Daemon:
         with self._steam_lock:
             return self.steam.app_info()
 
-    def _mods_check_job(self) -> ModCheckResult:
-        """Worker job: detect a *change*, without downloading the whole pack.
-
-        The order matters and is the whole point of this job:
-
-        1. Resolve the selection against verified local bytes. If the local set
-           is intact and Steam says no item was updated since we last looked,
-           there is no change and nothing is transferred.
-        2. Ask Steam's public metadata for the items' ``time_updated``. That is
-           a change *hint*, never proof: it decides whether to download, and the
-           content hashes still decide what gets activated.
-        3. Download only the items whose hint changed, seed the rest from the
-           same verified generations, and prepare one candidate from the result.
-
-        When metadata is unavailable the answer is "freshness unknown" and the
-        last verified bytes are preserved. Downloading forty mods because a
-        metadata endpoint is down would be the incident again.
-        """
-        selection = self.settings.mods
-        if not selection.managed:
-            return ModCheckResult("manual", False)
-        if selection.source == "collection" and selection.collection_id is not None:
-            resolved = self.workshop.resolve_collection(selection.collection_id)
-            cached = CollectionCache(self.paths.collection_cache).load(selection.collection_id)
-            changed = cached is None or cached.signature() != resolved.signature()
-            return ModCheckResult(
-                "collection", changed, signature=resolved.signature(), freshness="collection"
-            )
-        if not selection.ids:
-            return ModCheckResult("manual", False)
-        active = self.mod_manager.active_generation()
-        if active is None:
-            return ModCheckResult("manual", False)
-
-        from .modcache import ModCache
-
-        cache = ModCache(self.paths, self.log)
-        index = cache.load()
-        plan = self.mod_manager.stage(selection)
-        try:
-            if plan.rejected:
-                self.log.warn(
-                    "mods: a local copy no longer verifies; it will be re-fetched",
-                    items=", ".join(map(str, plan.rejected)),
-                )
-            stamps: dict[int, int] = {}
-            stale, freshness = self._stale_items(selection.ids, index, cache, changed_stamps=stamps)
-            if not stale and not plan.needs_download:
-                self.log.info(
-                    "mods: no upstream change detected",
-                    items=len(selection.ids),
-                    freshness=freshness,
-                )
-                return ModCheckResult("manual", False, freshness=freshness, checked=len(selection.ids))
-            targets = tuple(dict.fromkeys((*plan.needs_download, *stale)))
-            self.log.info(
-                "mods: change detected",
-                items=len(targets),
-                freshness=freshness,
-                reason="local copy missing or upstream metadata moved",
-            )
-            self.mod_manager.download_only(targets, plan.staging)
-            prepared = self.mod_manager.prepare(
-                selection, plan.staging, build=self.steam.installed_build(),
-                reuse=plan, targets=targets, freshness_stamps=stamps,
-            )
-        except (ConanError, OSError):
-            shutil.rmtree(plan.staging, ignore_errors=True)
-            raise
-        if prepared.fingerprint == active.generation_id and not plan.needs_download:
-            cache.record_freshness(stamps, checked_at=self.timing.wall())
-            shutil.rmtree(plan.staging, ignore_errors=True)
-            self.log.info(
-                "mods: refreshed bytes match the active generation",
-                generation=active.generation_id,
-                freshness=freshness,
-            )
-            return ModCheckResult("manual", False, freshness=freshness, checked=len(selection.ids))
-        return ModCheckResult(
-            "manual",
-            True,
-            prepared=prepared,
-            freshness=freshness,
-            checked=len(selection.ids),
-        )
 
     def _stale_items(
         self, ids: tuple[int, ...], index: Any, cache: Any,
@@ -2882,25 +2801,7 @@ class Daemon:
         self.next_update_check = now + self.settings.update_interval
         return True
 
-    def _maybe_start_mod_check(self, now: float, *, force: bool = False) -> bool:
-        selection = self.settings.mods
-        if not selection.managed:
-            return False
-        interval = self.settings.mods_check_interval
-        if not interval:
-            # Preserve the pre-worker contract: MOD_UPDATE_CHECK polls a manual
-            # list on the update cadence; collections need an explicit interval.
-            if not (self.settings.mods_update_check and selection.source == "manual"):
-                return False
-            interval = self.settings.update_interval
-        if self.prepared_mods is not None:
-            return False
-        if not force and now < self.next_mod_check:
-            return False
-        if not self.worker.submit(MODS_CHECK, self._mods_check_job):
-            return False
-        self.next_mod_check = now + interval
-        return True
+
 
     def _maybe_start_backup(self, now: float, *, force: bool = False) -> bool:
         if not self.settings.backup_enabled:
@@ -2919,8 +2820,6 @@ class Daemon:
         for result in self.worker.poll():
             if result.kind == STEAM_CHECK:
                 self._apply_steam_check(result)
-            elif result.kind == MODS_CHECK:
-                self._apply_mod_check(result)
             elif result.kind == BACKUP:
                 self._apply_backup(result)
 
@@ -2964,69 +2863,6 @@ class Daemon:
             return
         self._resume_if_stopped("the update check")
 
-    def _apply_mod_check(self, result: JobResult) -> None:
-        if not result.ok:
-            self.log.warn("mod check failed", reason=result.error or "unknown")
-            self._publish(health_error=result.error or "mod check failed")
-            self._notify(
-                "mod-update-failed",
-                "mods",
-                "Workshop check failed",
-                result.error or "unknown",
-                severity="warning",
-                fields=self._common_fields(),
-                dedupe_key="mod-check-failed",
-            )
-            return
-        check: ModCheckResult = result.value
-        if not check.changed:
-            if check.source == "collection":
-                self.log.info(
-                    "mods: collection metadata unchanged",
-                    collection=self.settings.mods.collection_id,
-                )
-            return
-        if check.source == "collection":
-            digest = hashlib.sha1(repr(check.signature).encode()).hexdigest()[:10]
-            self.log.info(
-                "mods: collection metadata changed",
-                collection=self.settings.mods.collection_id,
-            )
-            self._notify(
-                "mod-update-detected",
-                "mods",
-                "Workshop collection changed",
-                f"Collection {self.settings.mods.collection_id} changed on Steam; planning a mod update.",
-                fields=self._common_fields(Collection=str(self.settings.mods.collection_id)),
-                dedupe_key=f"collection-changed:{self.settings.mods.collection_id}:{digest}",
-            )
-            self._request_maintenance(
-                [REASON_MODS],
-                due_at=self.timing.wall(),
-                policy=POLICY_IMMEDIATE,
-            )
-            return
-        if check.prepared is not None:
-            self._discard_prepared()
-            self.prepared_mods = check.prepared
-            self.log.info(
-                "mods: prepared candidate retained for activation",
-                paks=len(check.prepared.items),
-                fingerprint=check.prepared.fingerprint,
-            )
-        self._notify(
-            "mod-update-detected",
-            "mods",
-            "Workshop content changed",
-            "The staged Workshop content no longer matches the active generation.",
-            fields=self._common_fields(),
-            dedupe_key="mods-content-changed",
-        )
-        self._request_maintenance(
-            [REASON_MODS],
-            due_at=self.timing.wall(),
-            policy=POLICY_IMMEDIATE,
-        )
 
     def _apply_backup(self, result: JobResult) -> None:
         if not result.ok:
@@ -3053,23 +2889,7 @@ class Daemon:
             dedupe_key=f"backup:{info.sha256[:12]}",
         )
 
-    def _discard_prepared(self) -> None:
-        prepared = self.prepared_mods
-        self.prepared_mods = None
-        if prepared is not None:
-            shutil.rmtree(prepared.staging, ignore_errors=True)
 
-    def _release_job_result(self, result: JobResult) -> None:
-        """Release resources a finished-but-unconsumed job result still holds.
-
-        A mod check that prepared a candidate leaves a staging copy behind. If
-        the result is evicted from the worker channel, or nobody applies it
-        before shutdown, the copy must still be removed: rejected results never
-        leak staging resources.
-        """
-        prepared = getattr(result.value, "prepared", None)
-        if prepared is not None:
-            shutil.rmtree(prepared.staging, ignore_errors=True)
 
     def _record_loop_lag(self, started_mono: float) -> None:
         """Publish how long one supervision iteration took, excluding sleep."""
@@ -3101,7 +2921,6 @@ class Daemon:
                     for result in self.worker.poll():
                         if not result.ok:
                             self.log.warn("shutdown backup failed", reason=result.error)
-                        self._release_job_result(result)
             else:
                 self.log.warn("shutdown backup skipped because the worker was busy or time was exhausted")
         self._enter(State.STOPPED, "clean save confirmed" if clean else "save not confirmed")
@@ -3125,11 +2944,8 @@ class Daemon:
         # Stop accepting background work first; a running job is bounded by its
         # own timeout (SteamCMD, backup) and is never killed from here.
         self.worker.stop(timeout=min(1.0, self._remaining_stop(1)))
-        # Whatever finished but was never applied is drained here so no result
-        # can keep staging resources alive after shutdown.
-        for result in self.worker.poll():
-            self._release_job_result(result)
-        self._discard_prepared()
+        # Whatever finished but was never applied is drained and dropped.
+        self.worker.poll()
         if self.child is not None and self.child.alive():
             self.child.signal_group(signal.SIGKILL)
         if self.xvfb is not None and self.xvfb.poll() is None:
