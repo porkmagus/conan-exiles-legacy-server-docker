@@ -1,60 +1,43 @@
-#!/bin/bash
-# Dry run of the release promotion mechanics against a throwaway local registry.
-#
-# It exercises exactly the shell logic used by
-# .github/workflows/release-candidate.yml (immutability check) and
-# .github/workflows/promote.yml (digest verification, idempotent retag, conflict
-# refusal) without touching GHCR or publishing anything.
-#
-#   tools/release-dry-run.sh
-#
-# Requirements: Docker (linux/amd64 or native; the images built here are tiny),
-# buildx, network access for the registry:2 image on first run.
+#!/usr/bin/env bash
+# Exercise the release registry checks and byte-preserving copy on loopback.
 set -euo pipefail
 
-port="${PORT:-5001}"
-registry="127.0.0.1:${port}"
-image="${registry}/conanexileslegacy-dryrun"
+root="$(cd "$(dirname "$0")" && pwd)"
 work="$(mktemp -d)"
-container="conan-release-dry-run"
-
+container="conan-release-dry-run-${work##*.}"
+image=""
 cleanup() {
     docker rm -f "$container" >/dev/null 2>&1 || true
-    docker image rm -f "${image}:1.0.0-rc.1" "${image}:1.0.0-rc.2" "${image}:1.0.0" >/dev/null 2>&1 || true
+    if [[ -n "$image" ]]; then
+        docker image rm "${image}:1.0.0-rc.1" "${image}:1.0.0-rc.2" >/dev/null 2>&1 || true
+    fi
     rm -rf "$work"
 }
 trap cleanup EXIT
 
-pass=0
-fail=0
-trap 'printf "FAILED at line %s (exit %s)\n" "$LINENO" "$?" >&2' ERR
-ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
-bad() { printf 'FAIL %s\n' "$1"; fail=$((fail + 1)); }
+# Use a random loopback port. Never replace an existing test or registry.
+docker run -d --rm --name "$container" -p '127.0.0.1::5000' registry:2 >/dev/null
+registry="$(docker port "$container" 5000/tcp)"
+image="${registry}/conanexileslegacy-dryrun"
+for _ in $(seq 1 30); do
+    if curl -fsS "http://${registry}/v2/" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 0.5
+done
+curl -fsS "http://${registry}/v2/" >/dev/null
 
-# Digest of whatever the tag resolves to, computed from the manifest bytes.
-# `.Manifest.Digest` is empty for some media types (an OCI index, for example),
-# which is exactly the failure this dry run exists to catch.
-if command -v sha256sum >/dev/null 2>&1; then
-    sha256() { sha256sum | cut -d' ' -f1; }
-else
-    sha256() { shasum -a 256 | cut -d' ' -f1; }
-fi
+# Use the same skopeo command and arguments as publication. The test wrapper
+# puts the isolated client on Linux loopback and disables registry TLS locally.
+cat > "$work/skopeo" <<'EOF'
+#!/usr/bin/env bash
+exec docker run --rm --network host quay.io/skopeo/stable:latest "$@"
+EOF
+chmod +x "$work/skopeo"
+export PATH="$work:$PATH"
+export REGISTRY_TLS_VERIFY=false
 
-digest_of() {
-    local sum
-    sum="$(docker buildx imagetools inspect --raw "$1" | sha256)"
-    printf 'sha256:%s' "$sum"
-}
-
-# Retag without rebuilding and without re-serialising the manifest.
-# `imagetools create` wraps a single-manifest image in a fresh index, which
-# changes the top-level digest; skopeo copies the manifest bytes verbatim.
-skopeo_copy() {
-    docker run --rm --network host quay.io/skopeo/stable:latest \
-        copy --all --src-tls-verify=false --dest-tls-verify=false "$1" "$2" >/dev/null
-}
-
-# A tiny image whose content we control, so two versions have two digests.
+guard() { "$root/release-registry.sh" "$@"; }
 build_image() {
     local tag="$1" content="$2"
     printf 'FROM scratch\nCOPY payload /payload\n' >"$work/Dockerfile"
@@ -62,71 +45,45 @@ build_image() {
     docker build -q -t "$tag" -f "$work/Dockerfile" "$work" >/dev/null
     docker push -q "$tag" >/dev/null
 }
-
-echo "starting local registry on ${registry}"
-docker rm -f "$container" >/dev/null 2>&1 || true
-docker run -d --rm --name "$container" -p "${port}:5000" registry:2 >/dev/null
-for _ in $(seq 1 30); do
-    if docker buildx imagetools inspect "${registry}/library/nonexistent:probe" >/dev/null 2>&1 \
-        || curl -fsS "http://${registry}/v2/" >/dev/null 2>&1; then
-        break
+digest_of() {
+    local sum
+    sum="$(skopeo inspect --raw --tls-verify=false "docker://$1" | sha256sum)"
+    printf 'sha256:%s\n' "${sum%% *}"
+}
+expect_refusal() {
+    if guard "$@"; then
+        printf 'Guard incorrectly accepted %s\n' "$*" >&2
+        exit 1
     fi
-    sleep 0.5
-done
+}
 
-build_image "${image}:1.0.0-rc.1" "release candidate one"
-rc_digest="$(digest_of "${image}:1.0.0-rc.1")"
-[[ "$rc_digest" == sha256:* ]] && ok "candidate digest resolves (${rc_digest:0:19}…)" || bad "candidate digest did not resolve"
+rc="${image}:1.0.0-rc.1"
+other="${image}:1.0.0-rc.2"
+stable="${image}:1.0.0"
+latest="${image}:latest"
 
-# --- immutability: existing tag must be detected, with its digest -------------
-out="$(docker buildx imagetools inspect "${image}:1.0.0-rc.1" 2>&1)" \
-    && ok "existing tag is detected before pushing" || bad "existing tag was not detected"
-if grep -q "Digest:" <<<"$out"; then ok "existing digest is printable"; else bad "could not read existing digest"; fi
-
-# --- immutability: missing tag must be distinguishable from an error ----------
-if out="$(docker buildx imagetools inspect "${image}:9.9.9" 2>&1)"; then
-    bad "a missing tag unexpectedly resolved"
-else
-    if grep -qiE 'manifest unknown|not found|name unknown' <<<"$out"; then
-        ok "missing tag reports 'manifest unknown' (safe to proceed)"
-    else
-        bad "missing tag failed for an unrecognised reason: ${out:0:120}"
-    fi
-fi
-
-# --- promotion: retag by digest keeps the digest -------------------------------
-skopeo_copy "docker://${image}@${rc_digest}" "docker://${image}:1.0.0"
-stable_digest="$(digest_of "${image}:1.0.0")"
-if [[ "$stable_digest" == "$rc_digest" ]]; then
-    ok "promotion preserves the tested digest"
-else
-    bad "promotion changed the digest (${rc_digest} -> ${stable_digest})"
-fi
-
-# --- promotion: same-digest retry is idempotent --------------------------------
-if [[ "$(digest_of "${image}:1.0.0")" == "$rc_digest" ]]; then
-    ok "re-running the promotion is a no-op"
-else
-    bad "idempotent retry changed the tag"
-fi
-
-# --- promotion: a different image already at the target must be refused --------
-build_image "${image}:1.0.0-rc.2" "a different build"
-other_digest="$(digest_of "${image}:1.0.0-rc.2")"
-skopeo_copy "docker://${image}@${other_digest}" "docker://${image}:1.0.0"
-if [[ "$(digest_of "${image}:1.0.0")" != "$rc_digest" ]]; then
-    ok "the conflict case is detectable (target now holds another digest)"
-else
-    bad "could not construct the conflict case"
-fi
-
-# --- latest points at the promoted digest, nowhere else -----------------------
-skopeo_copy "docker://${image}@${rc_digest}" "docker://${image}:latest"
-if [[ "$(digest_of "${image}:latest")" == "$rc_digest" ]]; then
-    ok "latest can be pointed at the verified digest"
-else
-    bad "latest did not follow the digest"
-fi
-
-printf '\n%d passed, %d failed\n' "$pass" "$fail"
-[ "$fail" -eq 0 ]
+[[ "$(guard vacant "$rc")" == vacant ]]
+echo 'ok candidate tag explicitly absent'
+build_image "$rc" 'release candidate one'
+digest="$(digest_of "$rc")"
+guard verify "$rc" "$digest"
+echo 'ok exact candidate digest'
+expect_refusal vacant "$rc"
+echo 'ok existing candidate tag is immutable'
+build_image "$other" 'a different build'
+other_digest="$(digest_of "$other")"
+expect_refusal verify "$rc" "$other_digest"
+echo 'ok candidate with wrong digest refused'
+[[ "$(guard stable "$stable" "$digest")" == vacant ]]
+guard copy "$stable" "${image}@${digest}"
+[[ "$(guard stable "$stable" "$digest")" == unchanged ]]
+echo 'ok stable copy keeps the exact digest and retry is idempotent'
+expect_refusal stable "$stable" "$other_digest"
+guard verify "$stable" "$digest"
+echo 'ok conflicting stable digest refused and old target retained'
+guard copy "$latest" "${image}@${digest}"
+guard verify "$latest" "$digest"
+echo 'ok latest points to the same digest'
+docker stop "$container" >/dev/null
+expect_refusal vacant "$other"
+echo 'ok registry outage was not treated as tag absence'

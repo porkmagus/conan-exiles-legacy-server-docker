@@ -1,0 +1,117 @@
+name: Accept release artifact
+
+on:
+  workflow_dispatch:
+    inputs:
+      candidate_run_id:
+        description: "Successful Release candidate run ID"
+        required: true
+        type: string
+      expected_digest:
+        description: "Candidate digest used for the short functional checks (sha256:…)"
+        required: true
+        type: string
+      functional_evidence:
+        description: "Sanitized HTTPS evidence link recording these checks and the digest"
+        required: true
+        type: string
+      legacy_install:
+        description: "Verified fresh Legacy install, A2S identity and restart"
+        type: boolean
+        required: true
+      workshop:
+        description: "Verified ordered Workshop churn, reuse and missing-selection handling"
+        type: boolean
+        required: true
+      world_recovery:
+        description: "Verified existing-state migration and backup/restore with known rows"
+        type: boolean
+        required: true
+      gameplay:
+        description: "Verified Legacy client character creation, save and rejoin on tested sets"
+        type: boolean
+        required: true
+      confirm:
+        description: 'Type "accept" to attest to the checks for this digest'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/porkmagus/conanexileslegacy
+
+jobs:
+  accept:
+    name: Test the exact artifact and record reviewed acceptance
+    if: github.repository == 'porkmagus/conanexileslegacy' && github.ref == 'refs/heads/main' && inputs.confirm == 'accept'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+      packages: read
+    env:
+      CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+      DIGEST: ${{ inputs.expected_digest }}
+      FUNCTIONAL_EVIDENCE: ${{ inputs.functional_evidence }}
+      LEGACY_INSTALL: ${{ inputs.legacy_install }}
+      WORKSHOP: ${{ inputs.workshop }}
+      WORLD_RECOVERY: ${{ inputs.world_recovery }}
+      GAMEPLAY: ${{ inputs.gameplay }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate candidate provenance and short functional attestation
+        id: candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_policy.py verify-candidate
+      - name: Check out the tested revision's integration fixtures
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ steps.candidate.outputs.revision }}
+          path: candidate-source
+          persist-credentials: false
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Pull AMD64 by digest, verify OCI identity, and run container smoke
+        env:
+          REVISION: ${{ steps.candidate.outputs.revision }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+        run: |
+          set -euo pipefail
+          reference="${IMAGE}@${DIGEST}"
+          docker pull --platform linux/amd64 "$reference"
+          [[ "$(docker image inspect --format '{{.Architecture}}' "$reference")" == amd64 ]]
+          [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$reference")" == "$REVISION" ]]
+          [[ "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$reference")" == "$VERSION" ]]
+          docker buildx imagetools inspect "$reference" \
+            --format '{"provenance":{{json .Provenance.SLSA}},"sbom":{{json .SBOM.SPDX}}}' | \
+            python3 tools/release_policy.py verify-build-metadata
+          python3 tools/check_image_cli.py "$reference"
+          docker run --rm --platform linux/amd64 --entrypoint bash \
+            -v "$PWD/candidate-source/tests:/tests:ro" "$reference" /tests/integration/run.sh
+          docker run --rm --platform linux/amd64 --entrypoint bash \
+            -v "$PWD/candidate-source/tools:/tools:ro" "$reference" /tools/wine_prefix_smoke.sh
+      - name: Write acceptance evidence after exact-artifact checks succeed
+        env:
+          CANDIDATE_ATTEMPT: ${{ steps.candidate.outputs.candidate_attempt }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 tools/release_policy.py record-acceptance
+          printf 'Accepted `%s@%s` in run `%s`.\n' "$IMAGE" "$DIGEST" "$GITHUB_RUN_ID" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload acceptance evidence
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: acceptance-${{ github.run_attempt }}
+          path: release/acceptance.json
+          if-no-files-found: error
+          retention-days: 90
