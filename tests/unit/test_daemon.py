@@ -263,7 +263,7 @@ def test_mods_failure_keeps_the_previous_modlist_and_still_runs(prepared, make_s
     prepared.mods_dir.mkdir(parents=True, exist_ok=True)
     prepared.modlist.write_text("Z:/previous.pak\n", encoding="utf-8")
 
-    def failing(ids, install_dir):
+    def failing(ids, install_dir, **_kwargs):
         raise SteamError("workshop unavailable")
 
     fake_steam.workshop_download = failing  # type: ignore[method-assign]

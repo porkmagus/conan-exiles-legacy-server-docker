@@ -137,6 +137,10 @@ class StartupProgress:
     items_done: int = 0
     item_order: list[int] = field(default_factory=list)
     requested: int | None = None
+    local_verified: int | None = None
+    transfer_needed: int | None = None
+    freshness: str | None = None
+    active_generation: str | None = None
     resolved: int = 0
     cached: int = 0
     downloaded: int = 0
@@ -230,6 +234,46 @@ class StartupProgress:
         if cached is not None:
             self.cached = cached
 
+    def workshop_resolution(
+        self,
+        *,
+        requested: int,
+        local_verified: int,
+        transfer_needed: int,
+        order: list[int] | None = None,
+        rejected: dict[int, str] | None = None,
+        freshness: str | None = None,
+        source: str = "",
+    ) -> None:
+        """The Workshop stage line: what is proven locally and what is not.
+
+        ``transfer_needed`` is rendered as ``?`` when the caller could not
+        establish it, because "unknown" and "zero" lead an operator to very
+        different decisions and must never look the same.
+        """
+        self.expect_items(requested, requested=requested, order=order, cached=local_verified)
+        self.requested = requested
+        self.local_verified = local_verified
+        self.transfer_needed = transfer_needed
+        self.freshness = freshness
+        parts = [f"{requested} requested", f"{local_verified} locally verified"]
+        if transfer_needed is None:
+            parts.append("transfer need unknown")
+        elif transfer_needed:
+            parts.append(f"{transfer_needed} needs download")
+        else:
+            parts.append("0 needs download")
+        if rejected:
+            parts.append(f"{len(rejected)} local copy rejected")
+        if source:
+            parts.append(f"source {source}")
+        self.stage("Workshop", " | ".join(parts))
+
+    def workshop_item_resolution(self, *, mod_id: int, action: str, detail: str = "") -> None:
+        """One per-item decision line, bounded and only for what actually ran."""
+        suffix = f" | {sanitize(detail)}" if detail else ""
+        self._emit(f"[WORKSHOP] Mod {mod_id} | {sanitize(action)}{suffix}")
+
     def item(self, index: int, total: int, label: str, detail: str = "") -> None:
         """One per-item line: ``[WORKSHOP 12/49] <label> | downloading``."""
         self.items_total = total if total else self.items_total
@@ -240,28 +284,35 @@ class StartupProgress:
     def workshop_summary(
         self,
         *,
-        resolved: int,
+        verified: int,
         total: int,
-        cached: int,
+        newly_fetched: int,
+        reused: int,
         failed: int,
+        generation: str | None = None,
         detail: str = "",
     ) -> None:
         """Final grouped line for the Workshop stage.
 
-        ``cached`` counts items whose content SteamCMD already held before this
-        run; ``transferred`` is the remainder. Neither is a verification claim —
-        the generation hash is the verification and it is reported separately.
+        Every field is a count this run actually produced: ``verified`` items
+        were hashed after staging, ``newly_fetched`` of them came from the
+        network, ``reused`` were copied from verified local generations. There
+        is no percentage and no ETA — neither is known here.
         """
-        parts = [f"{resolved}/{total} resolved"]
-        if cached:
-            parts.append(f"{cached} already local (no transfer)")
-        pending = max(0, total - cached)
-        if pending:
-            parts.append(f"{pending} transferred")
+        parts = [f"{verified}/{total} verified"]
+        if newly_fetched:
+            parts.append(f"{newly_fetched} newly fetched")
+        if reused:
+            parts.append(f"{reused} reused locally")
         parts.append(f"{failed} failed")
+        if generation:
+            parts.append(f"generation {generation} activated")
         if detail:
             parts.append(detail)
-        self.resolved = resolved
+        self.resolved = verified
+        self.downloaded = newly_fetched
+        self.failed = failed
+        self.active_generation = generation
         self.note("WORKSHOP", " | ".join(parts))
 
     def activity(self, text: str) -> None:
@@ -400,6 +451,10 @@ class StartupProgress:
             "elapsed": round(self.elapsed, 1),
             "phase_elapsed": round(self.stage_elapsed, 1) if self.stage_name else None,
             "requested": self.requested,
+            "local_verified": self.local_verified,
+            "transfer_needed": self.transfer_needed,
+            "freshness": self.freshness,
+            "active_generation": self.active_generation,
             "resolved": self.resolved or None,
             "cached": self.cached or None,
             "downloaded": self.downloaded or None,
