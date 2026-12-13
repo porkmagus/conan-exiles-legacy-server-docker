@@ -1,36 +1,10 @@
 """Bounded classification of the game's own log stream.
 
-The engine is extremely noisy. A Legacy server with a third-party mod routinely
-prints dozens of
-
-    LogStreaming:Error: Couldn't find file for package /Game/Mods/GCam/… requested by …
-
-lines that are *not* fatal: the mod ships a cook that does not match the server
-build, or omits a server-only asset. Treating those as errors, or hiding them,
-both make an incident harder to read. This module keeps the originals untouched
-(the pump still writes every line) and adds a bounded, grouped summary.
-
-What it distinguishes, because the incident that produced this module showed the
-difference matters:
-
-* **Noisy warnings** — missing asset references. They are grouped by the mod
-  namespace that owns or depends on the missing path, they are counted exactly,
-  and they are never presented as the cause of a crash.
-* **Fatal events** — the ``Fatal error: [File:…AsyncLoading.cpp] [Line: 3485]``
-  block. The *meaningful* part of that block is the message on the next line
-  (``Could not find SuperStruct UseSRGB to create UseSRGB``), not the source
-  position that a naive "last error line" summary keeps. The signature records
-  the message, the source position and the thread that crashed, and repeats are
-  counted per signature.
-* **Attribution** — a missing path may be base-game (``/Engine/…``) while the
-  asset that asked for it is a mod. ``/Game/Mods/<ns>/`` names the owner,
-  ``/Game/ModsShared/<ns>/`` names a shared namespace and is labelled as such,
-  and neither is ever converted into a Workshop id: the log does not contain
-  one, so the mapping stays ``unknown``.
-
-Everything here is bounded: one dict entry per namespace (capped), one entry per
-distinct fatal signature (capped), a few sample strings each, one summary line
-per report interval, and no unbounded per-line allocations on the hot path.
+Missing packages are counted by the namespace of the missing asset or its
+requester. The engine can emit these warnings during a successful start.
+Structured evidence records the missing package and its observed dependents.
+A fatal block records the crash message, source, dependency chain and explicit
+thread evidence separately. Namespace paths cannot establish Workshop IDs.
 """
 
 from __future__ import annotations
@@ -39,101 +13,90 @@ import io
 import re
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import Any
 
 from .log import Logger
 
-MISSING_PACKAGE_MARKERS = (
-    "Couldn't find file for package",
-    "Could not find file for package",
-    "Failed to find file for package",
+_LOG_PREFIX_RE = re.compile(
+    r"^(?:\[\d{4}\.\d{2}\.\d{2}-[^\]]+\]\s*)?(?:\[\s*\d+\]\s*)?"
+    r"(?:(?P<category>Log[A-Za-z0-9_]+):\s*)?"
+    r"(?:(?P<level>Error|Warning|Display|Verbose|VeryVerbose):\s*)?"
 )
-FATAL_MARKERS = (
-    "Fatal error",
-    "fatal error",
-    "Critical error",
-    "=== Critical error ===",
-    "Assertion failed",
-    "Unhandled Exception",
-    "SIGSEGV",
+_MISSING_PACKAGE_RE = re.compile(r"^(?:Couldn't|Could not|Failed to) find file for package\b\s*")
+_MOD_PATH_RE = re.compile(r"/Game/(ModsShared|Mods)/([A-Za-z0-9_.-]{1,64})/")
+_DEPENDENCY_RE = re.compile(r"^(Missing dependency|Dependent package|Dependent linker)\b[:\s]*", re.IGNORECASE)
+_DUMP_RE = re.compile(r"^\*+DumpDependencies\b", re.IGNORECASE)
+_DUMP_ENTRY_RE = re.compile(r"^(?:(?:Export\s+\d+|Dep\s+\S+\s+(?:Import|Export)\s+\d+)\b|Missing Dependency,)", re.IGNORECASE)
+_DEPENDENT_LIST_RE = re.compile(r"^Found (\d{1,7}) dependent packages?\b", re.IGNORECASE)
+_DEPENDENCY_CATEGORIES = frozenset(("LogStreaming", "LogLinker", "LogAsyncLoading", None))
+_REQUESTED_BY_RE = re.compile(r"\srequested by\b:?\s*", re.IGNORECASE)
+_DEPENDENT_FIELD_RE = re.compile(r"^(?:Dependent packages?|Dependent linkers?|requested by)\b[:\s]*", re.IGNORECASE)
+_PACKAGE_REFERENCE_RE = re.compile(
+    r"(?:(?:[A-Za-z_][A-Za-z0-9_]*)?['\"])?"
+    r"(?:(?P<path>/[\w.+-]+(?:/[\w.+-]+)+(?::[\w.+-]+)?)|<unknown>|\b(?:unknown|none)\b)"
+    r"['\"]?",
+    re.IGNORECASE,
 )
-# Lines that continue the multi-line block a fatal or missing-package line began.
-CONTINUATION_MARKERS = (
-    "Dependent package",
-    "Dependent linker",
-    "Missing Dependency",
-    "Missing dependency",
-    "requested by",
-    "Could not find SuperStruct",
-    "Could not find Object",
-    "Could not find Class",
-    "[Callstack]",
-)
-# Only these lines form the dependency chain an operator can act on; a callstack
-# frame is noise next to them.
-_CHAIN_MARKERS = (
-    "Missing Dependency",
-    "Missing dependency",
-    "Dependent package",
-    "Dependent linker",
-)
-# ``/Game/Mods/<namespace>/…`` is how a mod's cooked assets appear in the log,
-# ``/Game/ModsShared/<namespace>/…`` how a shared namespace (several mods, or a
-# mod plus the base game) appears. The two are never treated as the same thing.
-_OWNER_PATH_RE = re.compile(r"/Game/Mods/([A-Za-z0-9_.-]{1,64})/")
-_SHARED_PATH_RE = re.compile(r"/Game/ModsShared/([A-Za-z0-9_.-]{1,64})/")
-_ANY_MOD_PATH_RE = re.compile(r"/Game/(ModsShared|Mods)/([A-Za-z0-9_.-]{1,64})/")
-_ENGINE_PATH_RE = re.compile(r"/Engine/|/Script/|/Game/[A-Za-z0-9_.-]{1,64}/")
-# ``Fatal error: [File:…/AsyncLoading.cpp] [Line: 3485]`` - the position that
-# must never be the whole story.
+_PACKAGE_SEPARATOR_RE = re.compile(r"\s*(?:[,;]\s*(?:and\b)?|\band\b)\s*", re.IGNORECASE)
+_CRITICAL_RE = re.compile(r"^(?:===\s*)?Critical error\b", re.IGNORECASE)
+_FATAL_HEADER_RE = re.compile(r"^(?:Fatal error|LowLevelFatalError)\b:?\s*|^Fatal:\s*", re.IGNORECASE)
+_FATAL_DETAIL_RE = re.compile(r"^(?:Assertion failed|Unhandled Exception|SIGSEGV)\b", re.IGNORECASE)
 _SOURCE_RE = re.compile(
-    r"\[File:(?:.*[/\\])?(?P<file>[A-Za-z0-9_.+-]+\.(?:cpp|h|inl))\]\s*\[Line:\s*(?P<line>\d{1,7})\]"
+    r"\[File:\s*(?:[^\]\r\n]*[/\\])?(?P<file>[A-Za-z0-9_.+-]{1,128}\.(?:cpp|h|inl)|Unknown)\]"
+    r"\s*\[Line:\s*(?P<line>\d{1,7})\]"
 )
-# UE4 names its threads ``FAsyncLoadingThread``; ``LogWindows: Error`` is a
-# category, not a thread, and must never be reported as one.
-_THREAD_RE = re.compile(
-    r"\b(?P<bare>F[A-Z][A-Za-z0-9_]{1,48}Thread)\b|Thread:\s*(?P<thread>[A-Za-z0-9_]{1,64})"
+_THREAD_NAME = r"[A-Za-z_][A-Za-z0-9_-]{0,63}(?:[ \t]+[0-9]{1,8})?"
+_CRASH_THREAD_RE = re.compile(
+    rf"^Crash in runnable thread\s+(?P<after>{_THREAD_NAME})[.!]?\s*$"
+    rf"|^(?:Runnable thread\s+(?P<before>{_THREAD_NAME})|(?P<bare>[A-Za-z_][A-Za-z0-9_]{{0,57}}Thread))\s+crashed\b",
+    re.IGNORECASE,
 )
-_SUPERSTRUCT_RE = re.compile(r"Could not find SuperStruct\s+(?P<missing>[\w./-]{1,120})\s+to create\s+(?P<wanted>[\w./-]{1,200})")
-_STATIC = re.compile(r"\bstatic\b", re.IGNORECASE)
+_THREAD_FIELD_RE = re.compile(rf"^Thread:\s*(?P<name>{_THREAD_NAME})[.!]?\s*$", re.IGNORECASE)
+_CRASH_CATEGORIES = frozenset(("LogWindows", "LogLinux", "LogMac", "LogOutputDevice"))
+_SUPERSTRUCT_RE = re.compile(
+    r"^Could not find SuperStruct\s+[\w./-]{1,120}\s+to create\s+[\w./-]{1,200}"
+)
 
 _MAX_GROUPS = 40
+_MAX_MISSING_EVIDENCE = 40
+_MAX_DEPENDENTS = 12
+_MAX_PACKAGE_PATH = 200
 _MAX_SIGNATURES = 20
+_MAX_THREADS = 20
 _SAMPLE_LIMIT = 3
 MAX_LINE = 400
 MAX_CHAIN = 4
-MAX_BLOCK_LINES = 12
+_MAX_FATAL_LOOKBEHIND = 24
+_MAX_DEPENDENCY_LINE = 1024
 
 
-def _sample(text: str) -> str:
-    cleaned = " ".join(text.split())
-    return cleaned[:MAX_LINE] if len(cleaned) > MAX_LINE else cleaned
+def _sample(text: str, limit: int = MAX_LINE) -> str:
+    return " ".join(text[:MAX_LINE].split())[:limit]
 
 
 def namespace_of(path: str) -> tuple[str, str] | None:
-    """``(namespace, kind)`` for a mod path, where kind is owner or shared."""
-    match = _SHARED_PATH_RE.search(path)
-    if match:
-        return match.group(1), "shared"
-    match = _OWNER_PATH_RE.search(path)
-    if match:
-        return match.group(1), "owner"
-    return None
+    """Return the first mod namespace and its kind, owner or shared."""
+    match = _MOD_PATH_RE.search(path)
+    return _namespace(match) if match else None
+
+
+def _namespace(match: re.Match[str]) -> tuple[str, str]:
+    return match[2], "shared" if match[1] == "ModsShared" else "owner"
 
 
 @dataclass
 class MissingGroup:
     namespace: str
-    kind: str = "owner"
-    attribution: str = "owner"
+    kind: str
+    attribution: str
     count: int = 0
     samples: list[str] = field(default_factory=list)
 
-    def add(self, path: str) -> None:
-        self.count += 1
-        if len(self.samples) < _SAMPLE_LIMIT and path not in self.samples:
-            self.samples.append(path[:200])
+    def add_sample(self, sample: str) -> None:
+        if len(self.samples) < _SAMPLE_LIMIT and sample not in self.samples:
+            self.samples.append(sample)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -145,19 +108,61 @@ class MissingGroup:
         }
 
 
+def _package_path(match: re.Match[str] | None) -> str | None:
+    if match:
+        start, end = match.span("path")
+        if start >= 0 and end - start <= _MAX_PACKAGE_PATH:
+            return match["path"].rstrip(".")
+    return None
+
+
+def _package_reference(path: str | None) -> dict[str, str | None]:
+    match = _MOD_PATH_RE.match(path or "")
+    namespace, kind = _namespace(match) if match else (None, "unknown")
+    return {"path": path, "namespace": namespace, "kind": "mod" if kind == "owner" else kind}
+
+
+@dataclass
+class _MissingEvidence:
+    package: str | None
+    count: int = 0
+    dependents: list[str | None] = field(default_factory=list)
+    dependents_truncated: bool = False
+
+    def observe_dependents(self, text: str, start: int) -> None:
+        while not self.dependents_truncated:
+            match = _PACKAGE_REFERENCE_RE.match(text, start)
+            path = _package_path(match)
+            if path not in self.dependents:
+                if len(self.dependents) == _MAX_DEPENDENTS:
+                    self.dependents_truncated = True
+                    return
+                self.dependents.append(path)
+            separator = _PACKAGE_SEPARATOR_RE.match(text, match.end()) if match else None
+            if not separator:
+                return
+            start = separator.end()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "missing_package": _package_reference(self.package),
+            "dependents": [_package_reference(path) for path in self.dependents],
+            "count": self.count,
+            "dependents_truncated": self.dependents_truncated,
+        }
+
+
 @dataclass
 class FatalSignature:
-    """One distinct fatal event, identified by its message, not its position."""
-
     message: str
-    source: str = ""
-    thread: str = ""
-    chain: list[str] = field(default_factory=list)
-    count: int = 0
+    source: str
+    thread: str
+    chain: list[str]
+    count: int = 1
 
     @property
     def key(self) -> tuple[str, str, str]:
-        return (self.message, self.source, self.thread)
+        return self.message, self.source, self.thread
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -169,15 +174,50 @@ class FatalSignature:
         }
 
 
-class GameLogClassifier:
-    """Cheap per-line classifier with a bounded, grouped summary.
+@dataclass
+class _FatalBlock:
+    banner: str
+    at: float
+    has_critical: bool = False
+    has_header: bool = False
+    message: str = ""
+    source: str = ""
+    thread: str = ""
+    thread_conflict: bool = False
+    chain: list[str] = field(default_factory=list)
 
-    Fatal lines are collected as a *block*, because that is what the engine
-    prints: the ``Critical error`` banner, the ``Fatal error: [File:…] [Line: …]``
-    position, then the sentence that actually names the problem, then the
-    dependency and thread information. One block is one event; the position line
-    is never mistaken for the message.
-    """
+    def signature(self) -> FatalSignature:
+        return FatalSignature(self.message or self.banner, self.source,
+                              "" if self.thread_conflict else self.thread, self.chain)
+
+    def add_message(self, text: str) -> None:
+        source = _SOURCE_RE.search(text)
+        if source:
+            if not self.source and source["file"] != "Unknown":
+                self.source = f"{source['file']}:{source['line']}"
+            text = (text[:source.start()] + text[source.end():]).strip()
+        if text and not self.message:
+            self.message = _sample(text, 300)
+
+
+def _record_signature(
+    signatures: dict[tuple[str, str, str], FatalSignature], event: FatalSignature,
+) -> None:
+    previous = signatures.get(event.key)
+    if previous:
+        chain = list(dict.fromkeys([*previous.chain, *event.chain]))[:MAX_CHAIN]
+        signatures[event.key] = replace(previous, chain=chain, count=previous.count + 1)
+    elif len(signatures) < _MAX_SIGNATURES:
+        signatures[event.key] = event
+
+
+def _record_thread(threads: dict[str, int], thread: str) -> None:
+    if thread and (thread in threads or len(threads) < _MAX_THREADS):
+        threads[thread] = threads.get(thread, 0) + 1
+
+
+class GameLogClassifier:
+    """Classify game output from the pump and expose snapshots to the daemon."""
 
     def __init__(
         self,
@@ -191,172 +231,292 @@ class GameLogClassifier:
         self.report_interval = report_interval
         self.clock = clock
         self.wall = wall
-        self.groups: dict[str, MissingGroup] = {}
-        self.other_missing = 0
-        self.fatal_count = 0
-        self.warning_signatures = 0
-        self.signatures: dict[tuple[str, str, str], FatalSignature] = {}
-        self.last_fatal: str | None = None
-        self.last_fatal_at: float | None = None
-        self.thread_crashes: dict[str, int] = {}
-        self.lines = 0
-        self._block: list[str] = []
-        self._last_missing_group: str | None = None
-        self._last_report_at = 0.0
-        self._reported_signature: tuple[int, int] | None = None
+        self._lock = Lock()
+        self.reset()
 
-    # ---- hot path -------------------------------------------------------
     def feed(self, line: str) -> None:
-        """Classify one line. Must stay allocation-light and never raise."""
-        if not line:
-            if self._block:
+        """Classify one line as delivered by the game log pump."""
+        with self._lock:
+            self._feed(line)
+
+    def _feed(self, line: str) -> None:
+        if line:
+            self.lines += 1
+        prefix = _LOG_PREFIX_RE.match(line)
+        assert prefix is not None
+        body = line[prefix.end():].strip()
+        category = prefix["category"]
+        if category in ("LogInit", "LogExit", "LogLoad") and self._block is None:
+            self._pending_chain.clear()
+        if _DUMP_RE.match(body):
+            if self._block and self._block.has_header:
                 self._finalise_block()
+            self._pending_chain.clear()
+            self._pending_chain_at = self.lines
             return
-        self.lines += 1
-        if any(marker in line for marker in MISSING_PACKAGE_MARKERS):
-            if self._block:
-                self._finalise_block()
-            self._missing(line)
+        if _DUMP_ENTRY_RE.match(body):
+            if self._block is not None:
+                self._add_dependency(self._block.chain, body)
+            elif self.lines - self._pending_chain_at <= _MAX_FATAL_LOOKBEHIND:
+                self._add_dependency(self._pending_chain, body)
             return
-        if self._block and self._accepts(line):
-            if len(self._block) < MAX_BLOCK_LINES:
-                self._block.append(_sample(line))
+        header = _FATAL_HEADER_RE.match(body)
+        detail = _FATAL_DETAIL_RE.match(body)
+        if _CRITICAL_RE.match(body):
+            block = self._block
+            if block is None or block.has_critical or block.has_header:
+                block = self._start_fatal(body)
+            block.has_critical = True
             return
+        if header:
+            block = self._block
+            if block is None or block.has_header:
+                block = self._start_fatal(body[:header.end()])
+            block.has_header = True
+            block.add_message(body[header.end():])
+            return
+        if detail:
+            block = self._block
+            if block is None or block.message:
+                block = self._start_fatal(body[:detail.end()])
+                block.has_header = True
+            block.add_message(body)
+            return
+        crash_thread = _CRASH_THREAD_RE.match(body)
+        if crash_thread:
+            block = self._block or self._start_fatal(body)
+            name = _sample(crash_thread["before"] or crash_thread["after"] or crash_thread["bare"], 64)
+            if block.thread and block.thread != name:
+                block.thread_conflict = True
+            block.thread = name
+            return
+        missing = _MISSING_PACKAGE_RE.match(body)
+        crash_output = category in _CRASH_CATEGORIES and prefix["level"] == "Error"
         if self._block:
+            if not (missing and not crash_output) and self._continue_fatal(body, category, crash_output):
+                return
             self._finalise_block()
-        if any(marker in line for marker in FATAL_MARKERS):
-            self._block = [_sample(line)]
-            return
-        if _SUPERSTRUCT_RE.search(line):
-            # A SuperStruct detail with no fatal block around it is a warning
-            # about an asset that could not be created. It is the single most
-            # useful line in an asset-mismatch report, so it is kept - as a
-            # warning, never as a crash.
+        if missing:
+            self._missing(body[missing.end():], line)
+        elif _SUPERSTRUCT_RE.match(body):
             self.warning_signatures += 1
-            self._store(_superstruct_message(line), *_block_position([line], line))
-            return
-        if any(marker in line for marker in CONTINUATION_MARKERS):
-            self._continuation(line)
+            self._clear_missing()
+        elif not self._continue_missing(body, category):
+            self._clear_missing()
+
+    def _start_fatal(self, banner: str) -> _FatalBlock:
+        self._finalise_block()
+        self._clear_missing()
+        self._block = _FatalBlock(_sample(banner.rstrip(": "), 300), self.wall())
+        if self.lines - self._pending_chain_at <= _MAX_FATAL_LOOKBEHIND:
+            self._block.chain.extend(self._pending_chain)
+        self._pending_chain.clear()
+        return self._block
 
     @staticmethod
-    def _accepts(line: str) -> bool:
-        """True when a line belongs to the fatal block currently being read."""
-        if any(marker in line for marker in FATAL_MARKERS):
+    def _add_dependency(chain: list[str], body: str) -> None:
+        sample = " ".join(body[:_MAX_DEPENDENCY_LINE].split())
+        if len(chain) < MAX_CHAIN and sample not in chain:
+            chain.append(sample)
+
+    def _continue_fatal(self, body: str, category: str | None, crash_output: bool) -> bool:
+        block = self._block
+        assert block is not None
+        if not body or body.startswith("[Callstack]") or category == "LogExit":
             return True
-        if any(marker in line for marker in CONTINUATION_MARKERS):
+        thread = _THREAD_FIELD_RE.match(body)
+        if thread:
+            if not block.thread:
+                block.thread = _sample(thread["name"], 64)
             return True
-        if any(marker in line for marker in ("[Callstack]", "crashed", "LogExit:", "Ensure condition failed")):
+        if _DEPENDENCY_RE.match(body):
+            self._add_dependency(block.chain, body)
             return True
-        # A bare ``LogWindows: Error:`` line is the prefix of the message line.
-        return line.rstrip().endswith("Error:")
+        if _SUPERSTRUCT_RE.match(body):
+            block.message = _sample(body, 300)
+            return True
+        if crash_output or (category is None and not block.message) or _SOURCE_RE.match(body):
+            block.add_message(body)
+            return True
+        return False
 
     def _finalise_block(self) -> None:
-        block, self._block = self._block, []
-        if not block:
-            return
-        message = next(
-            (_superstruct_message(line) for line in block if _SUPERSTRUCT_RE.search(line)),
-            "",
-        )
-        if not message:
-            message = next(
-                (
-                    _message_of(line)
-                    for line in block
-                    if _message_of(line) and not _SOURCE_RE.search(line)
-                ),
-                _message_of(block[0]),
-            )
-        source, thread = _block_position(block, "")
-        chain = []
-        for line in block:
-            if _SUPERSTRUCT_RE.search(line) or _SOURCE_RE.search(line) or line == block[0]:
-                continue
-            if any(marker in line for marker in _CHAIN_MARKERS):
-                chain.append(_sample(line))
-        self.fatal_count += 1
-        self.last_fatal = f"{message} [{source or 'no source'}]"
-        self.last_fatal_at = self.wall()
-        if thread:
-            self.thread_crashes[thread] = self.thread_crashes.get(thread, 0) + 1
-        self._store(message, source, thread, chain=chain)
+        block, self._block = self._block, None
+        if block:
+            signature = block.signature()
+            self.fatal_count += 1
+            self.last_fatal = _fatal_text(signature)
+            self.last_fatal_at = block.at
+            _record_thread(self.thread_crashes, signature.thread)
+            _record_signature(self.signatures, signature)
 
-    def _missing(self, line: str) -> None:
-        found = list(_ANY_MOD_PATH_RE.finditer(line))
-        if not found:
-            self.other_missing += 1
-            self._last_missing_group = None
-            return
-        # The log puts the *requesting* asset after the missing one, so when a
-        # line names two mods the last is the dependent. When it names one, the
-        # marker tells us which role it plays.
-        requester = any(marker in line for marker in ("requested by", "Dependent package", "Missing Dependency"))
-        if requester and len(found) > 1:
-            match, attribution = found[-1], "dependent"
+    def _missing(self, text: str, line: str) -> None:
+        self._clear_missing()
+        self._start_missing_evidence(text)
+        sample = _sample(line, 200)
+        path, _, requester = text.partition(" requested by ")
+        owner = _MOD_PATH_RE.match(path.lstrip("\"'"))
+        dependent = _MOD_PATH_RE.match(requester.lstrip("\"' "))
+        if owner or dependent:
+            match = owner or dependent
+            assert match is not None
+            self._last_missing_group = self._group_missing(match, "owner" if owner else "dependent", sample)
+            if self._last_missing_group is not None:
+                return
         else:
-            match, attribution = found[0], "dependent" if requester else "owner"
-        kind = "shared" if match.group(1) == "ModsShared" else "owner"
-        namespace = match.group(2)
+            self._last_missing_sample = sample
+        self.other_missing += 1
+
+    def _group_missing(self, match: re.Match[str], attribution: str, sample: str) -> MissingGroup | None:
+        namespace, kind = _namespace(match)
         key = f"{kind}:{namespace}"
         group = self.groups.get(key)
         if group is None:
             if len(self.groups) >= _MAX_GROUPS:
-                # Bounded: once the table is full, extra namespaces are counted
-                # together rather than growing the dict without limit.
-                self.other_missing += 1
+                return None
+            group = self.groups[key] = MissingGroup(namespace, kind, attribution)
+        group.count += 1
+        group.add_sample(sample)
+        return group
+
+    def _continue_missing(self, body: str, category: str | None) -> bool:
+        grouped = self._continue_missing_group(body, category)
+        if self._active_missing_evidence is None:
+            return grouped
+        if not self._continue_missing_evidence(body, category):
+            self._active_missing_evidence = None
+            return grouped
+        if not grouped:
+            self._clear_missing_group()
+        return True
+
+    def _continue_missing_group(self, body: str, category: str | None) -> bool:
+        if not (self._last_missing_sample or self._last_missing_group):
+            return False
+        if category not in _DEPENDENCY_CATEGORIES:
+            return False
+        dependent_list = _DEPENDENT_LIST_RE.match(body)
+        if dependent_list:
+            self._remaining_dependents = int(dependent_list[1])
+            return True
+        dependency = _DEPENDENCY_RE.match(body)
+        if dependency:
+            path = body[dependency.end():] if dependency[1].lower().startswith("dependent") else ""
+        elif self._remaining_dependents and body.startswith(("/Game/", "/Engine/", "/Script/")):
+            path = body
+            self._remaining_dependents -= 1
+        else:
+            return False
+        match = _MOD_PATH_RE.match(path.lstrip("\"'"))
+        group = self._last_missing_group
+        if self._last_missing_sample and match:
+            group = self._group_missing(match, "dependent", self._last_missing_sample)
+            if group is not None:
+                self.other_missing -= 1
+                self._last_missing_group = group
+            self._last_missing_sample = ""
+        if group is not None:
+            group.add_sample(_sample(body, 200))
+        return True
+
+    def _start_missing_evidence(self, text: str) -> None:
+        match = _PACKAGE_REFERENCE_RE.match(text)
+        path = _package_path(match)
+        # A headline with no identifiable path is a separate observation.
+        key = path if path is not None else len(self._missing_evidence)
+        evidence = self._missing_evidence.get(key)
+        if evidence is None:
+            if len(self._missing_evidence) == _MAX_MISSING_EVIDENCE:
+                self._missing_evidence_dropped_events += 1
                 return
-            group = MissingGroup(namespace=namespace, kind=kind, attribution=attribution)
-            self.groups[key] = group
-        group.add(_sample(line))
-        self._last_missing_group = key
+            evidence = self._missing_evidence[key] = _MissingEvidence(path)
+        evidence.count += 1
+        self._active_missing_evidence = evidence
+        requester = _REQUESTED_BY_RE.search(text, match.end() if match else 0)
+        if requester:
+            evidence.observe_dependents(text, requester.end())
 
-    def _continuation(self, line: str) -> None:
-        """A continuation line outside any fatal block: an asset warning."""
-        group = self.groups.get(self._last_missing_group or "")
-        if group is not None and len(group.samples) < _SAMPLE_LIMIT:
-            group.samples.append(_sample(line)[:200])
+    def _continue_missing_evidence(self, body: str, category: str | None) -> bool:
+        if category not in _DEPENDENCY_CATEGORIES:
+            return False
+        evidence = self._active_missing_evidence
+        assert evidence is not None
+        dependent_list = _DEPENDENT_LIST_RE.match(body)
+        if dependent_list:
+            self._evidence_dependents_left = int(dependent_list[1])
+            return True
+        dependent = _DEPENDENT_FIELD_RE.match(body)
+        if dependent:
+            evidence.observe_dependents(body, dependent.end())
+            return True
+        if self._evidence_dependents_left and _PACKAGE_REFERENCE_RE.match(body):
+            self._evidence_dependents_left -= 1
+            evidence.observe_dependents(body, 0)
+            return True
+        return _DEPENDENCY_RE.match(body) is not None
 
-    def _store(self, message: str, source: str, thread: str, *, chain: list[str] | None = None) -> None:
-        key = (message[:300], source, thread)
-        signature = self.signatures.get(key)
-        if signature is None:
-            if len(self.signatures) >= _MAX_SIGNATURES:
-                return
-            signature = FatalSignature(message=message[:300], source=source, thread=thread)
-            self.signatures[key] = signature
-        signature.count += 1
-        if chain:
-            signature.chain = list(dict.fromkeys([*signature.chain, *chain]))[:MAX_CHAIN]
+    def _clear_missing_group(self) -> None:
+        self._last_missing_group: MissingGroup | None = None
+        self._last_missing_sample = ""
+        self._remaining_dependents = 0
 
-    # ---- reporting ------------------------------------------------------
-    def summary(self) -> dict[str, Any]:
-        """Machine-readable view. Counts are exact; samples are bounded.
+    def _clear_missing(self) -> None:
+        self._clear_missing_group()
+        self._active_missing_evidence: _MissingEvidence | None = None
+        self._evidence_dependents_left = 0
+        # reset() zeros the line count before clearing missing-package state.
+        if self.lines == 0:
+            self._missing_evidence: dict[str | int, _MissingEvidence] = {}
+            self._missing_evidence_dropped_events = 0
 
-        A fatal block that is still open is closed first. The engine writes a
-        block as consecutive lines, so a caller can only land in the middle of
-        one if it asks between two reads; closing there records the banner and
-        the later lines are recorded separately, so nothing is hidden either
-        way.
+    def _missing_evidence_summary(self) -> dict[str, Any]:
+        """Snapshot up to 40 records and 12 distinct dependents per record.
+
+        Paths over 200 characters are unknown. The dropped-event count covers
+        warnings outside the retained records.
         """
-        if self._block:
-            self._finalise_block()
-        total = sum(group.count for group in self.groups.values()) + self.other_missing
-
-        signatures = sorted(self.signatures.values(), key=lambda item: (-item.count, item.message))
         return {
-            "missing_package_events": total,
-            "missing_package_mapped": total - self.other_missing,
+            "missing_package_evidence": [item.as_dict() for item in self._missing_evidence.values()],
+            "missing_package_evidence_dropped_events": self._missing_evidence_dropped_events,
+        }
+
+    def flush(self) -> None:
+        """Finish classification after the game output stream has been drained."""
+        with self._lock:
+            self._finalise_block()
+            self._clear_missing()
+
+    def summary(self) -> dict[str, Any]:
+        """Return a snapshot including any fatal block still being read."""
+        with self._lock:
+            return {**self._summary(include_pending=True), **self._missing_evidence_summary()}
+
+    def _summary(self, *, include_pending: bool) -> dict[str, Any]:
+        mapped = sum(group.count for group in self.groups.values())
+        signatures = self.signatures.copy()
+        threads = self.thread_crashes.copy()
+        fatal_count, last_fatal, last_fatal_at = self.fatal_count, self.last_fatal, self.last_fatal_at
+        if include_pending and self._block:
+            event = self._block.signature()
+            _record_signature(signatures, event)
+            _record_thread(threads, event.thread)
+            fatal_count += 1
+            last_fatal, last_fatal_at = _fatal_text(event), self._block.at
+
+        return {
+            "missing_package_events": mapped + self.other_missing,
+            "missing_package_mapped": mapped,
             "missing_package_unmapped": self.other_missing or None,
             "namespaces": [group.as_dict() for group in self.groups.values()],
-            "shared_namespaces": sorted(
-                group.namespace for group in self.groups.values() if group.kind == "shared"
-            ),
-            "fatal_events": self.fatal_count or None,
+            "shared_namespaces": sorted(group.namespace for group in self.groups.values() if group.kind == "shared"),
+            "fatal_events": fatal_count or None,
             "warning_signatures": self.warning_signatures or None,
-            "fatal_signatures": [item.as_dict() for item in signatures],
-            "thread_crashes": dict(self.thread_crashes) or None,
-            "last_fatal": self.last_fatal,
-            "last_fatal_at": self.last_fatal_at,
+            "fatal_signatures": [
+                item.as_dict() for item in sorted(signatures.values(), key=lambda item: (-item.count, item.message))
+            ],
+            "thread_crashes": threads or None,
+            "last_fatal": last_fatal,
+            "last_fatal_at": last_fatal_at,
             "lines": self.lines or None,
             "mod_mapping": "unknown",
             "attribution_note": (
@@ -366,51 +526,45 @@ class GameLogClassifier:
         }
 
     def report(self, *, force: bool = False, reason: str = "") -> bool:
-        """Print one bounded summary when it changed. Returns True if printed."""
-        if self._block:
-            self._finalise_block()
-        total = sum(group.count for group in self.groups.values()) + self.other_missing
-        signature = (total, self.fatal_count)
-        if not force:
-            if total == 0 and self.fatal_count == 0:
-                return False
-            if signature == self._reported_signature:
-                return False
-            # The first summary is printed as soon as it exists; after that the
-            # interval applies, so a storm of new paths cannot flood the log.
-            if (
-                self._reported_signature is not None
-                and self.clock() - self._last_report_at < self.report_interval
-            ):
-                return False
-        self._reported_signature = signature
-        self._last_report_at = self.clock()
-        if total == 0 and self.fatal_count == 0:
-            if force:
-                self.log.info(
-                    "game log clean",
-                    lines=self.lines,
-                    detail="no missing-package events and no fatal markers",
-                )
+        """Log a rate-limited summary. Forced reports include the current block."""
+        with self._lock:
+            total = sum(group.count for group in self.groups.values()) + self.other_missing
+            counts = (total, self.other_missing, self.fatal_count)
+            now = self.clock()
+            if not force:
+                if (total == 0 and self.fatal_count == 0) or counts == self._reported_signature:
+                    return False
+                if self._reported_signature is not None and now - self._last_report_at < self.report_interval:
+                    return False
+            summary = self._summary(include_pending=force)
+            if not (force and self._block):
+                self._reported_signature = counts
+                self._last_report_at = now
+
+        fatal_count = summary["fatal_events"]
+        if not (total or fatal_count):
+            self.log.info(
+                "game log clean",
+                lines=summary["lines"] or 0,
+                detail="no missing-package events and no fatal markers",
+            )
             return False
         if total:
-            detail = ", ".join(
-                f"/Game/{'ModsShared' if group.kind == 'shared' else 'Mods'}/{group.namespace}/ x{group.count}"
-                for group in self.groups.values()
-            )
-            if self.other_missing:
-                detail = f"{detail}, unmapped x{self.other_missing}" if detail else f"unmapped x{self.other_missing}"
-            sample = next(
-                (group.samples[0] for group in self.groups.values() if group.samples),
-                None,
-            )
+            groups = summary["namespaces"]
+            details = [
+                f"/Game/{'ModsShared' if group['kind'] == 'shared' else 'Mods'}/{group['namespace']}/ x{group['count']}"
+                for group in groups
+            ]
+            if summary["missing_package_unmapped"]:
+                details.append(f"unmapped x{summary['missing_package_unmapped']}")
+            sample = next((group["samples"][0] for group in groups if group["samples"]), "")
             self.log.warn(
                 "game log: missing asset references (not fatal on their own)",
                 events=total,
-                namespaces=len(self.groups),
-                groups=detail[:600],
-                sample=sample or "",
-                fatal=self.fatal_count,
+                namespaces=len(groups),
+                groups=", ".join(details)[:600],
+                sample=sample,
+                fatal=fatal_count or 0,
                 reason=reason,
                 hint=(
                     "a missing cooked asset can come from a mod built for a different "
@@ -418,81 +572,46 @@ class GameLogClassifier:
                     "modlist does not prove asset compatibility"
                 ),
             )
-        if self.fatal_count:
-            first = max(self.signatures.values(), key=lambda item: item.count) if self.signatures else None
+        if fatal_count:
+            first = next(iter(summary["fatal_signatures"]), None)
             self.log.error(
                 "game log: fatal marker observed",
-                count=self.fatal_count,
-                signature=first.message if first else (self.last_fatal or ""),
-                source=first.source if first else "",
-                thread=first.thread if first else "",
-                chain=" <- ".join(first.chain) if first and first.chain else "",
+                count=fatal_count,
+                signature=first["message"] if first else summary["last_fatal"],
+                source=(first["source"] or "") if first else "",
+                thread=(first["thread"] or "") if first else "",
+                chain=" <- ".join(first["dependency_chain"]) if first else "",
             )
         return True
 
     def reset(self) -> None:
-        """Start a new game process with a clean slate (history is in the log)."""
-        self.groups.clear()
-        self.other_missing = 0
-        self.fatal_count = 0
-        self.warning_signatures = 0
-        self.signatures.clear()
-        self.last_fatal = None
-        self.last_fatal_at = None
-        self.thread_crashes.clear()
-        self.lines = 0
-        self._block = []
-        self._last_missing_group = None
-        self._reported_signature = None
+        """Start a new game process with a clean slate."""
+        with self._lock:
+            self.groups: dict[str, MissingGroup] = {}
+            self.other_missing = 0
+            self.fatal_count = 0
+            self.warning_signatures = 0
+            self.signatures: dict[tuple[str, str, str], FatalSignature] = {}
+            self.last_fatal: str | None = None
+            self.last_fatal_at: float | None = None
+            self.thread_crashes: dict[str, int] = {}
+            self.lines = 0
+            self._pending_chain: list[str] = []
+            self._pending_chain_at = -_MAX_FATAL_LOOKBEHIND - 1
+            self._block: _FatalBlock | None = None
+            self._clear_missing()
+            self._last_report_at = 0.0
+            self._reported_signature: tuple[int, int, int] | None = None
 
 
-def _superstruct_message(line: str) -> str:
-    detail = _SUPERSTRUCT_RE.search(line)
-    if detail is None:
-        return ""
-    return f"Could not find SuperStruct {detail.group('missing')} to create {detail.group('wanted')}"
-
-
-def _message_of(line: str) -> str:
-    """The sentence of a log line, with the engine's ``Category: Level:`` gone."""
-    text = re.sub(r"^(?:\[[^\]]*\])+\s*", "", line)
-    text = re.sub(r"^Log[A-Za-z]+:\s*", "", text)
-    text = re.sub(r"^(?:Display|Warning|Error|Verbose):\s*", "", text)
-    return _sample(text)
-
-
-def _block_position(block: list[str], fallback: str) -> tuple[str, str]:
-    """``(file:line, thread)`` of a fatal block, preferring real positions."""
-    source = ""
-    for line in block:
-        found = _SOURCE_RE.search(line)
-        if found and found.group("file") != "Unknown":
-            source = f"{found.group('file')}:{found.group('line')}"
-            break
-    if not source:
-        for line in block:
-            found = _SOURCE_RE.search(line)
-            if found:
-                source = f"{found.group('file')}:{found.group('line')}"
-                break
-    thread = ""
-    for line in block:
-        found = _THREAD_RE.search(line)
-        if found:
-            thread = found.group("thread") or found.group("bare") or ""
-            if thread:
-                break
-    return source or fallback, thread
+def _fatal_text(signature: FatalSignature) -> str:
+    return f"{signature.message} [{signature.source or 'no source'}]"
 
 
 def summarise(lines: Iterable[str], *, log: Logger | None = None) -> dict[str, Any]:
-    """Classify a complete log (a crash fixture, or the tail of a report)."""
-    classifier = GameLogClassifier(log or _null_logger())
+    """Classify a complete log, such as a fixture or a crash report tail."""
+    classifier = GameLogClassifier(log or Logger(stream=io.StringIO(), level="error"))
     for line in lines:
         classifier.feed(line)
+    classifier.flush()
     return classifier.summary()
-
-
-def _null_logger() -> Logger:
-    """A logger that discards output, for pure classification of a fixture."""
-    return Logger(stream=io.StringIO(), level="error")

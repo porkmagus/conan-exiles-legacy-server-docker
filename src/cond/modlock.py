@@ -31,11 +31,12 @@ from typing import Any
 
 from . import __version__
 from .errors import ModsError
-from .fsutil import lock_is_held
+from .fsutil import sha256_file
 from .ini import write_text_atomic
 from .log import Logger
-from .mods import Generation, ModFile, StagedItem, generation_id_for, sha256_file
+from .mods import Generation, ModFile, StagedItem, generation_id_for
 from .paths import Paths
+from .worldapply import offline
 
 LOCK_SCHEMA = 1
 LOCK_KIND = "conand-mod-lock"
@@ -349,21 +350,17 @@ def rollback(paths: Paths, log: Logger, generation_id: str, *, before_activate: 
     process. ``before_activate`` runs after verification and before the switch,
     which is where the CLI writes its pre-change backup.
     """
-    if lock_is_held(paths.locks_dir / "lifecycle.lock"):
-        raise ModsError(
-            "the server is running",
-            hint="stop the container before rolling the mod generation back",
-        )
-    generation = verify_generation(paths, generation_id)
-    if before_activate is not None:
-        before_activate()
-    lines = [
-        f"Z:{generation.directory / str(item.mod_id) / item.relative_path}" for item in generation.files
-    ]
-    paths.mods_dir.mkdir(parents=True, exist_ok=True)
-    write_text_atomic(paths.modlist, "".join(f"{line}\n" for line in lines), mode=0o640)
-    log.info("mods: generation restored", generation=generation.generation_id, paks=len(generation.files))
-    return generation
+    with offline(paths, "roll the mod generation back", error_type=ModsError):
+        generation = verify_generation(paths, generation_id)
+        if before_activate is not None:
+            before_activate()
+        lines = [
+            f"Z:{generation.directory / str(item.mod_id) / item.relative_path}" for item in generation.files
+        ]
+        paths.mods_dir.mkdir(parents=True, exist_ok=True)
+        write_text_atomic(paths.modlist, "".join(f"{line}\n" for line in lines), mode=0o640)
+        log.info("mods: generation restored", generation=generation.generation_id, paks=len(generation.files))
+        return generation
 
 
 # --------------------------------------------------------------------------

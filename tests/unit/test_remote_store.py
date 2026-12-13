@@ -403,3 +403,44 @@ def test_unreachable_endpoint_is_reported(tmp_path):
     path = archive(tmp_path)
     with pytest.raises(RemoteError):
         store.put_file(store.key(BACKUP_ID, path.name), path, sha256=hashlib.sha256(path.read_bytes()).hexdigest(), backup_id=BACKUP_ID)
+
+
+@pytest.mark.parametrize("conditional", [True, False])
+def test_put_refuses_size_only_match_even_at_an_occupied_key(tmp_path, conditional):
+    client = FakeS3Client(no_conditional=not conditional)
+    store = store_for(client)
+    path = archive(tmp_path)
+    key = store.key(BACKUP_ID, path.name)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    store.put_file(key, path, sha256=digest, backup_id=BACKUP_ID)
+    client.objects[key]["metadata"].pop("conand-sha256")
+    result = store.verify_manifest(manifest_for(path))
+    assert result["checksum"] == "manifest-only" and result["verified"] is False
+    assert store.verify_manifest(manifest_for(path), deep=True, work=tmp_path)["verified"] is True
+    with pytest.raises(RemoteError, match="different content"):
+        store.put_file(key, path, sha256=digest, backup_id=BACKUP_ID)
+
+
+def test_same_archive_digest_does_not_make_different_manifest_equivalent(tmp_path):
+    from dataclasses import replace
+
+    store = store_for(FakeS3Client())
+    manifest = manifest_for(archive(tmp_path))
+    store.put_manifest(manifest)
+    with pytest.raises(RemoteError, match="different content"):
+        store.put_manifest(replace(manifest, build="changed"))
+    assert store.read_manifest(BACKUP_ID) == manifest
+
+
+def test_manifest_write_with_lost_acknowledgement_is_confirmed_by_readback(tmp_path):
+    class LoseAcknowledgement(S3Store):
+        def _conditional_put(self, key, attempt, **kwargs):
+            super()._conditional_put(key, attempt, **kwargs)
+            raise RemoteError("simulated lost acknowledgement")
+
+    client = FakeS3Client()
+    store = LoseAcknowledgement(settings(), _log(), client=client)
+    manifest = manifest_for(archive(tmp_path))
+    store.put_manifest(manifest)
+    assert client.calls.count("put_object") == 1
+    assert store.read_manifest(BACKUP_ID) == manifest

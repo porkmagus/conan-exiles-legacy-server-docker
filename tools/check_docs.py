@@ -9,8 +9,7 @@ Checks
 1. Every relative Markdown link and image in README.md, docs/** and assets/**
    resolves.
 2. Every ``#fragment`` link resolves to a heading in its target document.
-3. The Portainer stack embedded in README.md is byte-identical to
-   ``deploy/portainer/stack.yml`` (guarded by marker comments).
+3. The README links to the shipped Compose and Portainer stacks.
 4. No stale project identity survives outside the files that are allowed to keep
    historical names (UPSTREAM.md, the acceptance transcript).
 5. Every variable in ``.env.example`` is one the runtime or the entrypoint
@@ -34,9 +33,6 @@ ASSETS = ROOT / "assets"
 PORTAINER = ROOT / "deploy" / "portainer" / "stack.yml"
 ENV_EXAMPLE = ROOT / ".env.example"
 ENVCFG = ROOT / "src" / "cond" / "envcfg.py"
-
-PORTRAINER_START = "<!-- portainer-stack:start -->"
-PORTRAINER_END = "<!-- portainer-stack:end -->"
 
 # Files that may legitimately contain the pre-rename repository name.
 HISTORICAL = {
@@ -167,28 +163,12 @@ def check_assets(errors: list[str]) -> None:
         errors.append(f"assets/social-preview.png is {width}x{height}, expected 1280x640")
 
 
-def check_portainer_embed(errors: list[str]) -> None:
-    if not README.is_file():
-        errors.append("README.md is missing")
-        return
-    text = README.read_text(encoding="utf-8")
-    if PORTRAINER_START not in text or PORTRAINER_END not in text:
-        errors.append("README.md: missing Portainer stack markers")
-        return
-    block = text.split(PORTRAINER_START, 1)[1].split(PORTRAINER_END, 1)[0]
-    # Strip the surrounding code fence and one leading/trailing newline.
-    fenced = block.strip()
-    if fenced.startswith("```"):
-        fenced = fenced.split("\n", 1)[1]
-    if fenced.endswith("```"):
-        fenced = fenced.rsplit("\n", 1)[0]
-    embedded = fenced.strip() + "\n"
-    canonical = PORTAINER.read_text(encoding="utf-8")
-    if embedded != canonical:
-        errors.append(
-            "README.md Portainer block differs from deploy/portainer/stack.yml "
-            "(edit the file, then copy it between the markers)"
-        )
+def check_deployment_links(errors: list[str]) -> None:
+    links = set(LINK_RE.findall(README.read_text(encoding="utf-8")))
+    for path in (ROOT / "docker-compose.yml", PORTAINER):
+        target = path.relative_to(ROOT).as_posix()
+        if target not in links:
+            errors.append(f"README.md must link to {target}")
 
 
 def check_identity(errors: list[str]) -> None:
@@ -265,7 +245,7 @@ def main() -> int:
     errors: list[str] = []
     check_links(errors)
     check_anchors(errors)
-    check_portainer_embed(errors)
+    check_deployment_links(errors)
     check_identity(errors)
     check_env_example(errors)
     check_assets(errors)

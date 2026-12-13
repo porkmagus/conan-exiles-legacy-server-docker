@@ -10,6 +10,7 @@ verifies, the server is stopped, and a fresh safety copy has been written.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -17,8 +18,8 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tarfile
-import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -26,19 +27,29 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
+from .archive import BoundedTarInfo
 from .envcfg import Settings
-from .errors import BackupError, RestoreError
-from .fsutil import file_lock, free_bytes, human_bytes, lock_is_held
-from .layout import STATE_DIR_NAME, repair_modlist
+from .errors import BackupError, ConanError, RestoreError
+from .fsutil import file_lock, free_bytes, fsync_directory, human_bytes, sha256_file
+from .ini import write_text_atomic
+from .layout import STATE_DIR_NAME, modlist_text_rewritten
 from .log import Logger
-from .mods import sha256_file
 from .paths import Paths
 from .remote import backup_id_for
+from .worldapply import JOURNAL, LEGACY_JOURNAL, copy_to, offline, require_resolved
+from .worldapply import apply as apply_world
 
 SCHEMA = 1
 ARCHIVE_RE = re.compile(r"^conanexiles-(?P<stamp>\d{8}T\d{6}Z)-(?P<reason>[a-z][a-z0-9-]*)\.tar\.gz$")
 AUTOSAVE_RE = re.compile(r"^game_backup[_-]?\d*\.db$")
 MANIFEST_NAME = "manifest.json"
+MAX_ARCHIVE_MEMBERS = 20_000
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+MAX_BACKUP_BYTES = 64 * 1024**3
+
+
+class InvalidBackup(BackupError, RestoreError):
+    """A backup cannot be verified or installed."""
 
 
 class BackupIOError(BackupError, OSError):
@@ -81,9 +92,6 @@ class BackupManager:
         self.settings = settings
         self.paths = paths
         self.log = log
-        # Depth is per thread: two threads must queue on the file lock, while a
-        # restore that calls create() for its safety copy must not deadlock.
-        self._local = threading.local()
         # Set by the daemon/CLI when remote backups are configured: pending
         # uploads must survive local retention until they are verified.
         self.protect_provider: Callable[[], set[Path]] | None = None
@@ -108,16 +116,11 @@ class BackupManager:
     # ---- create ----------------------------------------------------------
     def create(self, reason: str = "scheduled", *, protected: set[Path] | None = None) -> ArchiveInfo | None:
         """Write one archive. Serialised with a lock so CLI and schedule never overlap."""
-        if getattr(self._local, "depth", 0):
-            return self._create_locked(reason, protected)
         with file_lock(self.paths.locks_dir / "backup.lock", timeout=1800):
-            self._local.depth = getattr(self._local, "depth", 0) + 1
-            try:
-                return self._create_locked(reason, protected)
-            finally:
-                self._local.depth -= 1
+            return self._create_locked(reason, protected)
 
     def _create_locked(self, reason: str, protected: set[Path] | None) -> ArchiveInfo | None:
+        require_resolved(self.paths)
         try:
             return self._create_final(reason, protected)
         except (BackupError, RestoreError):
@@ -145,9 +148,11 @@ class BackupManager:
                 hint="prune old archives or grow the /backups volume",
             )
 
-        work = self.paths.backups / f".work-{uuid.uuid4().hex}"
+        nonce = uuid.uuid4().hex
+        work = self.paths.backups / f".work-{nonce}"
         payload = work / "payload"
-        payload.mkdir(parents=True, exist_ok=True)
+        work.mkdir(parents=True, mode=0o700)
+        payload.mkdir()
         try:
             entries = self._stage_payload(payload)
             # Re-check now that the staged size is known: the archive grows to
@@ -166,13 +171,10 @@ class BackupManager:
             while final.exists():
                 final = self.paths.backups / f"conanexiles-{stamp}-{reason}-{counter}.tar.gz"
                 counter += 1
-            # The identity is derived from the payload entries and the chosen
-            # file name, both known before the archive is written. Identical
-            # content in the same second normally yields the same id, but a
-            # second backup of that second gets a distinct name and therefore a
-            # distinct id - two real backups can never share a remote prefix.
+            # Retention can free a filename in the same second. Include the
+            # work nonce so reusing that name does not reuse its remote ID.
             identity = hashlib.sha256(
-                (json.dumps(entries, sort_keys=True, separators=(",", ":")) + final.name).encode("utf-8")
+                (json.dumps(entries, sort_keys=True, separators=(",", ":")) + final.name + nonce).encode("utf-8")
             ).hexdigest()
             backup_id = backup_id_for(stamp, identity)
             manifest = {
@@ -192,8 +194,7 @@ class BackupManager:
             try:
                 self._write_archive(payload, temporary)
                 digest = sha256_file(temporary)
-                sidecar_temporary.write_text(f"{digest}  {final.name}\n", encoding="utf-8")
-                os.chmod(sidecar_temporary, 0o600)
+                write_text_atomic(sidecar_temporary, f"{digest}  {final.name}\n", mode=0o600)
                 # Publication order: the archive first (a crash here leaves a
                 # restorable archive without a sidecar), then the sidecar. Any
                 # error during publication removes everything again, so a
@@ -202,6 +203,7 @@ class BackupManager:
                     _replace_or_copy(temporary, final)
                     os.chmod(final, 0o600)
                     os.replace(sidecar_temporary, sidecar)
+                    fsync_directory(final.parent)
                 except OSError as error:
                     for path in (final, sidecar, sidecar_temporary, temporary):
                         with _suppress_errors():
@@ -234,7 +236,7 @@ class BackupManager:
                 files=info.files,
                 reason=reason,
             )
-            self.prune(protected=protected)
+            self.prune(protected=protected, newest=final)
             return info
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -286,7 +288,7 @@ class BackupManager:
         # The default stays 9: the format, checksums and restore path are
         # unchanged, and a lower level is an explicit operator tradeoff.
         level = getattr(self.settings, "backup_compression_level", 9)
-        raw = open(target, "wb")  # noqa: SIM115 - closed in the finally below
+        raw = os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
         try:
             with (
                 gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, compresslevel=level) as compressed,
@@ -306,18 +308,43 @@ class BackupManager:
     def archives(self) -> list[Path]:
         if not self.paths.backups.is_dir():
             return []
-        found = [path for path in self.paths.backups.iterdir() if path.is_file() and ARCHIVE_RE.match(path.name)]
-        return sorted(found, key=lambda path: path.name, reverse=True)
+        found: list[tuple[str, int, Path]] = []
+        for path in self.paths.backups.iterdir():
+            match = ARCHIVE_RE.match(path.name)
+            if match is None:
+                continue
+            try:
+                metadata = path.stat()
+            except OSError:
+                continue
+            if stat.S_ISREG(metadata.st_mode):
+                found.append((match["stamp"], metadata.st_mtime_ns, path))
+        return [path for _, _, path in sorted(found, reverse=True)]
 
-    def prune(self, *, protected: set[Path] | None = None) -> None:
+    def prune(self, *, protected: set[Path] | None = None, newest: Path | None = None) -> None:
+        journals = (self.paths.state_dir / name for name in (JOURNAL, LEGACY_JOURNAL))
+        if any(journal.exists() or journal.is_symlink() for journal in journals):
+            return  # Preserve all recovery evidence until the pending transaction is resolved.
         keep = max(1, self.settings.backup_retention)
         keep_paths = {path.resolve() for path in (protected or set())}
-        if self.protect_provider is not None:
-            try:
-                keep_paths |= {path.resolve() for path in self.protect_provider()}
-            except OSError:  # pragma: no cover - a broken provider must not stop a backup
-                self.log.warn("cannot read the pending-upload set; pruning with local rules only")
+        try:
+            if self.protect_provider is not None:
+                protected_uploads = self.protect_provider()
+            elif self.paths.remote_queue.exists():
+                from .remotequeue import RemoteQueue
+
+                protected_uploads = RemoteQueue(self.paths.remote_queue, self.log).protected_paths(strict=True)
+            else:
+                protected_uploads = set()
+            keep_paths |= {path.resolve() for path in protected_uploads}
+        except (ConanError, OSError):
+            self.log.warn("cannot read the pending-upload set; retaining local backups")
+            return
         archives = self.archives()
+        if newest is not None:
+            # The archive just published takes the first retention slot even
+            # when filesystem timestamps tie or the wall clock moved back.
+            archives.sort(key=lambda path: path == newest, reverse=True)
         for path in archives[keep:]:
             if path.resolve() in keep_paths:
                 continue
@@ -339,47 +366,50 @@ class BackupManager:
 
     # ---- verification ----------------------------------------------------
     def verify(self, archive: Path) -> ArchiveInfo:
+        return self.preview_restore(archive)
+
+    def preview_restore(self, archive: Path, allow_unverified: bool = False) -> ArchiveInfo:
         archive = archive.expanduser()
+        digest = self._archive_digest(archive, allow_unverified)
+        manifest = self._scan_archive(archive)
+        return self._archive_info(archive, digest, manifest)
+
+    def _archive_digest(self, archive: Path, allow_unverified: bool) -> str:
         if not archive.is_file():
             raise BackupError(f"archive not found: {archive}")
         sidecar = archive.with_suffix(archive.suffix + ".sha256")
-        if not sidecar.is_file():
+        try:
+            with sidecar.open("r", encoding="utf-8") as handle:
+                fields = handle.read(4096).split()
+        except FileNotFoundError:
+            if allow_unverified and not sidecar.is_symlink():
+                self.log.warn("restore continuing without a checksum sidecar", archive=archive.name)
+                return "unverified"
             raise BackupError(
                 f"missing checksum sidecar for {archive.name}",
-                hint="the archive cannot be trusted without its .sha256 file",
-            )
-        try:
-            expected = sidecar.read_text(encoding="utf-8").split()[0].strip()
-        except OSError as error:
-            raise BackupError(
-                f"cannot read {sidecar.name}: {error.strerror}",
-                hint="the archive was written by another user; run conand as the service user "
-                "(docker compose exec --user conan …) or let conand drop privileges itself",
+                hint="pass --allow-unverified only for a trusted archive without a sidecar",
             ) from None
+        except (OSError, UnicodeError):
+            raise BackupError(f"cannot read checksum sidecar for {archive.name}") from None
+        if not fields or not re.fullmatch(r"[0-9a-fA-F]{64}", fields[0]):
+            raise BackupError(f"invalid checksum sidecar for {archive.name}")
         try:
             actual = sha256_file(archive)
         except OSError as error:
             raise BackupError(f"cannot read {archive.name}: {error.strerror}") from None
-        if expected != actual:
+        if fields[0].lower() != actual:
             raise BackupError(
                 f"checksum mismatch for {archive.name}",
                 hint="the archive is corrupt or was modified",
             )
-        with tarfile.open(archive, "r:gz") as tar:
-            manifest = _read_manifest(tar)
-            for entry in manifest.get("files", []):
-                name = str(entry["path"])
-                try:
-                    member = tar.getmember(name)
-                except KeyError:
-                    raise BackupError(f"{name} is missing inside the archive") from None
-                if member.size != int(entry["size"]):
-                    raise BackupError(f"{name} size mismatch inside archive")
+        return actual
+
+    def _archive_info(self, archive: Path, actual: str, manifest: dict) -> ArchiveInfo:
         match = ARCHIVE_RE.match(archive.name)
         backup_id = str(manifest.get("backup_id") or "")
         if not backup_id:
             stamp = match.group("stamp") if match else "unknown"
-            backup_id = backup_id_for(stamp, actual) if match else ""
+            backup_id = backup_id_for(stamp, actual) if match and actual != "unverified" else ""
         return ArchiveInfo(
             path=archive,
             reason=match.group("reason") if match else "unknown",
@@ -394,172 +424,134 @@ class BackupManager:
 
     # ---- restore ---------------------------------------------------------
     def restore(self, archive: Path, *, allow_unverified: bool = False, safety_copy: bool = True) -> ArchiveInfo:
-        """Restore ``archive``.
+        """Restore an archive under exclusive lifecycle ownership."""
+        with offline(self.paths, "restore"):
+            return self._restore_offline(archive, allow_unverified=allow_unverified, safety_copy=safety_copy)
 
-        ``safety_copy=False`` is only for rolling back a failed import that has
-        already written its own pre-import archive: snapshotting a half-written
-        world would either fail or record a corrupt state as the new "previous"
-        world.
-        """
+    def _restore_offline(self, archive: Path, *, allow_unverified: bool = False, safety_copy: bool = True) -> ArchiveInfo:
         with file_lock(self.paths.locks_dir / "backup.lock", timeout=1800):
-            self._local.depth = getattr(self._local, "depth", 0) + 1
-            try:
-                return self._restore_locked(archive, allow_unverified, safety_copy=safety_copy)
-            finally:
-                self._local.depth -= 1
+            return self._restore_locked(archive.expanduser(), allow_unverified, safety_copy=safety_copy)
 
-    def _restore_locked(self, archive: Path, allow_unverified: bool, *, safety_copy: bool = True) -> ArchiveInfo:
-        info = self._verify_for_restore(archive, allow_unverified)
-        lifecycle = self.paths.locks_dir / "lifecycle.lock"
-        if lock_is_held(lifecycle):
-            raise RestoreError(
-                "the server is running",
-                hint="stop the container (docker compose stop) before restoring",
-            )
-        needed = info.size * 3
+    def _restore_locked(self, archive: Path, allow_unverified: bool, *, safety_copy: bool) -> ArchiveInfo:
+        digest = self._archive_digest(archive, allow_unverified)
+        needed = archive.stat().st_size * 3
         if free_bytes(self.paths.backups) < needed:
             raise RestoreError("not enough free space to extract and verify the archive")
 
         extraction = self.paths.backups / f".restore-{uuid.uuid4().hex}"
-        extraction.mkdir(parents=True, exist_ok=True)
+        extraction.mkdir(parents=True, mode=0o700)
         try:
-            self._extract_archive(info.path, extraction)
-            if not (extraction / MANIFEST_NAME).is_file():
-                raise RestoreError("archive has no manifest")
+            manifest = self._scan_archive(archive, extraction)
+            info = self._archive_info(archive, digest, manifest)
             self._integrity_check_tree(extraction)
 
+            safety = None
             if self.has_world() and safety_copy:
                 self.log.info("restore: writing pre-restore safety copy")
-                safety = self.create(reason="pre-restore", protected={info.path})
+                safety = self._create_locked("pre-restore", {info.path})
                 if safety is None:
                     raise RestoreError("could not create a pre-restore safety copy; aborting")
-            self._apply(extraction)
+            self._apply(extraction, safety.path if safety else None)
             self.log.info("restore complete", archive=info.path.name)
             return info
         finally:
             shutil.rmtree(extraction, ignore_errors=True)
 
-    def _verify_for_restore(self, archive: Path, allow_unverified: bool) -> ArchiveInfo:
-        try:
-            return self.verify(archive)
-        except BackupError as error:
-            if not allow_unverified:
-                raise
-            self.log.warn("restore continuing without a valid checksum", reason=error.message)
-            with tarfile.open(archive, "r:gz") as tar:
-                manifest = _read_manifest(tar)
-            return ArchiveInfo(
-                path=archive,
-                reason="unverified",
-                created_at=str(manifest.get("created_at", "unknown")),
-                size=archive.stat().st_size,
-                sha256="unverified",
-                build=manifest.get("build"),
-                files=len(manifest.get("files", [])),
-                backup_id=str(manifest.get("backup_id") or ""),
-            )
-
     def _integrity_check_tree(self, root: Path) -> None:
         for database in sorted((root / "Saved").glob("*.db")):
-            _sqlite_quick_check(database, RestoreError)
+            _sqlite_quick_check(database, RestoreError, immutable=True)
 
-    def _extract_archive(self, archive: Path, extraction: Path) -> None:
-        """Validate and extract the archive in one streaming pass.
+    def _scan_archive(self, archive: Path, extraction: Path | None = None) -> dict:
+        """Verify a manifest-first or manifest-last backup in one bounded tar pass."""
+        manifest = None
+        observed: dict[str, tuple[int, str]] = {}
+        seen: set[str] = set()
+        total = 0
+        try:
+            with tarfile.open(archive, "r|gz", stream=True, tarinfo=BoundedTarInfo) as tar:
+                for index, member in enumerate(tar, 1):
+                    _check_member(member)
+                    name = str(PurePosixPath(member.name))
+                    key = name.casefold()
+                    total += member.size
+                    if index > MAX_ARCHIVE_MEMBERS or member.size < 0 or total > MAX_BACKUP_BYTES:
+                        raise InvalidBackup("backup exceeds archive member or size limits")
+                    if key in seen:
+                        raise InvalidBackup(f"duplicate archive member: {name}")
+                    seen.add(key)
+                    if member.isdir():
+                        continue
+                    source = tar.extractfile(member)
+                    assert source is not None
+                    if name == MANIFEST_NAME:
+                        if member.size > MAX_MANIFEST_BYTES:
+                            raise InvalidBackup("backup manifest is too large")
+                        raw_manifest = source.read(MAX_MANIFEST_BYTES + 1)
+                        manifest = _decode_manifest(raw_manifest)
+                        if extraction is not None:
+                            (extraction / MANIFEST_NAME).write_bytes(raw_manifest)
+                        continue
+                    _check_payload_name(name)
+                    if extraction is not None:
+                        if free_bytes(extraction) < member.size + 64 * 1024 * 1024:
+                            raise RestoreError(
+                                "not enough free space while extracting the archive",
+                                hint="free space on /backups and retry",
+                            )
+                        target = extraction / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        sink = target.open("xb")
+                    else:
+                        sink = contextlib.nullcontext()
+                    digest = hashlib.sha256()
+                    with sink as handle:
+                        while chunk := source.read(1024 * 1024):
+                            digest.update(chunk)
+                            if handle is not None:
+                                handle.write(chunk)
+                    observed[name] = (member.size, digest.hexdigest())
+        except (tarfile.TarError, EOFError) as error:
+            raise InvalidBackup(f"cannot read backup archive: {error}") from None
+        if manifest is None:
+            raise InvalidBackup("archive is not a conand backup (no manifest.json)")
+        _verify_payload(manifest["files"], observed)
+        return manifest
 
-        The old flow indexed the whole tar, re-inflated it to read the
-        manifest and then decompressed it again for the members. Reading the
-        members in order does the same work once (measured ~2.6x faster on a
-        537 MB archive). Each member is still validated before it is written,
-        nothing is installed into the world until the whole pass has
-        succeeded, and the extracted bytes are bounded by the free space on
-        the volume.
-        """
-        written = 0
-        with tarfile.open(archive, "r|gz") as tar:
-            for member in tar:
-                _check_member(member)
-                target = extraction / member.name
-                if member.isdir():
-                    target.mkdir(parents=True, exist_ok=True)
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                source = tar.extractfile(member)
-                if source is None:  # pragma: no cover - defensive
-                    raise RestoreError(f"archive member is unreadable: {member.name}")
-                if free_bytes(extraction) < 64 * 1024 * 1024:
-                    raise RestoreError(
-                        "not enough free space while extracting the archive",
-                        hint="free space on /backups; the world was not touched",
-                    )
-                with open(target, "wb") as handle:
-                    while True:
-                        chunk = source.read(1 << 20)
-                        if not chunk:
-                            break
-                        handle.write(chunk)
-                        written += len(chunk)
-                os.chmod(target, 0o640)
-        self.log.debug("archive extracted in one streaming pass", bytes=written)
-
-    def _apply(self, extraction: Path) -> None:
+    def _apply(self, extraction: Path, safety: Path | None) -> None:
         saved_source = extraction / "Saved"
-        jobs: list[tuple[Path, Path]] = []
-        if saved_source.is_dir():
-            for source in sorted(saved_source.rglob("*")):
-                if not source.is_file():
-                    continue
-                relative = source.relative_to(saved_source)
-                jobs.append((source, self.paths.saved_dir / relative))
+        jobs: dict[Path, Callable[[Path], None] | None] = {}
+        databases: list[Path] = []
+        for source in sorted(saved_source.rglob("*"), key=lambda path: (path.suffix.lower() != ".db", path)):
+            if not source.is_file():
+                continue
+            destination = self.paths.saved_dir / source.relative_to(saved_source)
+            if destination.suffix.lower() == ".db":
+                databases.append(destination)
+                for suffix in ("-wal", "-shm", "-journal"):
+                    jobs[destination.with_name(destination.name + suffix)] = None
+            jobs[destination] = _stage_copy(source)
         modlist_source = extraction / "Mods" / "modlist.txt"
         if modlist_source.is_file():
-            jobs.append((modlist_source, self.paths.modlist))
-        self._install_files(jobs)
-        # An archive written by an older build carries modlist entries that point
-        # into the legacy state directory. Rewrite them before the world is
-        # allowed to start, or the game cannot find a single pak.
-        repair_modlist(self.paths.modlist, self.log)
-        for database in self._world_databases():
-            _sqlite_quick_check(database, RestoreError)
+            rewritten, _ = modlist_text_rewritten(modlist_source.read_text(encoding="utf-8"))
+            jobs[self.paths.modlist] = lambda target: target.write_text(rewritten, encoding="utf-8")
 
-    def _install_files(self, jobs: list[tuple[Path, Path]]) -> None:
-        """Stage every file first, then swap the staged copies in.
+        def verify() -> None:
+            for database in databases:
+                _sqlite_quick_check(database, RestoreError, immutable=True)
 
-        The copy is the step that can hit ENOSPC; staging all files before
-        the first swap means such a failure leaves the world exactly as it
-        was instead of a mix of old and new files. Each swap is a
-        same-directory rename and therefore atomic per file.
-        """
-        staged: list[tuple[Path, Path]] = []
         try:
-            for source, destination in jobs:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                temporary = destination.with_name(f".restore-{destination.name}")
-                with _suppress_errors():
-                    temporary.unlink()
-                shutil.copyfile(source, temporary)
-                os.chmod(temporary, 0o640)
-                with open(temporary, "rb") as handle:
-                    os.fsync(handle.fileno())
-                staged.append((temporary, destination))
-            for temporary, destination in staged:
-                if destination.suffix.lower() == ".db":
-                    for suffix in ("-wal", "-shm"):
-                        stale = destination.with_name(destination.name + suffix)
-                        with _suppress_errors():
-                            stale.unlink()
-                _replace_or_copy(temporary, destination)
+            apply_world(self.paths, jobs, safety=safety, verify=verify)
         except OSError as error:
             raise RestoreError(
                 f"restore failed: {error.strerror or error}",
-                hint="the world files that were not yet swapped in are unchanged",
+                hint="check free space and write permissions on the server volume",
             ) from None
-        finally:
-            for temporary, _destination in staged:
-                with _suppress_errors():
-                    temporary.unlink()
 
-    def _install_file(self, source: Path, destination: Path) -> None:
-        self._install_files([(source, destination)])
+
+def _stage_copy(source: Path) -> Callable[[Path], None]:
+    def stage(target: Path) -> None:
+        shutil.copyfile(source, target)
+    return stage
 
 
 # --------------------------------------------------------------------------
@@ -582,7 +574,7 @@ def _replace_or_copy(source: Path, target: Path) -> None:
     temporary = target.with_name(f".{target.name}.xcopy")
     with _suppress_errors():
         temporary.unlink()
-    shutil.copyfile(source, temporary)
+    copy_to(source, temporary)
     with open(temporary, "rb") as handle:
         os.fsync(handle.fileno())
     os.replace(temporary, target)
@@ -597,7 +589,7 @@ def _snapshot_sqlite(source: Path, destination: Path) -> str:
     )
     for method, read_only in attempts:
         try:
-            uri = f"file:{source}?mode=ro" if read_only else str(source)
+            uri = f"{source.absolute().as_uri()}?mode=ro" if read_only else str(source)
             connection = sqlite3.connect(uri, uri=read_only, timeout=30)
         except sqlite3.Error:
             continue
@@ -634,9 +626,10 @@ def snapshot_sqlite(source: Path, destination: Path) -> str:
     return _snapshot_sqlite(source, destination)
 
 
-def _sqlite_quick_check(path: Path, error_type: type[Exception]) -> None:
+def _sqlite_quick_check(path: Path, error_type: type[Exception], *, immutable: bool = False) -> None:
+    flags = "&immutable=1" if immutable else ""
     try:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
+        connection = sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro{flags}", uri=True, timeout=15)
     except sqlite3.Error as error:
         raise error_type(f"cannot open {path.name}: {error}") from None
     try:
@@ -660,33 +653,57 @@ def _entry(path: Path, root: Path, note: str | None = None) -> dict[str, object]
     return entry
 
 
-def _read_manifest(tar: tarfile.TarFile) -> dict:
+def _decode_manifest(raw: bytes) -> dict:
     try:
-        member = tar.getmember(MANIFEST_NAME)
-    except KeyError:
-        raise BackupError("archive is not a conand backup (no manifest.json)") from None
-    handle = tar.extractfile(member)
-    if handle is None:  # pragma: no cover - defensive
-        raise BackupError("manifest is unreadable")
-    try:
-        data = json.loads(handle.read().decode("utf-8"))
-    except (ValueError, UnicodeDecodeError) as error:
-        raise BackupError(f"manifest is not valid JSON: {error}") from None
-    if int(data.get("schema", 0)) != SCHEMA:
-        raise BackupError(f"unsupported backup schema {data.get('schema')!r}")
+        data = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise InvalidBackup("backup manifest is not valid JSON") from None
+    if not isinstance(data, dict) or data.get("schema") != SCHEMA:
+        raise InvalidBackup("unsupported backup manifest schema")
+    if not isinstance(data.get("files"), list):
+        raise InvalidBackup("backup manifest has no file list")
     return data
 
 
-def _validate_members(tar: tarfile.TarFile) -> None:
-    for member in tar.getmembers():
-        _check_member(member)
+def _verify_payload(entries: list, observed: dict[str, tuple[int, str]]) -> None:
+    listed: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            raise InvalidBackup("invalid backup manifest file entry")
+        name = entry["path"]
+        if name in listed:
+            raise InvalidBackup(f"duplicate backup manifest entry: {name}")
+        listed.add(name)
+        if name not in observed:
+            raise InvalidBackup(f"{name} is missing inside the archive")
+        size, digest = observed[name]
+        if size != entry.get("size"):
+            raise InvalidBackup(f"{name} size mismatch inside archive")
+        if digest != entry.get("sha256"):
+            raise InvalidBackup(f"{name} content checksum mismatch inside archive")
+    if listed != observed.keys():
+        raise InvalidBackup("backup archive contains files absent from its manifest")
+
+
+def _check_payload_name(name: str) -> None:
+    parts = PurePosixPath(name).parts
+    if (
+        (len(parts) == 2 and parts[0] == "Saved" and name.lower().endswith(".db"))
+        or (len(parts) >= 3 and parts[:2] == ("Saved", "Config") and name.lower().endswith(".ini"))
+        or name == "Mods/modlist.txt"
+        or (len(parts) == 5 and parts[0] in {"conand", ".conand"}
+            and parts[1:3] == ("mods", "gens") and parts[-1] == MANIFEST_NAME)
+    ):
+        return
+    raise InvalidBackup(f"unexpected backup archive member: {name}")
+
 
 def _check_member(member: tarfile.TarInfo) -> None:
     name = member.name
     if name.startswith("/") or name.startswith("\\"):
         raise RestoreError(f"archive member has an absolute path: {name}")
     parts = PurePosixPath(name).parts
-    if ".." in parts:
+    if ".." in parts or "\\" in name:
         raise RestoreError(f"archive member escapes the target directory: {name}")
     if not (member.isfile() or member.isdir()):
         raise RestoreError(f"archive member is not a regular file or directory: {name}")

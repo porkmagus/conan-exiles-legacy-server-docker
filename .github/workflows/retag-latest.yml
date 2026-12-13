@@ -1,20 +1,18 @@
 name: Retag latest
 
-# Moves the moving `latest` tag onto an already-tested digest without rebuilding
-# and without creating a stable version tag. This is how `:latest` stays a valid
-# image for people who do not want to think about version numbers, while stable
-# versions remain immutable.
-#
-# It never builds, never changes a version tag and never deletes anything.
 on:
   workflow_dispatch:
     inputs:
       source_version:
-        description: "Existing tag to copy, e.g. 1.0.0-rc.1"
+        description: "Accepted candidate or its matching stable tag, e.g. 1.6.0"
         required: true
         type: string
       expected_digest:
         description: "Digest that source_version must resolve to (sha256:…)"
+        required: true
+        type: string
+      acceptance_run_id:
+        description: "Successful Accept release artifact run ID for this digest"
         required: true
         type: string
       confirm:
@@ -34,77 +32,40 @@ env:
 
 jobs:
   retag:
-    name: Point latest at a tested digest
-    if: inputs.confirm == 'retag'
+    name: Point latest at the accepted digest
+    if: github.repository == 'porkmagus/conanexileslegacy' && github.ref == 'refs/heads/main' && inputs.confirm == 'retag'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    environment:
-      name: release
+    environment: release
     permissions:
       contents: read
+      actions: read
       packages: write
+    env:
+      SOURCE: ${{ inputs.source_version }}
+      DIGEST: ${{ inputs.expected_digest }}
+      ACCEPTANCE_RUN_ID: ${{ inputs.acceptance_run_id }}
     steps:
-      - name: Validate inputs
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Authorize the exact candidate digest from completed evidence
         env:
-          SOURCE: ${{ inputs.source_version }}
-          DIGEST: ${{ inputs.expected_digest }}
-        run: |
-          set -euo pipefail
-          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
-          if ! printf '%s' "$SOURCE" | grep -Eq "$semver"; then
-            echo "::error::source_version '$SOURCE' is not SemVer"; exit 1
-          fi
-          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "::error::expected_digest must look like sha256:<64 hex characters>"; exit 1
-          fi
-          echo "SOURCE=$SOURCE" >> "$GITHUB_ENV"
-          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
-
-      - name: Install skopeo (byte-identical copy)
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_policy.py authorize
+      - name: Install skopeo
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq skopeo
-
-      - name: Log in to GHCR
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GHCR_ACTOR: ${{ github.actor }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Verify the source and move latest
         run: |
           set -euo pipefail
-          printf '%s' "$GHCR_TOKEN" | skopeo login ghcr.io --username "$GHCR_ACTOR" --password-stdin
-
-      - name: Verify the source digest
-        run: |
-          set -euo pipefail
-          actual="sha256:$(skopeo inspect --raw "docker://${IMAGE}:${SOURCE}" | sha256sum | cut -d' ' -f1)"
-          if [ "$actual" != "$DIGEST" ]; then
-            echo "::error::${IMAGE}:${SOURCE} resolves to $actual, not the expected $DIGEST."
-            echo "Refusing to move latest onto an image that was not the tested one."
-            exit 1
-          fi
-          echo "source resolves to the expected digest"
-
-      - name: Move latest
-        run: |
-          set -euo pipefail
-          skopeo copy --all "docker://${IMAGE}@${DIGEST}" "docker://${IMAGE}:latest"
-          actual="sha256:$(skopeo inspect --raw "docker://${IMAGE}:latest" | sha256sum | cut -d' ' -f1)"
-          if [ "$actual" != "$DIGEST" ]; then
-            echo "::error::latest resolves to $actual instead of $DIGEST"
-            exit 1
-          fi
-          echo "::notice::${IMAGE}:latest now points at ${DIGEST}"
-
-      - name: Record the retag
-        run: |
-          set -euo pipefail
-          {
-            echo "### latest retagged"
-            echo
-            echo '```'
-            echo "$IMAGE:latest  ->  $DIGEST"
-            echo "copied from: $IMAGE:$SOURCE"
-            echo '```'
-            echo
-            echo "No stable version tag was created or changed."
-          } >> "$GITHUB_STEP_SUMMARY"
+          tools/release-registry.sh verify "${IMAGE}:${SOURCE}" "$DIGEST"
+          tools/release-registry.sh copy "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
+          printf '`latest` points to `%s@%s` (acceptance run `%s`).\n' \
+            "$IMAGE" "$DIGEST" "$ACCEPTANCE_RUN_ID" >> "$GITHUB_STEP_SUMMARY"

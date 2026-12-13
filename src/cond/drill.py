@@ -12,43 +12,21 @@ that a client can join. Those remain native acceptance gates.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import shutil
-import sqlite3
-import tarfile
 import time
 import uuid
-from pathlib import Path
 
-from .backup import MANIFEST_NAME, BackupManager, _validate_members
+from .backup import BackupManager, _sqlite_quick_check
 from .encryption import AgeCipher
 from .envcfg import Settings
 from .errors import ConanError, EncryptionError, RemoteError
-from .fsutil import free_bytes, human_bytes
+from .fsutil import free_bytes, human_bytes, sha256_file
 from .log import Logger
 from .paths import Paths
 from .remote import S3Store
 from .retention import list_manifests
 
 DRILL_SCHEMA = 1
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _quick_check(path: Path) -> str:
-    connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=20)
-    try:
-        row = connection.execute("PRAGMA quick_check").fetchone()
-    finally:
-        connection.close()
-    return str(row[0]) if row else "no result"
 
 
 def run(
@@ -114,35 +92,20 @@ def run(
             plain = work / "archive.tar.gz"
             cipher.decrypt(stored, plain)
             steps.append("decrypted the archive with the configured identity")
-        if _sha256(plain) != manifest.archive_sha256:
+        if sha256_file(plain) != manifest.archive_sha256:
             raise RemoteError("the plaintext checksum does not match the manifest")
         steps.append("matched the plaintext checksum from the manifest")
 
         extraction = work / "extract"
         extraction.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(plain, "r:gz") as archive:
-            _validate_members(archive)
-            archive.extractall(path=extraction, filter="data")
+        payload = BackupManager(settings, paths, log)._scan_archive(plain, extraction)
         steps.append("validated every archive member and extracted it privately")
-
-        manifest_path = extraction / MANIFEST_NAME
-        if not manifest_path.is_file():
-            raise RemoteError("the archive has no manifest")
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-        for entry in payload.get("files", []):
-            path = extraction / str(entry["path"])
-            if not path.is_file():
-                raise RemoteError(f"the archive is missing {entry['path']}")
-            if path.stat().st_size != int(entry["size"]) or _sha256(path) != str(entry["sha256"]):
-                raise RemoteError(f"{entry['path']} does not match the manifest")
-        steps.append(f"verified {len(payload.get('files', []))} manifest entr(ies)")
+        steps.append(f"verified {len(payload['files'])} manifest entr(ies)")
 
         databases: list[dict[str, str]] = []
         for database in sorted((extraction / "Saved").glob("*.db")):
-            result = _quick_check(database)
-            databases.append({"name": database.name, "quick_check": result})
-            if result != "ok":
-                raise RemoteError(f"integrity check failed for {database.name}: {result}")
+            _sqlite_quick_check(database, RemoteError, immutable=True)
+            databases.append({"name": database.name, "quick_check": "ok"})
         if not databases:
             raise RemoteError("the archive contains no world database")
         steps.append(f"ran PRAGMA quick_check on {len(databases)} database(s)")

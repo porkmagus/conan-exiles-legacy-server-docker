@@ -15,14 +15,17 @@ Rules
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from .envcfg import RemoteSettings
 from .errors import RemoteError
+from .fsutil import file_lock
 from .log import Logger
-from .remote import MANIFEST_NAME, RemoteManifest, S3Store
+from .remote import MANIFEST_NAME, RemoteManifest, S3Store, archive_check
+from .remotequeue import RemoteQueue
 
 MAX_MANIFESTS = 1000
 
@@ -120,38 +123,54 @@ def prune(
     log: Logger,
     *,
     in_flight: set[str] | None = None,
+    queue: RemoteQueue | None = None,
     apply: bool = False,
 ) -> PruneResult:
+    if not settings.enabled or settings.retention is None:
+        return PruneResult(enabled=False, retention=settings.retention, dry_run=not apply)
+    if queue is not None and apply:
+        try:
+            with file_lock(queue.transfer_lock, timeout=0.5):
+                return _prune(store, settings, log, in_flight, queue, apply)
+        except TimeoutError:
+            raise RemoteError("another operation owns the offsite transfer lock; retry prune") from None
+    return _prune(store, settings, log, in_flight, queue, apply)
+
+
+def _prune(
+    store: S3Store,
+    settings: RemoteSettings,
+    log: Logger,
+    in_flight: set[str] | None,
+    queue: RemoteQueue | None,
+    apply: bool,
+) -> PruneResult:
     retention = settings.retention
-    if not settings.enabled or retention is None:
-        return PruneResult(enabled=False, retention=retention, dry_run=not apply)
+    assert retention is not None
     if retention < 1:
         raise RemoteError("BACKUP_REMOTE_RETENTION must be at least 1")
     in_flight = set(in_flight or ())
+    if queue is not None:
+        in_flight |= queue.protected_ids()
     manifests = list_manifests(store, log)
     result = PruneResult(enabled=True, retention=retention, dry_run=not apply, total=len(manifests))
 
-    # Classify every manifest before choosing the keep set: only complete
-    # backups (archive present and matching its manifest) fill the retention
-    # budget, so a broken manifest can never evict the last restorable copies.
-    classified: list[tuple[RemoteManifest, Any, str]] = []
+    # Verify every recovery point before permitting any deletion. An
+    # unreachable HEAD aborts this planning pass, before any DELETE.
+    classified = []
     for manifest in manifests:
         archive_key = store.key(manifest.backup_id, manifest.archive_name)
-        remote = store.head(archive_key)
-        if remote is None:
-            classified.append((manifest, None, "orphan"))
-        elif remote.size != manifest.stored_size:
-            classified.append((manifest, remote, "mismatch"))
-        else:
-            classified.append((manifest, remote, "complete"))
+        check, detail = archive_check(manifest, store.head(archive_key))
+        classified.append((manifest, check, detail))
 
-    keep: set[str] = set()
-    for manifest, _remote, state in classified:
-        if state == "complete" and len(keep) < retention:
-            keep.add(manifest.backup_id)
+    verified = [manifest.backup_id for manifest, check, _ in classified if check == "metadata"]
+    keep = set(verified[:retention])
     result.protected = sorted(keep | in_flight)
 
-    for manifest, remote, state in classified:
+    if len(keep) < retention:
+        result.warnings.append(f"only {len(keep)} backup(s) have matching size and checksum metadata")
+
+    for manifest, state, detail in classified:
         if manifest.backup_id in keep or manifest.backup_id in in_flight:
             continue
         archive_key = store.key(manifest.backup_id, manifest.archive_name)
@@ -164,28 +183,41 @@ def prune(
             created_at=manifest.created_at,
             status="candidate",
         )
-        if state == "orphan":
+        if state == "missing":
             entry.status = "orphan-manifest"
             entry.note = "the archive is already gone; the manifest is removed"
-        elif state == "mismatch":
+        elif state != "metadata":
             entry.status = "skipped"
-            entry.note = "the archive does not match its manifest; not deleting an unknown object"
+            entry.note = detail
             result.skipped.append(entry)
             continue
         result.candidates.append(entry)
         if not apply:
             continue
-        try:
-            if remote is not None:
-                store.delete(archive_key)
-            store.delete(manifest_key)
-        except RemoteError as error:
-            entry.status = "failed"
-            entry.note = error.message
-            result.skipped.append(entry)
-            log.warn("remote prune failed for one backup", backup=manifest.backup_id, reason=error.message)
-            continue
-        entry.status = "deleted"
-        result.deleted.append(entry)
-        log.info("remote backup pruned", backup=manifest.backup_id, bytes=entry.size)
+        # Enqueues do not need the transfer lock. Recheck in a short queue
+        # critical section spanning this pair of deletes.
+        with queue.protect_active() if queue is not None else nullcontext(set()) as current:
+            if manifest.backup_id in current:
+                result.candidates.remove(entry)
+                result.protected = sorted(set(result.protected) | {manifest.backup_id})
+                continue
+            _delete_entry(store, log, result, entry, delete_archive=state != "missing")
     return result
+
+
+def _delete_entry(
+    store: S3Store, log: Logger, result: PruneResult, entry: PruneEntry, *, delete_archive: bool,
+) -> None:
+    try:
+        if delete_archive:
+            store.delete(entry.archive_key)
+        store.delete(entry.manifest_key)
+    except RemoteError as error:
+        entry.status = "failed"
+        entry.note = error.message
+        result.skipped.append(entry)
+        log.warn("remote prune failed for one backup", backup=entry.backup_id, reason=error.message)
+        return
+    entry.status = "deleted"
+    result.deleted.append(entry)
+    log.info("remote backup pruned", backup=entry.backup_id, bytes=entry.size)

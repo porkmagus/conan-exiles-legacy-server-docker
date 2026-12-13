@@ -57,3 +57,66 @@ def test_file_mode_is_private(tmp_path):
     target = tmp_path / "conand.log"
     Logger("debug", stream=io.StringIO(), file_path=target).info("x")
     assert os.stat(target).st_mode & 0o077 == 0
+
+
+def test_slow_log_sink_does_not_block_child_or_fatal_evidence(tmp_path):
+    import os
+    import sys
+    import threading
+
+    from cond.daemon import Child
+    from cond.logscan import GameLogClassifier
+
+    stalled = threading.Event()
+    release = threading.Event()
+
+    class SlowStream:
+        def write(self, _line):
+            stalled.set()
+            release.wait(timeout=15)
+
+        def flush(self):
+            pass
+
+    log = Logger("info", stream=SlowStream(), background=True)
+    program = (
+        "import os, sys\n"
+        "for i in range(1600): print('noise ' + 'x' * 512)\n"
+        "print('LogWindows:Error: === Critical error: ===')\n"
+        "print('LogWindows:Error: Fatal error: [File:/Engine/AsyncLoading.cpp] [Line: 3485]')\n"
+        "print('LogWindows:Error: Could not find SuperStruct UseSRGB to create UseSRGB')\n"
+        "sys.exit(3)\n"
+    )
+    classifier = GameLogClassifier(log)
+    child = Child([sys.executable, "-c", program], dict(os.environ), tmp_path, log, classifier=classifier)
+    try:
+        child.start()
+        assert stalled.wait(2)
+        assert child.process.wait(timeout=5) == 3
+        assert child.drain_output()
+        assert log.sink_status()["dropped_lines"] > 0
+        assert any("UseSRGB" in line for line in child.recent)
+        assert classifier.summary()["fatal_events"] == 1
+    finally:
+        release.set()
+        log.close()
+
+
+def test_descendant_holding_stdout_does_not_keep_reader_alive(tmp_path):
+    import os
+    import signal
+    import sys
+
+    from cond.daemon import Child
+
+    child = Child(
+        [sys.executable, "-c", "import os, time\nif os.fork() == 0: time.sleep(10)\n"],
+        dict(os.environ), tmp_path, Logger("error"),
+    )
+    child.start()
+    try:
+        assert child.process.wait(timeout=3) == 0
+        assert not child.drain_output()
+        assert not child._output_thread.is_alive()
+    finally:
+        child.signal_group(signal.SIGKILL)

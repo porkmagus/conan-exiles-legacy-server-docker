@@ -21,6 +21,15 @@ from pathlib import Path
 _SECTION_RE = re.compile(r"^\s*\[(?P<name>[^\]]+)\]\s*$")
 
 
+def normalized_key(key: str) -> str:
+    """Normalize an INI key, including Unreal's array operator prefix."""
+    return key.strip().lstrip("+-!.").strip().casefold()
+
+
+def credential_key(key: str) -> bool:
+    return normalized_key(key) in {"adminpassword", "rconpassword", "serverpassword"}
+
+
 @dataclass
 class IniDocument:
     """A parsed INI file that can be edited and rendered back losslessly."""

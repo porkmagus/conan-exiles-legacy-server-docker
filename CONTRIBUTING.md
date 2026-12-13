@@ -12,7 +12,7 @@
 ## Development setup
 
 ```bash
-python3.12 -m venv .venv
+python3.14 -m venv .venv
 .venv/bin/pip install pytest ruff pyyaml
 .venv/bin/python -m pytest -q          # unit suite, no Docker needed
 ruff check src tests tools
@@ -39,9 +39,9 @@ Release-promotion logic (uses a throwaway local registry, publishes nothing):
 
 | Path | Contents |
 | --- | --- |
-| `src/cond/` | the runtime (Python 3.12, stdlib only) |
+| `src/cond/` | the runtime (Python 3.14, pinned runtime dependencies) |
 | `src/entrypoint.sh` | root preparation + privilege drop |
-| `src/Dockerfile` | Ubuntu 24.04 + Wine 9 + SteamCMD + Xvfb |
+| `src/Dockerfile` | Ubuntu 26.04 + Wine + SteamCMD + Xvfb |
 | `tests/unit/` | pytest suite with fakes for Steam, the game and RCON |
 | `tests/integration/` | container-level checks and mocks |
 | `docs/` | operator and developer documentation |
@@ -51,7 +51,7 @@ Release-promotion logic (uses a throwaway local registry, publishes nothing):
 
 ## Style
 
-- Python 3.12, standard library only in `src/cond`. If you think you need a
+- Python 3.14, prefer the standard library in `src/cond`. If you think you need a
   dependency, say why in the PR — the image runs unattended.
 - `ruff` clean, line length 120, type hints on public functions.
 - Comments explain *why*, not *what*. The code already says what.

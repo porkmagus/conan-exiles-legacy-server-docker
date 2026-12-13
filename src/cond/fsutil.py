@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import errno
+import hashlib
 import os
 import re
 import selectors
@@ -56,6 +57,15 @@ def file_lock(path: Path, timeout: float = 300.0, poll: float = 0.25) -> Iterato
         handle.close()
 
 
+def fsync_directory(path: Path) -> None:
+    """Persist directory entries at a transaction boundary."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def lock_is_held(path: Path) -> bool:
     """Return True when another process holds ``path``."""
     import fcntl
@@ -75,6 +85,11 @@ def lock_is_held(path: Path) -> bool:
 # --------------------------------------------------------------------------
 # space and sizes
 # --------------------------------------------------------------------------
+def sha256_file(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def free_bytes(path: Path) -> int:
     target = path
     while not target.exists() and target != target.parent:

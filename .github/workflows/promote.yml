@@ -1,16 +1,10 @@
 name: Promote release
 
-# Moves a *tested* candidate digest onto a stable version tag (and optionally
-# `latest`) without rebuilding it. The digest is the identity: if it does not
-# match the one the candidate build recorded, nothing is promoted.
-#
-# Run the candidate workflow first, accept it, then run this with the digest it
-# printed. Both workflows share one concurrency group so they cannot race.
 on:
   workflow_dispatch:
     inputs:
       source_version:
-        description: "Published candidate, e.g. 1.0.0-rc.1"
+        description: "Accepted candidate, e.g. 1.6.0-rc.1"
         required: true
         type: string
       expected_digest:
@@ -18,11 +12,15 @@ on:
         required: true
         type: string
       target_version:
-        description: "Stable version to create, e.g. 1.0.0 (no prerelease suffix)"
+        description: "Matching stable version to create, e.g. 1.6.0 (no leading v)"
+        required: true
+        type: string
+      acceptance_run_id:
+        description: "Successful Accept release artifact run ID for this digest"
         required: true
         type: string
       publish_latest:
-        description: "Also point `latest` at this digest"
+        description: "Also point latest at this digest"
         required: false
         type: boolean
         default: false
@@ -43,150 +41,69 @@ env:
 
 jobs:
   promote:
-    name: Promote digest to stable
-    if: inputs.confirm == 'promote'
+    name: Promote the accepted digest to stable
+    if: github.repository == 'porkmagus/conanexileslegacy' && github.ref == 'refs/heads/main' && inputs.confirm == 'promote'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment:
-      name: release
+    environment: release
     permissions:
       contents: read
+      actions: read
       packages: write
+    env:
+      SOURCE: ${{ inputs.source_version }}
+      TARGET: ${{ inputs.target_version }}
+      DIGEST: ${{ inputs.expected_digest }}
+      ACCEPTANCE_RUN_ID: ${{ inputs.acceptance_run_id }}
     steps:
-      - name: Validate inputs
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Authorize the exact candidate digest from completed evidence
         env:
-          SOURCE: ${{ inputs.source_version }}
-          TARGET: ${{ inputs.target_version }}
-          DIGEST: ${{ inputs.expected_digest }}
-        run: |
-          set -euo pipefail
-          semver='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
-          if ! printf '%s' "$SOURCE" | grep -Eq "$semver"; then
-            echo "::error::source_version '$SOURCE' is not SemVer"; exit 1
-          fi
-          if ! printf '%s' "$TARGET" | grep -Eq "$semver"; then
-            echo "::error::target_version '$TARGET' is not SemVer"; exit 1
-          fi
-          case "$TARGET" in
-            *-*) echo "::error::target_version must be a stable release, not a prerelease"; exit 1 ;;
-          esac
-          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
-            echo "::error::expected_digest must look like sha256:<64 hex characters>"; exit 1
-          fi
-          echo "SOURCE=$SOURCE" >> "$GITHUB_ENV"
-          echo "TARGET=$TARGET" >> "$GITHUB_ENV"
-          echo "DIGEST=$DIGEST" >> "$GITHUB_ENV"
-
-      - name: Install skopeo (byte-identical retagging)
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release_policy.py authorize
+      - name: Install skopeo
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq skopeo
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@v4
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Verify the candidate digest
+          password: ${{ github.token }}
+      - name: Verify source and copy the digest to the immutable stable tag
         run: |
           set -euo pipefail
-          reference="${IMAGE}:${SOURCE}"
-          # Hash the manifest bytes: the format field can be empty for an index.
-          actual="sha256:$(docker buildx imagetools inspect --raw "$reference" | sha256sum | cut -d' ' -f1)"
-          if [ "$actual" != "$DIGEST" ]; then
-            echo "::error::$reference resolves to $actual, not the expected $DIGEST."
-            echo "Refusing to promote an image that was not the tested one."
-            exit 1
+          tools/release-registry.sh verify "${IMAGE}:${SOURCE}" "$DIGEST"
+          state="$(tools/release-registry.sh stable "${IMAGE}:${TARGET}" "$DIGEST")"
+          if [[ "$state" == vacant ]]; then
+            tools/release-registry.sh copy "${IMAGE}:${TARGET}" "${IMAGE}@${DIGEST}"
           fi
-          echo "$reference resolves to the expected digest"
-
-      - name: Refuse to retag over a different image
-        run: |
-          set -euo pipefail
-          reference="${IMAGE}:${TARGET}"
-          error_file="$(mktemp)"
-          if docker buildx imagetools inspect --raw "$reference" >"$error_file" 2>&1; then
-            existing="sha256:$(sha256sum < "$error_file" | cut -d' ' -f1)"
-            if [ "$existing" = "$DIGEST" ]; then
-              echo "$reference already points at this digest; nothing to change"
-              echo "ALREADY_PROMOTED=true" >> "$GITHUB_ENV"
-              exit 0
-            fi
-            echo "::error::$reference already exists with digest $existing."
-            echo "Stable tags are immutable; publish a new version instead."
-            exit 1
-          fi
-          if grep -qiE 'manifest unknown|not found|name unknown' "$error_file"; then
-            echo "$reference does not exist yet; promoting"
-            echo "ALREADY_PROMOTED=false" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          echo "::error::Cannot determine whether $reference exists; refusing to promote."
-          cat "$error_file"
-          exit 1
-
-      - name: Promote the digest to the stable tag
-        if: env.ALREADY_PROMOTED != 'true'
-        run: |
-          set -euo pipefail
-          # skopeo copies the manifest bytes; `imagetools create` would wrap a
-          # single-manifest image in a new index and change the digest.
-          skopeo copy --all \
-            "docker://${IMAGE}@${DIGEST}" \
-            "docker://${IMAGE}:${TARGET}"
-          actual="sha256:$(skopeo inspect --raw "docker://${IMAGE}:${TARGET}" | sha256sum | cut -d' ' -f1)"
-          if [ "$actual" != "$DIGEST" ]; then
-            echo "::error::promotion produced $actual instead of $DIGEST"
-            exit 1
-          fi
-          echo "::notice::${IMAGE}:${TARGET} now points at ${DIGEST}"
-
       - name: Point latest at the same digest
         if: inputs.publish_latest
-        run: |
-          set -euo pipefail
-          skopeo copy --all \
-            "docker://${IMAGE}@${DIGEST}" \
-            "docker://${IMAGE}:latest"
-          actual="sha256:$(skopeo inspect --raw "docker://${IMAGE}:latest" | sha256sum | cut -d' ' -f1)"
-          if [ "$actual" != "$DIGEST" ]; then
-            echo "::error::latest resolves to $actual instead of $DIGEST"
-            exit 1
-          fi
-          echo "::notice::${IMAGE}:latest now points at ${DIGEST}"
-
+        run: tools/release-registry.sh copy "${IMAGE}:latest" "${IMAGE}@${DIGEST}"
       - name: Record the promotion
         env:
           PUBLISH_LATEST: ${{ inputs.publish_latest }}
         run: |
           set -euo pipefail
           mkdir -p release
-          printf '{"image":"%s","source_version":"%s","target_version":"%s","digest":"%s","latest":%s,"promoted_at":"%s"}\n' \
-            "$IMAGE" "$SOURCE" "$TARGET" "$DIGEST" \
+          printf '{"image":"%s","source_version":"%s","target_version":"%s","digest":"%s","acceptance_run_id":%s,"latest":%s,"promoted_at":"%s"}\n' \
+            "$IMAGE" "$SOURCE" "$TARGET" "$DIGEST" "$ACCEPTANCE_RUN_ID" \
             "$PUBLISH_LATEST" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > release/promotion.json
           {
-            echo "### Promoted"
-            echo
-            echo '```'
-            echo "$IMAGE:$TARGET  ->  $DIGEST"
-            if [ "$PUBLISH_LATEST" = "true" ]; then
-              echo "$IMAGE:latest    ->  $DIGEST"
+            printf '### Promoted\n\n'
+            printf 'Stable `%s:%s` points to `%s`.\n' "$IMAGE" "$TARGET" "$DIGEST"
+            if [[ "$PUBLISH_LATEST" == true ]]; then
+              printf '`latest` also points to this digest.\n'
             fi
-            echo '```'
-            echo
-            echo "The image labels still record the version it was *built* as ($SOURCE)."
-            echo "That is intentional: the tag records the release decision, the label"
-            echo "records the build. Note the mapping in the release notes."
+            printf 'Acceptance run ID `%s`.\n' "$ACCEPTANCE_RUN_ID"
           } >> "$GITHUB_STEP_SUMMARY"
-
       - name: Upload promotion metadata
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: promotion-${{ env.TARGET }}
+          name: promotion-${{ env.TARGET }}-${{ github.run_attempt }}
           path: release/promotion.json
-          retention-days: 365
+          if-no-files-found: error
+          retention-days: 90

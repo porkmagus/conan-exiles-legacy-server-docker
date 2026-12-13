@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import socket
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -66,6 +67,7 @@ class Snapshot:
     uptime: float | None = None
     ready: bool | None = None
     a2s_up: bool | None = None
+    a2s_identity_matches: bool | None = None
     a2s_age: float | None = None
     a2s_latency: float | None = None
     players: int | None = None
@@ -77,6 +79,7 @@ class Snapshot:
     maintenance_due: float | None = None
     mods_active: int | None = None
     mods_pending: int | None = None
+    workshop: Mapping[str, int] = field(default_factory=dict)
     backup_last_at: float | None = None
     backup_last_ok: bool | None = None
     backup_last_bytes: int | None = None
@@ -102,6 +105,7 @@ class Snapshot:
             "uptime": self.uptime,
             "ready": self.ready,
             "a2s_up": self.a2s_up,
+            "a2s_identity_matches": self.a2s_identity_matches,
             "a2s_age": self.a2s_age,
             "a2s_latency": self.a2s_latency,
             "players": self.players,
@@ -113,6 +117,7 @@ class Snapshot:
             "maintenance_due": self.maintenance_due,
             "mods_active": self.mods_active,
             "mods_pending": self.mods_pending,
+            "workshop": dict(self.workshop),
             "backup_last_at": self.backup_last_at,
             "backup_last_ok": self.backup_last_ok,
             "backup_last_bytes": self.backup_last_bytes,
@@ -325,6 +330,18 @@ def _parse_local_iso(value: Any) -> float | None:
         return None
 
 
+_WORKSHOP_GAUGES = {
+    "requested": "Items requested in the current or last Workshop selection.",
+    "resolved": "Verified items in the activated Workshop selection.",
+    "cached": "Items reused from a locally verified source.",
+    "downloaded": "Items fetched for this Workshop selection.",
+    "failed": "Workshop items that failed or were skipped.",
+    "transfer_total": "Items planned for transfer.",
+    "transfer_done": "Items with completed content transfers.",
+    "activated_paks": "PAK files in the activated Workshop selection.",
+}
+
+
 def collect(
     paths: Paths,
     *,
@@ -376,13 +393,18 @@ def collect(
         ids = mods_state.get("ids")
         if isinstance(ids, list):
             mods_active = len(ids)
-        plan = mods_state.get("plan")
-        if isinstance(plan, dict) and plan.get("has_changes") is not None:
+        mod_plan = mods_state.get("plan")
+        if isinstance(mod_plan, dict) and mod_plan.get("has_changes") is not None:
             mods_pending = sum(
-                len(plan.get(key) or [])
+                len(mod_plan[key])
                 for key in ("added", "removed", "changed", "reordered")
-                if isinstance(plan.get(key), list)
+                if isinstance(mod_plan.get(key), list)
             )
+    startup = state.get("startup")
+    workshop = {
+        key: startup[key] for key in _WORKSHOP_GAUGES
+        if isinstance(startup, dict) and type(startup.get(key)) is int and 0 <= startup[key] <= 2**53
+    }
 
     backups = _backup_summary(paths, state)
 
@@ -405,7 +427,9 @@ def collect(
         build=str(state.get("build")) if state.get("build") else None,
         uptime=uptime,
         ready=ready,
-        a2s_up=bool(health_ok) if checked_at is not None else None,
+        a2s_up=state.get("query_reachable", bool(health_ok)) if checked_at is not None else None,
+        a2s_identity_matches=state.get("query_identity_matches")
+        if isinstance(state.get("query_identity_matches"), bool) else None,
         a2s_age=a2s_age,
         a2s_latency=float(latency) if latency is not None else None,
         players=players,
@@ -417,6 +441,7 @@ def collect(
         maintenance_due=float(plan["due_at"]) if plan and isinstance(plan.get("due_at"), (int, float)) else None,
         mods_active=mods_active,
         mods_pending=mods_pending,
+        workshop=_freeze(workshop),
         backup_last_at=backups.get("last_at"),
         backup_last_ok=backups.get("last_ok"),
         backup_last_bytes=backups.get("last_bytes"),
@@ -510,6 +535,7 @@ class _Collector:
             ("conand_uptime_seconds", "Seconds since the runtime started.", s.uptime),
             ("conand_state_file_age_seconds", "Age of the runtime state file.", s.state_age),
             ("conand_a2s_up", "1 when the last A2S query succeeded.", s.a2s_up),
+            ("conand_a2s_identity_matches", "1 when the query reports the configured server name.", s.a2s_identity_matches),
             ("conand_a2s_latency_seconds", "Latency of the last A2S query.", s.a2s_latency),
             ("conand_a2s_checked_age_seconds", "Age of the last A2S query.", s.a2s_age),
             ("conand_players", "Players reported by the last A2S query (omitted when unknown).", s.players),
@@ -518,7 +544,7 @@ class _Collector:
             ("conand_recent_crashes", "Crashes inside the crash-brake window.", s.crashes),
             ("conand_next_restart_timestamp_seconds", "Next scheduled restart, Unix seconds.", s.next_restart),
             ("conand_maintenance_due_timestamp_seconds", "When the pending maintenance plan is due, Unix seconds.", s.maintenance_due),
-            ("conand_mods_active", "Active .pak files in the running mod generation.", s.mods_active),
+            ("conand_mods_active", "Workshop item count in the recorded mod generation.", s.mods_active),
             ("conand_mods_pending_changes", "Mod changes detected but not yet applied.", s.mods_pending),
             ("conand_backup_last_success_timestamp_seconds", "Unix time of the newest local archive.", s.backup_last_at),
             ("conand_backup_last_duration_seconds", "Duration of the last backup operation.", s.backup_last_duration),
@@ -529,6 +555,8 @@ class _Collector:
             family = self._gauge(name, doc, value)
             if family is not None:
                 yield family
+        for key, value in s.workshop.items():
+            yield self._gauge(f"conand_workshop_{key}", _WORKSHOP_GAUGES[key], value)
         if s.backup_last_at is not None:
             age = max(0.0, time.time() - s.backup_last_at)
             family = self._gauge("conand_backup_age_seconds", "Age of the newest local archive.", age)
@@ -621,6 +649,32 @@ class _Collector:
 # --------------------------------------------------------------------------
 # server
 # --------------------------------------------------------------------------
+class _BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    request_queue_size = 8
+
+    def __init__(self, bind: str, port: int, handler: type[BaseHTTPRequestHandler]) -> None:
+        self.address_family = socket.AF_INET6 if ":" in bind else socket.AF_INET
+        self._slots = threading.BoundedSemaphore(8)
+        super().__init__((bind, port), handler)
+
+    def process_request(self, request, client_address) -> None:
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
 class MetricsServer:
     """A tiny read-only HTTP server for ``GET /metrics``."""
 
@@ -685,7 +739,7 @@ class MetricsServer:
                 log.debug("metrics request", line=format % args)
 
         try:
-            server = ThreadingHTTPServer((self.bind, self.port), Handler)
+            server = _BoundedHTTPServer(self.bind, self.port, Handler)
         except OSError as error:
             self.log.error(
                 "cannot start the metrics endpoint; the game is unaffected",
@@ -694,8 +748,6 @@ class MetricsServer:
                 reason=str(error),
             )
             return False
-        server.daemon_threads = True
-        server.request_queue_size = 8
         self._server = server
         self._thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.5}, name="metrics-http", daemon=True)
         self._thread.start()

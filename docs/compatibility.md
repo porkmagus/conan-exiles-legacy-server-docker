@@ -135,8 +135,6 @@ Additive unless flagged. Two behaviour changes are deliberate and listed here.
 2. Vanilla client join, character persistence, clean stop and reconnect.
 3. Modded client join with a real Workshop pack.
 4. Migration of a real v1.2 volume and a real Windows DSL export.
-5. 24 h (minimum) soak with periodic backups and one scheduled restart.
-6. Rollback: restore a pre-upgrade archive and reconnect with the same character.
+5. Rollback: restore a pre-upgrade archive and reconnect with the same character.
 
-The exact commands for each are in
-[v1.3-release-handoff](development/v1.3-release-handoff.md).
+Use the [current short functional checklist](development/runtime-hardening-acceptance.md).

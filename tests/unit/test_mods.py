@@ -556,8 +556,8 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
             assert counted == {"hash": 0, "copy": 0, "write": 2}, counted
             return
 
-        mods.sync_with_plan(selection)  # cold: one scan hash and one verified copy per pak
-        assert counted == {"hash": count, "copy": count, "write": 3}, counted
+        mods.sync_with_plan(selection)  # cold: one scan, one generation copy and one durable copy
+        assert counted == {"hash": count, "copy": 2 * count, "write": 3}, counted
 
         counted.update(hash=0, copy=0, write=0)
         mods.sync_with_plan(selection)  # warm: one verification pass, no copies
@@ -569,13 +569,11 @@ def test_algorithmic_work_counts_scale_linearly(paths, fake_steam, make_settings
         original = victim.read_bytes()
         flip_byte(victim)
         counted.update(hash=0, copy=0, write=0)
-        # One repaired pak and nothing else: every other file was proven during
-        # planning and is read from the retained generation, never re-copied.
-        # The extra three hashes are the aborted identity check that found the
-        # damage, the staging scan of the one downloaded pak and its target
-        # verification - bounded, not proportional to a rescan of the pack.
+        # Repair the modified PAK from the verified durable copy. The two
+        # extra hashes are that copy and the bad target check during placement.
         mods.sync_with_plan(selection)
-        assert counted == {"hash": count + 3, "copy": 1, "write": 1}, counted
+        assert counted == {"hash": count + 2, "copy": 1, "write": 1}, counted
+        assert fake_steam.workshop_calls == [ids]
         assert victim.read_bytes() == original
     finally:
         mods_module._hash_stable = real_hash
@@ -622,3 +620,18 @@ def test_workshop_download_scans_missing_items_once(paths, make_settings, log, t
     client._invoke = fake_invoke  # type: ignore[method-assign]
     client.workshop_download((111, 222), install_dir)
     assert scans == [(111, 222)]
+
+
+def test_staged_noop_rejects_manual_same_size_edit_before_activation(paths, fake_steam, make_settings, log):
+    manager = ModManager(make_settings(), paths, fake_steam, log)
+    selected = ModSelection(managed=True, ids=(111,))
+    generation = manager.sync(selected)
+    plan = manager.stage(selected)
+    assert plan.no_work
+    pak = generation.directory / "111" / generation.files[0].relative_path
+    before = pak.stat()
+    flip_byte(pak)
+    os.utime(pak, ns=(before.st_atime_ns, before.st_mtime_ns))
+    with pytest.raises(ModsError, match="active generation changed"):
+        manager.finish_plan(plan)
+    assert paths.modlist.read_text().splitlines() == generation.modlist_lines()

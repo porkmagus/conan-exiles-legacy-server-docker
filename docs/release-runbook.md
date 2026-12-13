@@ -1,17 +1,17 @@
 # Release runbook
 
-The exact sequence for the maintainer. Nothing here is automated end to end on
-purpose: every irreversible step (public package, stable tag, `latest`) is a
-human action with a check before it.
+The owner reviews and approves publication, promotion and changes to `latest`.
+Use the [release evidence policy](development/release-evidence-policy.md) for
+required records and repository settings.
 
 ## 0. Once, before the first release
 
 | Task | Where | Why |
 | --- | --- | --- |
 | **Enable Issues** | Settings → Features → Issues | The support templates and README support links assume the tracker exists. It is currently **disabled**, which is why the README points at the repository rather than `/issues`. |
-| Create the `release` environment | Settings → Environments → `release` → required reviewers: yourself | The publish and promote workflows run only after that approval. |
+| Configure the `release` environment | Settings → Environments → `release` | Restrict dispatches to `main` and require reviewer approval. Review the self-review setting and reviewer availability before dispatch. An exception to independent approval is an owner policy decision. |
 | Decide on Discussions | Settings → Features | Optional. Code of conduct/support questions can live there instead of issues. |
-| Protect `main` | Settings → Branches | Recommended: require the CI checks, no force pushes. |
+| Protect `main` | Settings → Branches | Require review and CI checks. Disable force pushes. |
 | Confirm GHCR namespace | Packages | The first publish creates the package as **private**; making it public is a separate manual step. |
 | Repository About | Settings → General | Paste the description and topics below. |
 | Social preview | Settings → General → Social preview | Upload a 1280×640 image if one exists; GitHub builds a text card otherwise. No asset is shipped with the repository. |
@@ -26,8 +26,14 @@ Suggested topics:
 
 ## 1. Prepare the version
 
+Repository owners configure a required PR review and required CI on `main`,
+restrict direct pushes and bypasses, and restrict the `release` environment
+to `main` with required reviewer approval and self-review prevention.
+Review current settings before dispatching a package-writing workflow.
+[Release evidence policy](development/release-evidence-policy.md).
+
 1. `src/cond/__init__.py` → `__version__ = "X.Y.Z"` (or keep it if the candidate
-   is a pure rebuild).
+   is a pure rebuild). Update the README source runtime badge in the same PR.
 2. `CHANGELOG.md` → move `Unreleased` items under the version, date them.
 3. Commit through a PR into `main` and let CI go green.
 
@@ -53,8 +59,8 @@ The job:
 
 **Record the digest.** Everything downstream is keyed to it.
 
-Pushing a tag like `vX.Y.Z-rc.1` triggers the same workflow, with the version
-taken from the tag.
+Dispatch candidate builds from `main` after CI succeeds on its exact commit.
+Record the candidate run ID together with the digest.
 
 ## 3. Make it pullable
 
@@ -94,7 +100,12 @@ Then, on a disposable host with a Legacy client:
 - [ ] `conand backup`, `conand restore --yes` on a stopped server (G9)
 - [ ] Kill the game process twice; it comes back (G7)
 
-Write the evidence into the release notes. If a gate is skipped, say so there.
+Record the digest, build and results for the short functional checks in a
+sanitized evidence link. Dispatch **Accept release artifact** on `main` with
+the candidate run ID, digest, evidence link and completed checks. The workflow
+checks the exact digest's provenance, SBOM and smoke behavior, then records an
+acceptance run ID. Record incomplete checks explicitly and wait for the required
+short checks before accepting the artifact.
 
 ## 5. Promote
 
@@ -104,11 +115,13 @@ Actions → **Promote release** → *Run workflow*:
 | --- | --- |
 | source_version | `X.Y.Z-rc.1` |
 | expected_digest | the digest from step 2 |
+| acceptance_run_id | successful acceptance run ID from step 4 |
 | target_version | `X.Y.Z` |
 | publish_latest | `true` only if this is the release you want new users to get |
 | confirm | `promote` |
 
-The job verifies that `source_version` still resolves to `expected_digest`, then
+The job verifies completed acceptance and candidate evidence for the digest,
+then confirms that `source_version` still resolves to `expected_digest` and
 copies that manifest to the target tag with `skopeo` and re-checks the result.
 The copy is byte-identical, so the stable tag carries the same digest you pasted;
 `imagetools create` is deliberately not used because it wraps a single-manifest
@@ -123,6 +136,9 @@ Result:
   was built. That is intentional: the **tag** records the release decision, the
   **label** records the build. Note the mapping in the release.
 
+The **Retag latest** dispatch also requires the successful acceptance run ID
+for the exact digest being retagged.
+
 ## 6. Publish the release
 
 Use [release-notes-template.md](release-notes-template.md). Include:
@@ -134,9 +150,6 @@ Use [release-notes-template.md](release-notes-template.md). Include:
 
 ## 7. After publication
 
-- Update the README release status block, the version badge and the "v1.1"
-  markers; the follow-up checklist is in
-  [development/v1.1-release-handoff.md](development/v1.1-release-handoff.md).
 - Keep `latest` a valid, moving tag with the **Retag latest** workflow when you
   want new users to get the current tested digest without a version number. It
   copies the digest; it never builds or moves a stable version tag.

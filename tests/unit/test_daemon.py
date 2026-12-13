@@ -190,7 +190,10 @@ def test_failed_update_does_not_launch_a_half_written_install(prepared, make_set
     assert prepared.update_journal.exists(), "journal must stay for the next start"
 
 
-def test_fresh_install_downloads_and_verifies(prepared, make_settings, log):
+def test_fresh_install_downloads_and_verifies(prepared, make_settings, log, monkeypatch):
+    # This fixture uses a fake depot. Check the low-space refusal separately
+    # so this launch regression can run on a small disposable CI filesystem.
+    monkeypatch.setattr(daemon_module, "free_gb", lambda _path: 11.0)
     for path in (prepared.exe, prepared.manifest, prepared.marker):
         path.unlink()
     steam = FakeSteam(prepared, installed=None, available="1234567")
@@ -200,6 +203,20 @@ def test_fresh_install_downloads_and_verifies(prepared, make_settings, log):
     assert steam.update_calls == ["1234567"]
     assert prepared.marker.read_text().strip() == "1234567"
     stop(daemon, thread)
+
+
+def test_fresh_install_refuses_insufficient_space(prepared, make_settings, log, monkeypatch):
+    for path in (prepared.exe, prepared.manifest, prepared.marker):
+        path.unlink()
+    monkeypatch.setattr(daemon_module, "free_gb", lambda _path: 9.0)
+    steam = FakeSteam(prepared, installed=None, available="1234567")
+    daemon = build_daemon(prepared, make_settings(), log, steam)
+    assert daemon.serve() == 1
+    state = read_state(prepared)
+    assert state is not None and state.state == State.FAILED.value
+    assert "9.0GiB available, 10GiB required" in state.message
+    assert not prepared.exe.exists()
+    assert not prepared.marker.exists()
 
 
 def test_steam_offline_with_a_verified_install_keeps_running(prepared, make_settings, log, fake_steam):
@@ -259,7 +276,7 @@ def test_second_launch_is_refused(prepared, make_settings, log, fake_steam):
     daemon._stop_game("test")
 
 
-def test_mods_failure_keeps_the_previous_modlist_and_still_runs(prepared, make_settings, log, fake_steam):
+def test_failed_explicit_mod_selection_preserves_previous_data_and_blocks_launch(prepared, make_settings, log, fake_steam):
     prepared.mods_dir.mkdir(parents=True, exist_ok=True)
     prepared.modlist.write_text("Z:/previous.pak\n", encoding="utf-8")
 
@@ -269,11 +286,14 @@ def test_mods_failure_keeps_the_previous_modlist_and_still_runs(prepared, make_s
     fake_steam.workshop_download = failing  # type: ignore[method-assign]
     settings = make_settings(mods=ModSelection(managed=True, ids=(111,)))
     daemon = build_daemon(prepared, settings, log, fake_steam)
-    thread = start(daemon)
-    wait_for(prepared, lambda value: value.state == State.READY.value)
+    assert daemon.serve() != 0
+    state = read_state(prepared)
+    assert state.state == State.FAILED.value
+    assert state.mods_state["requested_ids"] == [111]
+    assert state.mods_state["result"] == "failed"
+    assert daemon.child is None
     assert prepared.modlist.read_text() == "Z:/previous.pak\n"
-    assert "keeping the previous modlist" in read_log(log)
-    stop(daemon, thread)
+    assert "previous modlist preserved" in read_log(log)
 
 
 def test_explicit_empty_selection_clears_active_modlist_on_startup(
@@ -320,13 +340,8 @@ def test_managed_mods_are_active_in_the_state_file(prepared, make_settings, log,
     stop(daemon, thread)
 
 
-def test_signal_handler_requests_a_stop(monkeypatch):
-    daemon = Daemon.__new__(Daemon)
-    daemon.stop_requested = False
-    daemon.stop_signal = None
-    from cond.log import Logger
-
-    daemon.log = Logger("debug")
+def test_signal_handler_requests_a_stop(paths, make_settings, log):
+    daemon = Daemon(make_settings(), paths, log)
     original = signal.getsignal(signal.SIGTERM)
     try:
         daemon._install_signal_handlers()
@@ -712,3 +727,57 @@ class _StubChild:
 
     def signal_group(self, sig: int) -> None:
         return None
+
+
+def test_wrong_query_identity_is_reachable_but_not_ready(prepared, make_settings, log, fake_steam):
+    daemon = build_daemon(prepared, make_settings(server_name="Expected Legacy"), log, fake_steam)
+    daemon.settings.present = frozenset({"SERVER_NAME"})
+    thread = start(daemon)
+    try:
+        state = wait_for(prepared, lambda value: value.query_identity_matches is False)
+        assert state.query_reachable is True
+        assert state.health_ok is False
+        assert state.state != State.READY.value
+        assert state.server_name == "Legacy Test"
+        assert state.players is None
+    finally:
+        stop(daemon, thread, paths=prepared)
+
+
+def test_crash_brake_resume_cannot_bypass_new_selection(prepared, make_settings, log, fake_steam):
+    configured = ModSelection(managed=True, ids=(222,), source="manual")
+    daemon = build_daemon(prepared, make_settings(mods=configured), log, fake_steam)
+    retained = daemon.mod_manager.sync(ModSelection(managed=True, ids=(111,), source="manual"))
+    assert retained is not None
+    fake_steam.workshop_files[222] = []
+    assert "not resumed" in daemon._resume_after_reset()
+    state = read_state(prepared)
+    assert state.mods_state["requested_ids"] == [222]
+    assert state.mods_state["ids"] == [111]
+    assert daemon.child is None
+    assert prepared.modlist.read_text().splitlines() == retained.modlist_lines()
+
+
+def test_maintenance_claim_keeps_another_request_and_reports_invalid_shape(paths, make_settings, log, monkeypatch):
+    import json
+
+    daemon = Daemon(make_settings(), paths, log)
+    path = paths.maintenance_request
+    path.write_text("[]", encoding="utf-8")
+    replace = os.replace
+
+    def racing_writer(source, destination):
+        replace(source, destination)
+        if source == path:
+            path.write_text(json.dumps({"request_id": "next", "action": "cancel"}), encoding="utf-8")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", racing_writer)
+        daemon._consume_request(100.0)
+    assert daemon.state.maintenance_request == {"at": 100.0, "outcome": "invalid"}
+    assert path.exists()
+    daemon._consume_request(101.0)
+    assert daemon.state.maintenance_request == {
+        "id": "next", "action": "cancel", "at": 101.0, "outcome": "nothing-to-cancel",
+    }
+    assert not path.exists()

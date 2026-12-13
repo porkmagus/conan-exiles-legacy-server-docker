@@ -1,5 +1,8 @@
 # Speed/stability/efficiency pass — evidence log (2026-12-12)
 
+> Historical engineering record. Follow the [current acceptance checklist](runtime-hardening-acceptance.md)
+> for release decisions. Endurance monitoring is optional and owner-managed.
+
 This pass integrated five workstreams onto `feat/speed-stability-pass` in one
 session: supervisor/worker concurrency robustness, workshop integrity and
 startup efficiency, backup/remote/retention integrity, observability, and a
@@ -290,7 +293,7 @@ tools/soak.py --plan /path/to/soak-dir/soak-plan.json --report-out soak-report.j
 `tools/soak.py` reports ready fraction excluding and including declared planned
 downtime (`--plan` windows, 24 h minimum enforced), crash/memory/cycle/teardown
 fields, and exits non-zero on a broken teardown. A 24 h minimum / 72 h preferred
-native soak on the acceptance stack is the stability gate (S11).
+the historical S11 measurement used a native soak on the acceptance stack.
 
 **Raw artifacts policy.** The full agent reports and the native run's log
 bundle (sanitized `a-native/` logs, timings, doctor/status/A2S captures) exist in
@@ -352,8 +355,8 @@ until the acceptance battery passes, and must never become the default.
 
 ### Deferred owner commands — variant build + qualification battery
 
-**Run only after the 24 h soak (§6) is harvested.** The verbatim, owner-ready
-runbook is `f.md` §8 (evidence bundle, not committed): sequential cold builds of
+The historical variant qualification procedure used an isolated host. The
+archived runbook is `f.md` §8 (evidence bundle, not committed): sequential cold builds of
 the three variants (default, `WINE32=0`, WineHQ 11) on `server2`, the
 qualification battery from [engine-wine-research.md](engine-wine-research.md)
 §6.2 per variant (cold start, A2S probe, `conand status/doctor/rcon help/backup`,

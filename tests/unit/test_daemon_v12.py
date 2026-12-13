@@ -57,8 +57,8 @@ def test_crash_brake_survives_an_external_restart(paths: Paths, make_settings, l
         time.sleep(0.02)
     assert second.state.state == State.DEGRADED.value
     assert second.child is None
-    state = read_state(paths)
-    assert state is not None and state.brake is not None and state.brake["locked"] is True
+    state = wait_for(paths, lambda value: value.brake is not None and value.brake["locked"])
+    assert state.brake["locked"] is True
     assert "crash-loop brake is engaged" in log.stream.getvalue()
     # The persisted lock is still there: the restart did not reset it.
     assert json.loads(paths.crash_state.read_text(encoding="utf-8"))["locked"] is True

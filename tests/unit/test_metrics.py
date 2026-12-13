@@ -412,3 +412,27 @@ def test_endpoint_bind_failure_is_not_fatal(paths, log):
     server = MetricsServer("203.0.113.1", 1, lambda: b"", log)
     assert server.start() is False
     assert "game is unaffected" in log.stream.getvalue()
+
+
+def test_workshop_metrics_keep_selection_transfer_and_pak_totals_distinct(paths):
+    state_file(
+        paths,
+        query_reachable=True,
+        query_identity_matches=False,
+        health_ok=False,
+        maintenance={"state": "waiting", "due_at": 1234},
+        mods_state={"ids": list(range(49)), "plan": {"has_changes": True, "added": list(range(5))}},
+        startup={"requested": 49, "resolved": 49, "cached": 44, "downloaded": 5, "failed": 0,
+                 "transfer_total": 5, "transfer_done": 5, "activated_paks": 54},
+    )
+    metrics = {name: samples[0][1] for name, samples in parse(render(collect(paths)).decode()).items()}
+    assert metrics["conand_a2s_up"] == 1
+    assert metrics["conand_a2s_identity_matches"] == 0
+    assert metrics["conand_maintenance_active"] == 1
+    assert metrics["conand_mods_active"] == 49
+    assert metrics["conand_workshop_requested"] == 49
+    assert metrics["conand_workshop_resolved"] == 49
+    assert metrics["conand_workshop_cached"] == 44
+    assert metrics["conand_workshop_transfer_done"] == 5
+    assert metrics["conand_workshop_failed"] == 0
+    assert metrics["conand_workshop_activated_paks"] == 54

@@ -201,3 +201,86 @@ def test_retention_is_scoped_and_opt_in(tmp_path, store):
     assert len(remaining) == 1
     assert remaining[0] in {info.backup_id, second.backup_id}
     assert result.deleted[0].backup_id != remaining[0]
+
+
+@pytest.mark.parametrize("manifest_accepted", [False, True], ids=["object-only", "lost-manifest-ack"])
+def test_encrypted_upload_survives_a_killed_transfer_owner(tmp_path, store, manifest_accepted):
+    import json
+    import shutil
+    import signal
+    import subprocess
+    import sys
+    import time
+    from dataclasses import asdict
+
+    from cond.encryption import AgeCipher
+    from cond.envcfg import EncryptionSettings
+    from cond.remotequeue import STATE_RUNNING, STATE_UPLOADED, RemoteQueue, RemoteUploader
+
+    if shutil.which("age") is None or shutil.which("age-keygen") is None:
+        pytest.skip("the process-death test requires age and age-keygen")
+    paths, info, _, log = build_backup(tmp_path)
+    identity = tmp_path / "disposable.age-key"
+    subprocess.run(["age-keygen", "-o", str(identity)], check=True, capture_output=True)
+    recipient = subprocess.check_output(["age-keygen", "-y", str(identity)], text=True).strip()
+    plan = tmp_path / "transfer.json"
+    plan.write_text(json.dumps({
+        "remote": asdict(store.settings),
+        "paths": {key: str(getattr(paths, key)) for key in ("root", "wine", "backups", "run")},
+        "recipient": recipient,
+        "manifest_accepted": manifest_accepted,
+    }))
+    queue = RemoteQueue(paths.remote_queue, log)
+    op = queue.enqueue(info)
+    assert op is not None
+    child = subprocess.run(
+        [sys.executable, "-c", """
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+from cond.encryption import AgeCipher
+from cond.envcfg import EncryptionSettings, RemoteSettings
+from cond.log import Logger
+from cond.paths import Paths
+from cond.remote import S3Store
+from cond.remotequeue import RemoteQueue, RemoteUploader
+
+class InterruptedStore(S3Store):
+    def put_manifest(self, manifest, **kwargs):
+        if config["manifest_accepted"]:
+            super().put_manifest(manifest, **kwargs)
+        os.kill(os.getpid(), signal.SIGKILL)
+
+config = json.loads(Path(sys.argv[1]).read_text())
+paths = Paths(**{key: Path(path) for key, path in config["paths"].items()})
+remote = RemoteSettings(**config["remote"])
+log = Logger("debug")
+queue = RemoteQueue(paths.remote_queue, log)
+cipher = AgeCipher(EncryptionSettings(enabled=True, recipient=config["recipient"]), log)
+RemoteUploader(remote, paths, log, queue, InterruptedStore(remote, log), cipher).tick()
+""", str(plan)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert child.returncode == -signal.SIGKILL, child.stdout + child.stderr
+    active = queue.load()[0]
+    assert active.state == STATE_RUNNING
+    assert active.prepared is not None and active.prepared.encrypted
+    staged = paths.remote_work / f"upload-{op.op_id}.age"
+    digest = sha256_file(staged)
+    assert digest == active.prepared.stored_sha256
+    key = store.key(op.backup_id, active.prepared.archive_name)
+    before = store.head(key)
+    assert before is not None and before.sha256 == digest
+    assert (store.read_manifest(op.backup_id, required=False) is not None) == manifest_accepted
+
+    restarted = RemoteQueue(paths.remote_queue, log)
+    cipher = AgeCipher(EncryptionSettings(enabled=True, recipient=recipient), log)
+    assert RemoteUploader(store.settings, paths, log, restarted, store, cipher).tick(time.time() + 1)
+    assert restarted.load()[0].state == STATE_UPLOADED
+    assert restarted.load()[0].attempts == 2
+    assert not staged.exists()
+    assert store.head(key) == before
+    assert store.read_manifest(op.backup_id) == active.prepared
+    assert store.verify_manifest(active.prepared, deep=True, work=tmp_path)["checksum"] == "downloaded"

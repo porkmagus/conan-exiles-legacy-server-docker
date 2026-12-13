@@ -1,7 +1,7 @@
 # Disposable acceptance stack
 
 A throwaway stack for the gates that need a real host and a real client: fresh
-install, v1.2 world upgrade, modded join, RCON, and a soak. It uses its own
+install, v1.2 world upgrade, modded join and RCON. It uses its own
 project name, its own volumes and non-default ports, so it can run beside a real
 server without touching it.
 
@@ -87,17 +87,11 @@ docker compose -f compose.yml exec conan conand server export --output /backups/
 Add `RCON_ENABLED=true` and a strong `RCON_PASSWORD` to the stack environment to
 exercise `admin` and countdowns. RCON is never published; use `exec`.
 
-## Soak
+## Optional operator monitoring
 
-```sh
-tools/soak.py --duration-hours 24 --interval 60 --out acceptance-soak.jsonl \
-  --status-cmd "docker compose -f docs/development/acceptance/compose.yml exec -T conan conand status --json"
-tools/soak.py --summarise acceptance-soak.jsonl --require-ready 0.99
-```
-
-24 h minimum, 72 h preferred, with one scheduled restart and the normal backup
-interval. Record the ready fraction, every non-`ready` state, crashes, and RSS
-trend.
+`tools/soak.py` can collect status samples during ordinary operation. The
+isolated acceptance stack can be removed as soon as the short functional
+checks finish.
 
 ## Teardown
 

@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ from typing import Any
 from . import __version__
 from .envcfg import RemoteSettings
 from .errors import RemoteError
+from .fsutil import sha256_file as sha256_file
 from .log import Logger
 
 MANIFEST_NAME = "manifest.json"
@@ -72,7 +74,7 @@ def object_key(prefix: str, backup_id: str, name: str) -> str:
     """Build one validated key. Nothing from a remote listing reaches a path."""
     if not prefix or prefix.startswith("/") or prefix.endswith("/") or ".." in prefix.split("/"):
         raise RemoteError("the configured remote prefix is not safe to use")
-    if not ARCHIVE_NAME_RE.match(name):
+    if not ARCHIVE_NAME_RE.fullmatch(name):
         raise RemoteError(f"refusing to build an object key from {name!r}")
     return f"{prefix}/{parse_backup_id(backup_id)}/{name}"
 
@@ -134,18 +136,20 @@ class RemoteManifest:
             raise RemoteError(f"remote manifest is not valid JSON: {error}") from None
         if not isinstance(payload, dict):
             raise RemoteError("remote manifest is not an object")
-        if int(payload.get("schema", 0)) != MANIFEST_SCHEMA:
+        if payload.get("schema") != MANIFEST_SCHEMA:
             raise RemoteError(
                 f"unsupported remote manifest schema {payload.get('schema')!r}",
                 hint="this runtime can only read manifests written by the same or an older version",
             )
         backup_id = parse_backup_id(str(payload.get("backup_id") or ""))
         archive_name = str(payload.get("archive_name") or "")
-        if not ARCHIVE_NAME_RE.match(archive_name):
+        if not ARCHIVE_NAME_RE.fullmatch(archive_name) or not archive_name.endswith(
+            (ARCHIVE_SUFFIX, ARCHIVE_SUFFIX + ".age")
+        ):
             raise RemoteError(f"remote manifest names an unsafe archive {archive_name!r}")
         archive_sha = str(payload.get("archive_sha256") or "")
         stored_sha = str(payload.get("stored_sha256") or "")
-        if not SHA256_RE.match(archive_sha) or not SHA256_RE.match(stored_sha):
+        if not SHA256_RE.fullmatch(archive_sha) or not SHA256_RE.fullmatch(stored_sha):
             raise RemoteError("remote manifest has an invalid checksum")
         try:
             archive_size = int(payload.get("archive_size") or 0)
@@ -158,7 +162,12 @@ class RemoteManifest:
         if encryption is not None and not isinstance(encryption, dict):
             raise RemoteError("remote manifest has an invalid encryption block")
         mod_ids: list[int] = []
-        for value in payload.get("mod_ids") or []:
+        mods = payload.get("mod_ids")
+        if mods is None:
+            mods = []
+        if not isinstance(mods, list):
+            raise RemoteError("remote manifest has an invalid mod list")
+        for value in mods:
             try:
                 mod_ids.append(int(value))
             except (TypeError, ValueError):
@@ -185,12 +194,26 @@ class RemoteManifest:
         return bool(self.encryption)
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+class _ObjectMissing(RemoteError):
+    """An explicit object-not-found response from the provider."""
+
+
+def archive_check(manifest: RemoteManifest, remote: RemoteObject | None) -> tuple[str, str]:
+    """Classify a HEAD result consistently for verification and retention."""
+    subject = f"the archive object for {manifest.backup_id}"
+    if remote is None:
+        return "missing", f"{subject} is missing"
+    if remote.size != manifest.stored_size:
+        return "mismatch", f"{subject} has the wrong size ({remote.size} != {manifest.stored_size})"
+    if remote.sha256 is None:
+        return "manifest-only", f"{subject} has no checksum in its metadata"
+    if remote.sha256 != manifest.stored_sha256:
+        return "mismatch", f"{subject} has the wrong checksum in its metadata"
+    return "metadata", ""
+
+
+def _matches(remote: RemoteObject, sha256: str | None, size: int | None) -> bool:
+    return sha256 is not None and remote.sha256 == sha256 and remote.size == size
 
 
 class S3Store:
@@ -336,6 +359,15 @@ class S3Store:
             "conand-version": __version__,
         }
         started = time.monotonic()
+        existing = self.head(key)
+        if existing is not None and _matches(existing, sha256, size):
+            self.log.info("remote object already complete", key=key)
+            return existing
+        if existing is not None:
+            hint = "refusing to overwrite a different backup or accept a size-only match"
+            if self._conditional is False:
+                hint += "; conditional writes are unavailable"
+            raise RemoteError(f"{key} already exists with different content", hint=hint)
         if size > self._part_size:
             self._put_multipart(key, path, metadata, sha256=sha256, size=size)
         else:
@@ -346,7 +378,7 @@ class S3Store:
                 f"{key} is missing immediately after upload",
                 hint="the provider acknowledged the write but the object is not readable; retry",
             )
-        if remote.size != size or (remote.sha256 and remote.sha256 != sha256):
+        if not _matches(remote, sha256, size):
             raise RemoteError(
                 f"{key} does not match what was uploaded",
                 hint="the provider stored a different object; refusing to treat the upload as complete",
@@ -463,15 +495,10 @@ class S3Store:
             return
         except Exception as error:
             code = _error_code(error)
-            if conditional and code == "PreconditionFailed":
+            if code in {"412", "PreconditionFailed"}:
                 existing = self.head(key)
                 if existing is not None:
-                    same = (
-                        existing.sha256 == expected_sha256
-                        if existing.sha256 and expected_sha256
-                        else expected_size is not None and existing.size == expected_size
-                    )
-                    if same:
+                    if _matches(existing, expected_sha256, expected_size):
                         self.log.info("remote object already complete", key=key)
                         return
                     raise RemoteError(
@@ -495,8 +522,6 @@ class S3Store:
                 )
                 return
             raise _remote_error(error, key) from None
-        if self._conditional is None:
-            self._conditional = True
 
     def _put_unconditional(
         self,
@@ -509,12 +534,7 @@ class S3Store:
         """A provider without conditional writes still must not overwrite data."""
         existing = self.head(key)
         if existing is not None:
-            same = (
-                existing.sha256 == expected_sha256
-                if existing.sha256 and expected_sha256
-                else expected_size is not None and existing.size == expected_size
-            )
-            if same:
+            if _matches(existing, expected_sha256, expected_size):
                 self.log.info("remote object already complete", key=key)
                 return
             raise RemoteError(
@@ -529,7 +549,7 @@ class S3Store:
             response = client.get_object(Bucket=self.settings.bucket, Key=key)
         except Exception as error:
             if _error_code(error) in _NOT_FOUND:
-                raise RemoteError(
+                raise _ObjectMissing(
                     f"{key} does not exist",
                     hint="list the remote backups before referencing one",
                 ) from None
@@ -550,6 +570,7 @@ class S3Store:
 
     def get_file(self, key: str, destination: Path, *, max_bytes: int, expected_sha256: str | None = None) -> RemoteObject:
         """Download one object, bounded by its declared size."""
+        destination.parent.mkdir(parents=True, exist_ok=True)
         client = self.client()
         try:
             response = client.get_object(Bucket=self.settings.bucket, Key=key)
@@ -558,12 +579,14 @@ class S3Store:
                 raise RemoteError(f"{key} does not exist") from None
             raise _remote_error(error, key) from None
         body = response["Body"]
-        destination.parent.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         written = 0
-        temporary = destination.with_name(f".{destination.name}.part")
+        temporary: Path | None = None
         try:
-            with open(temporary, "wb") as handle:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=destination.parent, prefix=f".{destination.name}.", suffix=".part", delete=False
+            ) as handle:
+                temporary = Path(handle.name)
                 for chunk in body.iter_chunks(CHUNK):
                     written += len(chunk)
                     if written > max_bytes:
@@ -576,14 +599,15 @@ class S3Store:
                 handle.flush()
                 os.fsync(handle.fileno())
         except RemoteError:
-            with contextlib.suppress(OSError):
-                temporary.unlink()
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
             raise
         except Exception as error:
             # A dropped connection must be an operational error and must not
             # leave a partial download on the volume.
-            with contextlib.suppress(OSError):
-                temporary.unlink()
+            if temporary is not None:
+                with contextlib.suppress(OSError):
+                    temporary.unlink(missing_ok=True)
             detail = str(error).strip().splitlines()[0][:200] if str(error).strip() else type(error).__name__
             raise RemoteError(
                 f"download of {key} failed: {detail}",
@@ -593,6 +617,7 @@ class S3Store:
             close = getattr(body, "close", None)
             if callable(close):
                 close()
+        assert temporary is not None
         actual = digest.hexdigest()
         if expected_sha256 and actual != expected_sha256:
             temporary.unlink(missing_ok=True)
@@ -600,8 +625,10 @@ class S3Store:
                 f"checksum mismatch while downloading {key}",
                 hint="the object is corrupt or was replaced; try another backup",
             )
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, destination)
+        try:
+            os.replace(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
         return RemoteObject(key=key, size=written, sha256=actual, last_modified=_iso(response.get("LastModified")))
 
     def list_prefix(self, prefix: str) -> list[RemoteObject]:
@@ -673,23 +700,29 @@ class S3Store:
             return self.client().put_object(**kwargs)
 
         try:
-            self._conditional_put(key, attempt, expected_sha256=data, expected_size=len(payload))
-        except RemoteError as error:
-            existing = self.read_manifest(manifest.backup_id, required=False)
-            if existing is not None and existing.stored_sha256 == manifest.stored_sha256:
-                self.log.info("remote manifest already complete", backup=manifest.backup_id)
-                return RemoteObject(key=key, size=len(payload), sha256=data)
-            raise error
+            if replace:
+                attempt(False)
+            else:
+                self._conditional_put(key, attempt, expected_sha256=data, expected_size=len(payload))
+        except Exception as error:
+            if self.read_manifest(manifest.backup_id, required=False) != manifest:
+                if isinstance(error, RemoteError):
+                    raise
+                raise _remote_error(error, key) from None
+            self.log.info("remote manifest already complete", backup=manifest.backup_id)
+        else:
+            if self.read_manifest(manifest.backup_id, required=False) != manifest:
+                raise RemoteError("the completion manifest is missing or differs from what was written")
         return RemoteObject(key=key, size=len(payload), sha256=data)
 
     def read_manifest(self, backup_id: str, *, required: bool = True) -> RemoteManifest | None:
         key = self.manifest_key(backup_id)
         try:
             data = self.get_bytes(key)
-        except RemoteError as error:
+        except _ObjectMissing:
             if required:
                 raise
-            self.log.debug("remote manifest not present", backup=backup_id, reason=error.message)
+            self.log.debug("remote manifest not present", backup=backup_id)
             return None
         manifest = RemoteManifest.from_json(data)
         if manifest.backup_id != backup_id:
@@ -703,35 +736,26 @@ class S3Store:
         """Check that the declared objects exist and match their metadata."""
         key = self.key(manifest.backup_id, manifest.archive_name)
         remote = self.head(key)
-        if remote is None:
-            raise RemoteError(
-                f"the archive object for {manifest.backup_id} is missing",
-                hint="the completion manifest exists but its archive does not; treat this backup as incomplete",
-            )
-        if remote.size != manifest.stored_size:
-            raise RemoteError(
-                f"the archive object for {manifest.backup_id} has the wrong size "
-                f"({remote.size} != {manifest.stored_size})"
-            )
-        if remote.sha256 and remote.sha256 != manifest.stored_sha256:
-            raise RemoteError(
-                f"the archive object for {manifest.backup_id} has the wrong checksum in its metadata"
-            )
+        checksum, detail = archive_check(manifest, remote)
+        if checksum in {"missing", "mismatch"}:
+            raise RemoteError(detail)
         result: dict[str, Any] = {
             "backup_id": manifest.backup_id,
             "archive_key": key,
-            "size": remote.size,
-            "checksum": "metadata" if remote.sha256 else "manifest-only",
+            "size": manifest.stored_size,
+            "checksum": checksum,
+            "verified": checksum == "metadata",
             "deep": deep,
         }
         if deep:
             if work is None:
                 raise RemoteError("a working directory is required for a deep verification")
-            target = work / f"verify-{manifest.backup_id}{ARCHIVE_SUFFIX}{'.age' if manifest.encrypted else ''}"
-            self.get_file(key, target, max_bytes=manifest.stored_size, expected_sha256=manifest.stored_sha256)
+            with tempfile.TemporaryDirectory(prefix="verify-", dir=work) as staging:
+                target = Path(staging) / manifest.archive_name
+                self.get_file(key, target, max_bytes=manifest.stored_size, expected_sha256=manifest.stored_sha256)
             result["checksum"] = "downloaded"
+            result["verified"] = True
             result["downloaded_sha256"] = manifest.stored_sha256
-            target.unlink(missing_ok=True)
         return result
 
 

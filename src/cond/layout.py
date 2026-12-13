@@ -175,27 +175,36 @@ def migrate(
                     "on the next start"
                 )
                 return report
-            try:
-                legacy.rename(current)
-            except OSError as error:
-                report.reason = f"cannot rename {legacy.name}: {error.strerror or error}"
-                report.warnings.append(report.reason)
+            if not legacy.exists() or current.exists():
+                report.current_present = current.exists()
+                report.legacy_present = legacy.exists()
+                report.reason = "layout already changed by another process"
                 return report
-            report.migrated = True
-            report.reason = "moved the legacy state directory to the visible name"
-            report.moved_entries = sorted(
-                entry.name for entry in current.iterdir() if not entry.is_symlink()
-            )
-    except TimeoutError:  # pragma: no cover - another process held the lock
-        report.reason = "timed out waiting for the layout lock"
-        report.warnings.append(report.reason)
+            # Hold the legacy inode across the rename so an older process
+            # already using that lock cannot overlap state adoption.
+            with file_lock(legacy / "locks" / "lifecycle.lock", timeout=0):
+                try:
+                    legacy.rename(current)
+                except OSError as error:
+                    report.reason = f"cannot rename {legacy.name}: {error.strerror or error}"
+                    report.warnings.append(report.reason)
+                    return report
+                report.migrated = True
+                report.reason = "moved the legacy state directory to the visible name"
+                report.moved_entries = sorted(
+                    entry.name for entry in current.iterdir() if not entry.is_symlink()
+                )
+                if modlist is not None and not any(
+                    (current / journal).exists() for journal in ("world-apply.json", "portable-import.json")
+                ):
+                    rewritten, warning = _rewrite_modlist(modlist)
+                    report.modlist_rewritten = rewritten
+                    if warning:
+                        report.warnings.append(warning)
+    except TimeoutError:
+        report.reason = "layout migration lock or lifecycle lock is busy"
         return report
 
-    if modlist is not None:
-        rewritten, warning = _rewrite_modlist(modlist)
-        report.modlist_rewritten = rewritten
-        if warning:
-            report.warnings.append(warning)
     if log is not None:
         log.info(
             "runtime state directory migrated",

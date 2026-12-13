@@ -399,3 +399,22 @@ def test_the_workshop_stage_reports_no_managed_list_honestly(paths, make_setting
     output = read_log(log)
     assert "no managed mod list | MOD_IDS unset" in output
     stop(daemon, thread)
+
+
+def test_reset_request_id_is_published_only_with_resume_outcome(paths, make_settings, log, monkeypatch):
+    lock_brake(paths)
+    daemon = build_daemon(paths, make_settings(), log)
+
+    def resume():
+        daemon._publish_brake()
+        daemon._write_state(force=True)
+        progress = read_state(paths).brake
+        assert progress["locked"] is False
+        assert progress["last_reset_request"] != "reset-in-flight"
+        return "not resumed: test failure"
+
+    monkeypatch.setattr(daemon, "_resume_after_reset", resume)
+    daemon._reset_crash_brake("reset-in-flight", "operator reset")
+    completed = read_state(paths).brake
+    assert completed["last_reset_request"] == "reset-in-flight"
+    assert completed["reset_outcome"] == "not resumed: test failure"

@@ -178,7 +178,8 @@ Practical notes:
 
 - 20 GB of game files makes the one-time `chown -R` take a while. It is
   idempotent and skipped afterwards.
-- On NFS/SMB volumes the chown may be refused. Set `SKIP_OWNERSHIP_FIX=true` and
+- The image keeps privileged ownership records in container-local root state. On
+  NFS/SMB volumes ownership changes may be refused. Set `SKIP_OWNERSHIP_FIX=true` and
   make the export own the files as `PUID:PGID` — the entrypoint still verifies
   write access and fails with a readable message if it is missing.
 - Do not run with `PUID=0`. The entrypoint refuses: the game must not run as

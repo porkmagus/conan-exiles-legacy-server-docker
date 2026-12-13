@@ -9,56 +9,34 @@ value you did not ask for.
 
 ## Where the settings go
 
-The repository ships one canonical file, [`docker-compose.yml`](../docker-compose.yml),
-that lists **every** supported setting and needs **no `.env`**: paste it into
-Portainer's stack editor or run `docker compose up -d` next to it. Required
-password aside, it boots with its defaults.
+Use [docker-compose.yml](../docker-compose.yml) on the command line or in Arcane.
+For the Portainer web editor use [the named-volume stack](../deploy/portainer/stack.yml).
+Both accept a password directly and work without an `.env` file. Add less common
+settings from this reference to the service's `environment` map.
 
-Three ways to set a value, in increasing precedence:
+For entries written as `${NAME:-default}`, Compose reads the shell first and then
+the project `.env` file for interpolation. A literal in `environment` takes
+priority over both. An unset or empty interpolation value selects the fallback.
 
-1. an `.env` file next to the Compose file (still supported, nothing breaks);
-2. a shell/Portainer variable of the same name;
-3. the value written directly in `docker-compose.yml`.
-
-`${NAME:-default}` is used for settings where "unset" and "empty" mean the same
-thing. Settings where they do **not** mean the same thing — `MOD_IDS`,
-`MOD_COLLECTION_ID`, `MOD_LOCK_FILE`, the gameplay overrides, the `_FILE`
-secret alternatives, RCON, metrics — are written as **commented** lines on
-purpose. Uncommenting one opts in; leaving it commented leaves your volume
-alone. `tools/check_compose_settings.py` fails CI if that ever drifts.
+Keys whose presence changes behavior, including `MOD_IDS`, gameplay overrides
+and secret file paths, are omitted or shown as comments. Add the key explicitly
+to opt in. `MOD_IDS: ""` requests vanilla. Omitting all mod sources preserves the
+existing modlist.
 
 ### Migrating from a `.env`-based deployment
 
-Earlier versions shipped `env_file: .env`, so the whole `.env` was injected as
-environment. Nothing breaks, but the two styles cover different things:
-
-* **Values for settings that are active in `docker-compose.yml`** (server name,
-  ports, backups, timeouts, crash recovery, …) still arrive from `.env`, because
-  Compose loads `.env` for interpolation. Those lines are `${NAME:-default}`, so
-  an existing value wins over the default and an explicit value in the file wins
-  over both.
-* **Presence-sensitive settings** (`MOD_IDS`, `MOD_COLLECTION_ID`, `MOD_LOCK_FILE`,
-  `RCON_*`, `METRICS_*`, remote storage, gameplay overrides) are *commented* in
-  the canonical file, so an `.env` no longer injects them by itself.
-
-To keep an existing `.env` fully in charge — the exact previous behaviour with no
-rewriting — uncomment the two lines in the service:
+An existing project `.env` continues supplying values used for interpolation.
+To inject additional settings such as `MOD_IDS`, add them to `environment` or
+uncomment the following section in the service.
 
 ```yaml
     env_file:
       - .env
 ```
 
-Then `docker compose config` shows the combined environment and you can delete
-each variable from `.env` as you move it into the stack file. Precedence with
-both in play: an explicit value under `environment:` beats an `env_file` value,
-and an `env_file` value beats a `${NAME:-default}` fallback. This is the only
-supported migration path and it uses no feature newer than Compose v2.0.
-
-A failure you may see while migrating: `required variable ADMIN_PASSWORD is
-missing a value`. That is the required-password interpolation doing its job — an
-empty `ADMIN_PASSWORD=` counts as unset, so set a real value (8+ characters,
-different from `SERVER_PASSWORD` and `RCON_PASSWORD`).
+An entry under `environment` takes priority even when its value was produced by
+an interpolation fallback. Set a real `ADMIN_PASSWORD` in the shell, project
+`.env` or Compose file to satisfy the required interpolation.
 
 ## Two rules that explain the rest
 
@@ -103,16 +81,17 @@ else's gameplay values.
 | `MOD_IDS` | *(unset)* | comma-separated ids | Managed Workshop list in load order. Mutually exclusive with `MOD_COLLECTION_ID` and `MOD_LOCK_FILE` |
 | `MOD_COLLECTION_ID` | *(unset)* | one collection id | Resolve a public Workshop collection; no Steam account or API key needed |
 | `MOD_LOCK_FILE` | *(unset)* | path to a lockfile | Pin exact bytes: the lock's ids are used and every staged pak is verified before activation. See [mod-locks.md](mod-locks.md) |
-| `MOD_UPDATE_CHECK` | `false` | boolean | Re-download Workshop items each update tick to detect mod updates |
+| `MOD_UPDATE_CHECK` | `false` | boolean | Check upstream metadata for a manual list on the update cadence. Transfer locally missing or changed items. |
 | `MOD_CHECK_INTERVAL` | *(unset)* | 60–604800 | Independent mod poll interval in seconds; collections are compared by metadata first |
 | `MOD_ALLOW_EMPTY` | `false` | boolean | Allow an empty resolved collection to clear managed mods (explicit opt-in) |
 | `MOD_SKIP_UNAVAILABLE` | `false` | boolean | Activate the remaining items when one is private, removed, nested or for another app |
-| `MOD_KEEP_GENERATIONS` | `2` | 1–10 | How many previous mod generations stay on disk |
+| `MOD_KEEP_GENERATIONS` | `2` | 1–10 | Number of rollback generations to retain, including the active one. Workshop cache retention is independent. |
 | `AUTO_UPDATE` | `true` | boolean | Poll Steam for new Legacy builds |
 | `UPDATE_INTERVAL` | `1800` | 60–604800 | Seconds between update checks |
 | `BACKUP_ENABLED` | `true` | boolean | Scheduled world backups |
 | `BACKUP_INTERVAL` | `21600` | 300–2592000 | Seconds between backups (default 6 h) |
 | `BACKUP_RETENTION` | `7` | 1–365 | Archives kept in `/backups` |
+| `BACKUP_LOW_PRIORITY` | `false` | boolean | Lower priority for the age helper when `nice` or `ionice` is available |
 | `BACKUP_COMPRESSION_LEVEL` | `9` | 1–9 | gzip level for new archives. 9 is the existing format; lower levels trade a larger archive for less CPU during a backup (see [performance.md](performance.md#gzip-level-on-a-32-mib-mixed-entropy-world)) |
 | `RESTART_SCHEDULE` | *(unset)* | `HH:MM`, comma-separated | Local daily restart times; unset or empty disables scheduling |
 | `RESTART_DAYS` | all | `mon`…`sun` or `1`–`7` | Weekdays for the schedule |
@@ -177,7 +156,11 @@ Compose stack, and none of them adds an exposed port by default.
 | `BACKUP_REMOTE_SECRET_KEY_FILE` | *(unset)* | file path | Explicit secret file |
 | `BACKUP_REMOTE_SESSION_TOKEN_FILE` | *(unset)* | file path | Temporary session token file |
 
-Credentials otherwise come from the standard AWS chain. Encrypted uploads:
+Credentials otherwise come from the standard AWS chain, including
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. Use the mounted file options
+to keep credentials out of the container environment.
+
+Encrypted uploads
 
 | Variable | Default | Accepted | Effect |
 | --- | --- | --- | --- |
@@ -380,9 +363,10 @@ title or popularity. Nested collections are rejected rather than flattened.
 
 An item that is private, removed, belongs to another app, or is a nested
 collection is a **skipped** item. With the default `MOD_SKIP_UNAVAILABLE=false`
-the whole activation fails and the previous generation keeps running. An empty
-collection is refused unless `MOD_ALLOW_EMPTY=true`. A transient Steam failure
-never clears the active set.
+the whole activation fails and the previous modlist is preserved on disk. An
+unapplied requested set blocks launch. An empty collection is refused unless
+`MOD_ALLOW_EMPTY=true`. Manual `MOD_IDS: ""` explicitly clears the active list
+while retaining verified Workshop content.
 
 `conand mods collection <id>` previews a collection without touching the live
 world; `--json` is machine-readable and `--offline` uses the last validated
@@ -450,3 +434,12 @@ Values are logged only for keys the runtime considers non-secret. Anything whose
 name contains `password`, `secret`, `token` or `key` is printed as `***`. RCON
 passwords are not passed on a command line (they would show in `ps` and in
 `docker inspect`); the CLI reads them from the environment.
+
+`RCON_PASSWORD_FILE` can point to a small UTF-8 secret file readable by the service UID. Leave `RCON_PASSWORD` empty when using it.
+
+
+The root Compose file uses `STOP_GRACE_SECONDS` (180 by default) for both
+the container stop grace and the supervisor budget. Set the same value in any
+custom stack if you change its stop grace. The runtime reserves time for
+escalation and bounds its wait for the shutdown backup. Use scheduled backups
+for recovery when a short stop budget expires.

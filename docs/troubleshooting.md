@@ -182,21 +182,21 @@ is persisted and comes back with the new container.
 
 ### Startup looks stuck at `downloading mods` with no progress
 
-It may not be stuck. The runtime prints a heartbeat every ~12 seconds while it is
-silent, so the log always tells you whether anything is happening:
+During startup, the runtime emits a heartbeat after a quiet interval. Read
+selection size and transfer progress separately.
 
 ```text
 [STARTUP 3/6] Workshop | 49 requested | 48 with local content | 1 require transfer
-[STEAM] batch running | 49 item(s) requested
-[HEARTBEAT] stage=Workshop | elapsed=04:12 | stage_elapsed=04:10 | items=48/49 | last_activity='steam: downloaded 41.2MiB'
+[STEAM] batch running | 1 item(s) requested
+[HEARTBEAT] stage=Workshop | elapsed=04:12 | stage_elapsed=04:10 | selected=49 | transfers=0/1 | last_activity='steam: downloaded 41.2MiB'
 ```
 
-How to read it:
-
-* `items=48/49` with a rising `elapsed` is progress, not a hang: SteamCMD is
-  transferring the one item that needed it.
-* No `[HEARTBEAT]` line for minutes at all means the runtime itself is not
-  scheduling ticks — collect `conand diagnostics export`.
+* `selected=49` gives the size of the requested set. `transfers=0/1` means one
+  item needs a transfer and none have finished yet. Recent Steam activity
+  describes what is happening inside that batch.
+* A heartbeat reports elapsed time. If the stage and last activity stay the
+  same, use `conand status` to check the active operation, then collect a
+  report with `conand diagnostics export` if needed.
 * `[STEAM] batch running` without item attribution is expected for the first
   moments of a batch: SteamCMD does not say which item it is working on until
   that item starts. The runtime says so rather than inventing a name.
@@ -278,9 +278,9 @@ as set.
 
 ### `collection ... has N unusable entries`
 
-One or more items are private, removed, nested or for another app. The previous
-generation is still running. Remove them from the collection, or opt in to
-partial activation with `MOD_SKIP_UNAVAILABLE=true`.
+One or more items are private, removed, nested or for another app. Startup
+preserves the previous modlist on disk and blocks launch. Remove the unusable
+entries or opt in to partial activation with `MOD_SKIP_UNAVAILABLE=true`.
 
 ### `collection ... resolves to no usable mods`
 
@@ -290,8 +290,9 @@ collection, or set `MOD_ALLOW_EMPTY=true` deliberately.
 ### `cannot reach the Steam Web API`
 
 The container needs outbound HTTPS to `api.steampowered.com` for collection
-resolution. With an existing generation the server keeps running on it; on a
-fresh install it fails closed. Retry later or switch to `MOD_IDS`.
+resolution. A failed background check leaves the running game alone. A failed
+startup resolution blocks launch. Retry later or explicitly restore a known
+ordered manual selection with `MOD_IDS`.
 
 ### Discord messages do not arrive
 
@@ -367,3 +368,14 @@ by restarting the container; `conand doctor` and `conand crash-brake status` pri
 the current window, the policy and the exact command. To opt out of the lockout
 entirely for an unattended host, set `CRASH_BRAKE_ENABLED: "false"` in the stack:
 retries then continue with a bounded backoff and crash evidence is still kept.
+
+### Missing packages and Unreal fatal reports
+
+A2S readiness confirms that the game answered its query port with the expected
+server identity. Login, character creation and save/rejoin require client
+testing. A missing-package warning names an asset or a dependent namespace.
+It does not establish that a Workshop item is active or caused the crash.
+Retain the original log and crash report and compare the active modlist and
+generation first. Test suspect combinations with a disposable copy of the
+world and verified backups. Any controller cleanup or world change should
+follow the mod author's procedure with the operator's approval.

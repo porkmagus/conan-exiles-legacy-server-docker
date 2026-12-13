@@ -182,3 +182,75 @@ def test_a_recent_orphan_manifest_is_cleaned_and_complete_backups_fill_the_keep_
     # Keep budget is filled with the newest complete backups (4 is broken):
     # keep 3 and 2, delete only the oldest complete one (1).
     assert deleted == {"20260104T000000Z-00000004", "20260101T000000Z-00000001"}
+
+
+@pytest.mark.parametrize("metadata", [None, "0" * 64])
+def test_unverified_newer_objects_cannot_displace_verified_recovery_point(metadata):
+    client, store = build()
+    for day in range(2, 5):
+        key = f"servers/alpha/2026010{day}T000000Z-0000000{day}/archive.tar.gz"
+        if metadata is None:
+            client.objects[key]["metadata"].pop("conand-sha256")
+        else:
+            client.objects[key]["metadata"]["conand-sha256"] = metadata
+    oldest = "20260101T000000Z-00000001"
+    policy = settings(retention=1)
+    result = prune(store, policy, _log(), apply=True)
+    assert oldest in result.protected
+    assert store.read_manifest(oldest) is not None
+    assert result.deleted == []
+    assert len(result.skipped) == 3
+
+
+def test_prune_rechecks_new_queue_protection_under_the_transfer_lock(paths, log, monkeypatch, tmp_path):
+    from cond.backup import ArchiveInfo
+    from cond.remotequeue import RemoteQueue
+
+    _client, store = build()
+    queue = RemoteQueue(paths.remote_queue, log)
+    oldest = "20260101T000000Z-00000001"
+    archive = tmp_path / "retained.tar.gz"
+    archive.write_bytes(b"oldest")
+    real_head = store.head
+
+    def enqueue_during_plan(key):
+        if key == store.key(oldest, "archive.tar.gz"):
+            assert queue.enqueue(ArchiveInfo(archive, "manual", "", 6, "0" * 64, None, 1, backup_id=oldest))
+        return real_head(key)
+
+    monkeypatch.setattr(store, "head", enqueue_during_plan)
+    result = prune(store, settings(), log, queue=queue, apply=True)
+    assert oldest in result.protected
+    assert store.read_manifest(oldest) is not None
+    assert len(result.deleted) == 1
+
+
+def test_prune_refuses_an_unreadable_queue_without_changing_it(paths, log):
+    from cond.remotequeue import RemoteQueue
+
+    client, store = build()
+    queue = RemoteQueue(paths.remote_queue, log)
+    paths.remote_queue.write_text("{broken")
+    before_files = sorted(paths.state_dir.rglob("*"))
+    before_keys = client.keys()
+    with pytest.raises(RemoteError, match="queue journal"):
+        prune(store, settings(), log, queue=queue)
+    assert sorted(paths.state_dir.rglob("*")) == before_files
+    assert paths.remote_queue.read_text() == "{broken"
+    assert client.keys() == before_keys
+
+
+def test_prune_aborts_before_any_delete_on_unreachable_archive(log, monkeypatch):
+    client, store = build()
+    before = client.keys()
+    real_head = store.head
+
+    def fail(key):
+        if "/20260101T000000Z-" in key:
+            raise RemoteError("remote storage unavailable")
+        return real_head(key)
+
+    monkeypatch.setattr(store, "head", fail)
+    with pytest.raises(RemoteError, match="unavailable"):
+        prune(store, settings(), log, apply=True)
+    assert client.keys() == before

@@ -28,13 +28,16 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "src"))
 
+from cond import mods as mods_module  # noqa: E402
 from cond.envcfg import ModLockSettings, ModSelection, Settings  # noqa: E402
 from cond.errors import ConanError  # noqa: E402
 from cond.log import Logger  # noqa: E402
+from cond.modcache import WorkshopStore  # noqa: E402
 from cond.modlock import lock_from_generation  # noqa: E402
 from cond.mods import ModManager, read_active_generation  # noqa: E402
 from cond.paths import Paths  # noqa: E402
@@ -69,6 +72,7 @@ class Harness:
         self.paths.ensure()
         self.ledger = root / "ledger.jsonl"
         self.item_bytes = item_bytes
+        self.reset_ledger()
         self.env = {
             "CONAND_STEAMCMD_BIN": str(MOCK),
             "FAKE_STEAMCMD_STATE": str(root / "steam-state"),
@@ -103,6 +107,10 @@ class Harness:
 
     def reset_ledger(self) -> None:
         self.ledger.unlink(missing_ok=True)
+        self.copies = 0
+        self.copy_bytes = 0
+        self.hash_bytes = 0
+        self.generation_scans = 0
 
     def measured(self) -> dict[str, Any]:
         """Invocations, requested items and bytes the mock actually wrote."""
@@ -114,6 +122,10 @@ class Harness:
             "items": items,
             "bytes_written": sum(int(line.get("bytes", 0)) for line in lines),
             "validate": any(line.get("validate") for line in lines),
+            "copies": self.copies,
+            "copy_bytes": self.copy_bytes,
+            "hash_bytes": self.hash_bytes,
+            "generation_scans": self.generation_scans,
         }
 
     # ---- "container" lifecycle -----------------------------------------
@@ -140,11 +152,14 @@ class Harness:
 
     def prune_state(self) -> dict[str, Any]:
         """Volume footprint of the mod subsystem, without leaving the root."""
-        total = 0
+        total = allocated = 0
         for path in self.paths.state_dir.rglob("*"):
             if path.is_file() and not path.is_symlink():
-                total += path.stat().st_size
-        return {"state_dir_bytes": total, "generations": len(list(self.paths.gens_dir.iterdir()))}
+                info = path.stat()
+                total += info.st_size
+                allocated += info.st_blocks * 512
+        return {"state_dir_bytes": total, "state_dir_allocated_bytes": allocated,
+                "generations": len(list(self.paths.gens_dir.iterdir()))}
 
 
 # ---------------------------------------------------------------------------
@@ -166,7 +181,9 @@ def run(harness: Harness) -> list[Evidence]:
 
     cache_index = harness.paths.mod_cache_index
     cache_existed = cache_index.is_file()
-    cache_index.unlink(missing_ok=True)  # exactly what an upgraded volume looks like
+    cache_index.unlink(missing_ok=True)
+    store = WorkshopStore(harness.paths, harness.logger())
+    shutil.rmtree(store.root)  # emulate a legacy volume with only rollback generations
     harness.reset_ledger()
     began = time.monotonic()
     warm = harness.manager().sync_with_plan(selection)
@@ -182,10 +199,12 @@ def run(harness: Harness) -> list[Evidence]:
                 and warm.generation is not None
                 and warm.generation.generation_id == generation
                 and cache_existed
+                and store.migrated
+                and all(store.lookup(mod_id) is not None for mod_id in BASE_IDS)
             )
             else "FAIL",
-            "cold start fetched every item; deleting the reuse index (an upgraded "
-            "volume) still reused the retained generation with no SteamCMD call",
+            "cold start fetched every item; an upgraded volume with only retained "
+            "generations rebuilt the durable store with no SteamCMD call",
             {
                 "cold": cold_measured,
                 "warm": warm_measured,
@@ -282,17 +301,25 @@ def run(harness: Harness) -> list[Evidence]:
     victim = BASE_IDS[7]
     harness.set_env(FAKE_WORKSHOP_CHANGED=str(victim))
     harness.reset_ledger()
-    updated = harness.manager().sync_with_plan(ModSelection(managed=True, ids=BASE_IDS), force=True)
+    updater = harness.manager()
+    planned = updater.stage(selection)
+    try:
+        updater.download_only((victim,), planned.staging)
+        prepared = updater.prepare(selection, planned.staging, reuse=planned, targets=(victim,))
+        updated = updater.sync_prepared(selection, prepared)
+    finally:
+        shutil.rmtree(planned.staging)
     update_measured = harness.measured()
     update_ok = (
-        update_measured["requests"] == len(BASE_IDS)
+        update_measured["items"] == [str(victim)]
         and updated.generation is not None
         and updated.generation.generation_id != generation
+        and updated.plan.changed == (victim,)
     )
     harness.clear_env("FAKE_WORKSHOP_CHANGED")
 
-    # Corrupt one byte in the live generation: the next start must refetch the
-    # item, not the pack, and must restore the recorded bytes.
+    # Corrupt one byte in the live generation. A verified independent copy
+    # repairs it without invoking SteamCMD.
     active = harness.active()
     assert active is not None
     target = active.directory / str(active.files[0].mod_id) / active.files[0].relative_path
@@ -305,10 +332,25 @@ def run(harness: Harness) -> list[Evidence]:
     corrupt_measured = harness.measured()
     corrupt_ok = (
         target.read_bytes() == original
-        and corrupt_measured["requests"] == 1
+        and corrupt_measured["requests"] == 0
         and repaired.generation is not None
         and repaired.generation.generation_id == active.generation_id
     )
+
+    # Damage the same file in every local copy. Exactly this item is now
+    # required from SteamCMD, and it must restore the same PAK identity.
+    mod_id = active.files[0].mod_id
+    item = active.items()[mod_id]
+    store = WorkshopStore(harness.paths, harness.logger())
+    relative = Path(str(mod_id)) / item.files[0].relative_path
+    for directory in (*harness.paths.gens_dir.iterdir(), store.object_for(item).directory):
+        pak = directory / relative
+        if pak.is_file():
+            pak.write_bytes(damaged)
+    harness.reset_ledger()
+    fetched = harness.manager().sync_with_plan(ModSelection(managed=True, ids=BASE_IDS))
+    fetch_measured = harness.measured()
+    fetched_ok = target.read_bytes() == original and fetch_measured["items"] == [str(mod_id)] and fetched.generation == active
 
     # Steam unreachable, verified local content, reuse policy: no transfer is
     # attempted at all, so the start succeeds.
@@ -337,9 +379,7 @@ def run(harness: Harness) -> list[Evidence]:
 
     # A pinned lockfile whose bytes do not match must refuse to activate.
     lock_settings: Settings = harness.settings(mod_lock=ModLockSettings(path=""))
-    import tempfile as _tempfile
-
-    lock_file = Path(_tempfile.mkdtemp()) / "pin.json"
+    lock_file = harness.root / "pin.json"
     live = harness.active()
     assert live is not None
     lock = lock_from_generation(live)
@@ -356,6 +396,7 @@ def run(harness: Harness) -> list[Evidence]:
     except ConanError as error:
         lock_rejected = True
         lock_error = error.message
+    lock_measured = harness.measured()
     harness.clear_env("FAKE_WORKSHOP_CHANGED")
     assert lock_settings is not None
 
@@ -366,20 +407,24 @@ def run(harness: Harness) -> list[Evidence]:
             if (
                 update_ok
                 and corrupt_ok
+                and fetched_ok
                 and offline_error is None
                 and offline is not None
                 and offline_measured["invocations"] == 0
                 and missing_failed_closed
                 and lock_rejected
+                and lock_measured["requests"] == len(BASE_IDS)
+                and lock_measured["validate"]
             )
             else "FAIL",
-            "a forced refresh moved upstream; one corrupted pak was repaired by "
-            "one item fetch; verified local content started with Steam offline; "
+            "a one-item upstream refresh activated only the changed bytes; one corrupted pak was repaired locally; "
+            "corrupting every copy required one item fetch; verified local content started with Steam offline; "
             "absent content with Steam offline failed closed; a mismatched pin "
             "refused to activate",
             {
                 "upstream_change": {"ok": update_ok, **update_measured},
-                "repair": {"ok": corrupt_ok, **corrupt_measured},
+                "local_repair": {"ok": corrupt_ok, **corrupt_measured},
+                "transfer_repair": {"ok": fetched_ok, **fetch_measured},
                 "offline_reuse": {
                     "ok": offline_error is None and offline_measured["invocations"] == 0,
                     **offline_measured,
@@ -388,17 +433,19 @@ def run(harness: Harness) -> list[Evidence]:
                     "ok": missing_failed_closed,
                     "error": missing_error,
                 },
-                "lock_mismatch": {"ok": lock_rejected, "error": lock_error},
+                "forced_lock_mismatch": {"ok": lock_rejected, "error": lock_error, **lock_measured},
             },
         )
     )
 
     # -- G6: cache isolation and atomicity -------------------------------
     has_links = any(path.is_symlink() for path in harness.paths.gens_dir.rglob("*"))
-    cache_only = json.loads(harness.paths.mod_cache_index.read_text(encoding="utf-8"))
-    indexed_generations = {line["generation"] for line in cache_only["items"]}
-    live_ids = {path.name for path in harness.paths.gens_dir.iterdir() if path.is_dir()}
-    cache_points_at_live = indexed_generations <= live_ids
+    # Active generations and durable cache objects must never alias inodes.
+    store = harness.paths.mod_cache_index.parent / "content"
+    cache_inodes = {pak.stat().st_ino for pak in store.rglob("*.pak") if pak.is_file()}
+    cache_isolated = not cache_inodes.intersection(
+        pak.stat().st_ino for pak in harness.paths.gens_dir.rglob("*.pak")
+    )
     # An item with no local copy that upstream does not have either: the delta
     # download fails and nothing may be activated.
     harness.set_env(FAKE_WORKSHOP_ITEMS="200001")
@@ -418,25 +465,44 @@ def run(harness: Harness) -> list[Evidence]:
             "PASS"
             if (
                 not has_links
-                and cache_points_at_live
+                and cache_isolated
                 and atomic_ok
                 and after_failure is not None
                 and after_failure.generation_id == live.generation_id
                 and not list(harness.paths.gens_dir.rglob("*.tmp"))
             )
             else "FAIL",
-            "no symlink or hardlink in the generation tree, the index only points "
-            "at retained generations, and a failed delta left the live generation "
+            "cache files and generation PAKs have separate inodes, and a failed delta left the live generation "
             "and modlist untouched with no partial files",
             {
                 "symlinks": has_links,
-                "cache_points_at_live_generations": cache_points_at_live,
+                "cache_isolated": cache_isolated,
                 "failed_sync_kept_previous": atomic_ok,
                 "error": atomic_error,
                 "generation": after_failure.generation_id if after_failure else None,
             },
         )
     )
+    # Workload is identical on baseline and candidate. Only the cache policy changes.
+    harness.reset_ledger()
+    before = harness.manager().sync(selection)
+    began = time.monotonic()
+    orders = [(), (BASE_IDS[0],), (BASE_IDS[1],), (BASE_IDS[2],)]
+    orders.extend((item, BASE_IDS[0]) for item in BASE_IDS[3:17])
+    for ids in orders:
+        harness.manager().sync(ModSelection(managed=True, ids=ids))
+    churn = harness.measured()
+    harness.reset_ledger()
+    restored_at = time.monotonic()
+    restored = harness.manager().sync(selection)
+    transfer = harness.measured()
+    results.append(Evidence(
+        "G9 49-item recovery after 18 selection changes",
+        "PASS" if not churn["requests"] and not transfer["requests"] and restored.files == before.files else "FAIL",
+        "Recreated the manager over the same volume for each change and restored the original hashes.",
+        {"churn": churn, "restore": transfer, "restore_seconds": time.monotonic() - restored_at,
+         "cycle_seconds": time.monotonic() - began, **harness.prune_state()},
+    ))
     return results
 
 
@@ -450,10 +516,36 @@ def main(argv: list[str] | None = None) -> int:
     root = options.keep or Path(tempfile.mkdtemp(prefix="conand-workshop-"))
     if options.keep:
         root.mkdir(parents=True, exist_ok=True)
-    harness = Harness(root, item_bytes=options.item_bytes)
+    harness = Harness(root.resolve(), item_bytes=options.item_bytes)
     started = time.monotonic()
+    copy_with_digest = mods_module._copy_with_digest
+    hash_stable = mods_module._hash_stable
+    local_sources = mods_module._local_sources
+
+    def count_copy(source: Path, target: Path) -> str:
+        digest = copy_with_digest(source, target)
+        size = target.stat().st_size
+        harness.copies += 1
+        harness.copy_bytes += size
+        harness.hash_bytes += size
+        return digest
+
+    def count_hash(path: Path) -> tuple[str, int]:
+        digest, size = hash_stable(path)
+        harness.hash_bytes += size
+        return digest, size
+
+    def count_generation_scan(*args):
+        harness.generation_scans += 1
+        return local_sources(*args)
+
     try:
-        results = run(harness)
+        with (
+            patch.object(mods_module, "_copy_with_digest", count_copy),
+            patch.object(mods_module, "_hash_stable", count_hash),
+            patch.object(mods_module, "_local_sources", count_generation_scan),
+        ):
+            results = run(harness)
     finally:
         elapsed = round(time.monotonic() - started, 3)
 

@@ -1,17 +1,15 @@
 """Valve A2S (Source) server query client.
 
 The Legacy UE4 server answers the standard ``A2S_INFO`` query on its query
-port (UDP 27015 by default, the ``ServerQueryPort`` value). The runtime uses it
-for readiness: a listening socket that answers with a complete info payload is
-the only local signal that the world is actually loaded and accepting
-connections. A reply does **not** prove the server is listed on Steam or
-reachable from the internet; that stays a manual release gate.
+port (UDP 27015 by default). A reply establishes query reachability.
+Gameplay and Internet reachability remain separate acceptance checks.
 """
 
 from __future__ import annotations
 
 import socket
 import struct
+import time
 from dataclasses import dataclass
 
 from .errors import A2SError
@@ -129,41 +127,37 @@ def query(
     Raises :class:`A2SError` on timeout, refusal, or a malformed payload.
     """
     last_error = "no reply"
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
     for _attempt in range(max(1, attempts)):
-        payload = _exchange(host, port, A2S_INFO_REQUEST, timeout)
-        if payload is None:
-            last_error = f"no reply from {host}:{port} within {timeout:g}s"
-            continue
-        if payload[4:5] == b"A":
-            challenge = payload[5:9]
-            if len(challenge) != 4:
-                last_error = "malformed challenge"
-                continue
-            payload = _exchange(host, port, A2S_INFO_REQUEST + challenge, timeout)
-            if payload is None:
-                last_error = f"no reply after challenge from {host}:{port}"
-                continue
-        if payload[4:5] == b"E":
-            raise A2SError(f"server rejected the query on {host}:{port}")
+        deadline = time.monotonic() + timeout
         try:
-            return parse_info(payload)
+            with socket.socket(family, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect((host, port))
+                payload = _exchange(sock, A2S_INFO_REQUEST, deadline)
+                if payload[4:5] == b"A":
+                    if len(payload) != 9:
+                        raise A2SError("malformed challenge")
+                    payload = _exchange(sock, A2S_INFO_REQUEST + payload[5:], deadline)
+                if payload[4:5] == b"E":
+                    raise A2SError(f"server rejected the query on {host}:{port}")
+                return parse_info(payload)
+        except (TimeoutError, ConnectionRefusedError):
+            last_error = f"no reply from {host}:{port} within {timeout:g}s"
         except A2SError as error:
-            last_error = str(error)
+            last_error = error.message
+        except OSError as error:
+            raise A2SError(f"query to {host}:{port} failed: {error}") from None
     raise A2SError(last_error)
 
 
-def _exchange(host: str, port: int, request: bytes, timeout: float) -> bytes | None:
-    try:
-        family = socket.AF_INET6 if ":" in host else socket.AF_INET
-        with socket.socket(family, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout)
-            sock.sendto(request, (host, port))
-            try:
-                payload, _address = sock.recvfrom(65535)
-            except TimeoutError:
-                return None
-    except OSError as error:
-        raise A2SError(f"query to {host}:{port} failed: {error}") from None
+def _exchange(sock: socket.socket, request: bytes, deadline: float) -> bytes:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    sock.settimeout(remaining)
+    sock.send(request)
+    payload = sock.recv(65535)
     if not payload.startswith(HEADER):
-        return None
+        raise A2SError("response is not a Valve query packet")
     return payload

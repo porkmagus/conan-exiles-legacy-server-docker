@@ -2,25 +2,29 @@
 # Validate every deployment file the project ships.
 #
 # Run from anywhere: tools/check_compose.sh
-# Used by CI ("compose" job) and safe to run locally. It creates a throwaway
-# .env when the repository does not have one, and removes it again, so an
-# operator's real .env is never touched.
-set -u
+# Used by CI. Copy only deployment templates to a throwaway tree so operator
+# environment files and bind-mounted worlds cannot be edited by the checks.
+set -eu
 
-root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$root" || exit 78
+source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+scratch="$(mktemp -d)"
+trap 'rm -rf "$scratch"' EXIT
+root="$scratch/tree"
+mkdir -p "$root"
+
+cd "$source_root"
+for file in .env.example docker-compose*.yml deploy/portainer/*.yml \
+    examples/*/docker-compose.yml examples/*/.env.example examples/resource-profiles/*.yml \
+    docs/development/acceptance/compose.yml; do
+    mkdir -p "$root/$(dirname "$file")"
+    cp "$file" "$root/$file"
+done
+cd "$root"
+cp .env.example .env
+printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> .env
 
 pass=0
 fail=0
-created_env=0
-scratch="$(mktemp -d)"
-trap 'rm -rf "$scratch"; rm -f "$root/.envfile-legacy.test.yml"; if [ "$created_env" = 1 ]; then rm -f .env; fi' EXIT
-
-if [ ! -f .env ]; then
-    cp .env.example .env
-    printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> .env
-    created_env=1
-fi
 
 ok() { printf 'ok   %s\n' "$1"; pass=$((pass + 1)); }
 bad() { printf 'FAIL %s\n' "$1"; fail=$((fail + 1)); }
@@ -51,13 +55,11 @@ expect_ok "docker-compose.yml (prebuilt)" docker compose config --quiet
 expect_ok "docker-compose.yml + build overlay" \
     docker compose -f docker-compose.yml -f docker-compose.build.yml config --quiet
 
-# ---- the canonical file is the whole contract -----------------------------
-# Every public setting is present (active or commented), presence-sensitive
-# settings stay commented, the password is required and no env_file is needed.
-if python3 tools/check_compose_settings.py >"$scratch/settings" 2>&1; then
-    ok "docker-compose.yml documents every supported setting"
+# ---- Compose and configuration reference contract -------------------------
+if python3 "$source_root/tools/check_compose_settings.py" >"$scratch/settings" 2>&1; then
+    ok "Compose and the configuration reference cover the public settings"
 else
-    bad "docker-compose.yml does not document every supported setting"
+    bad "Compose or the configuration reference is missing a public setting"
     sed 's/^/     /' "$scratch/settings" | tail -10
 fi
 
@@ -87,8 +89,11 @@ for target, directory in (("/conanexiles", "server-files"), ("/wine", "wine"), (
     mount = mounts[target]
     assert mount["type"] == "bind", mount
     assert pathlib.Path(mount["source"]) == root / directory, mount
-    assert mount.get("bind", {}).get("create_host_path") is True, mount
+    # The Compose specification defaults this to true. Some Compose versions
+    # omit the default from rendered JSON. An explicit false still fails.
+    assert mount.get("bind", {}).get("create_host_path", True) is True, mount
 assert not config.get("volumes"), config.get("volumes")
+assert "MOD_IDS" not in config["services"]["conan"]["environment"]
 PY
 then
     ok "canonical Compose creates project-relative bind mount directories"
@@ -115,6 +120,23 @@ if docker compose -f docker-compose.yml -f "$legacy_overlay" config 2>"$scratch/
 else
     bad "the documented env_file overlay does not inject .env values"
     sed 's/^/     /' "$scratch/legacy.err" | tail -5
+fi
+rm -f "$legacy_overlay"
+
+# Quoted empty is a deliberate vanilla selection and must survive rendering.
+cat > "$legacy_overlay" <<'YAML'
+services:
+  conan:
+    environment:
+      MOD_IDS: ""
+YAML
+if ADMIN_PASSWORD=compose-check-password docker compose --env-file /dev/null \
+    -f docker-compose.yml -f "$legacy_overlay" config --format json >"$scratch/empty.json" &&
+    python3 -c 'import json, sys; assert json.load(sys.stdin)["services"]["conan"]["environment"]["MOD_IDS"] == ""' \
+        <"$scratch/empty.json"; then
+    ok "explicit empty MOD_IDS is passed through to the runtime"
+else
+    bad "explicit empty MOD_IDS did not survive Compose rendering"
 fi
 rm -f "$legacy_overlay"
 
@@ -149,7 +171,6 @@ for dir in examples/bind-mount examples/modded examples/multi-instance \
     printf 'ADMIN_PASSWORD=%s\n' "compose-check-password" >> "$dir/.env"
     expect_ok "$dir/docker-compose.yml" \
         docker compose --env-file "$dir/.env" -f "$dir/docker-compose.yml" config --quiet
-    rm -f "$dir/.env"
 done
 
 # Overlay examples are not standalone stacks: they refine the canonical file.
@@ -169,21 +190,45 @@ else
     sed 's/^/     /' "$scratch/err" | tail -5
 fi
 
-# ---- RCON must never be published by default ------------------------------
-rcon_published=0
+# ---- inspect the effective control-plane exposure -------------------------
+private=1
 for file in docker-compose.yml deploy/portainer/stack.yml deploy/portainer/stack.build.yml \
     examples/bind-mount/docker-compose.yml examples/modded/docker-compose.yml \
     examples/multi-instance/docker-compose.yml examples/s3-offsite/docker-compose.yml \
-    examples/metrics/docker-compose.yml; do
-    if grep -E '^\s*-\s*"?\$\{?RCON_PORT' "$file" | grep -v '^\s*#' >/dev/null 2>&1; then
-        rcon_published=1
-        printf '     %s publishes RCON\n' "$file"
+    examples/metrics/docker-compose.yml examples/resource-profiles/constrained.yml \
+    examples/resource-profiles/shared.yml examples/resource-profiles/dedicated.yml; do
+    environment=/dev/null
+    if [[ -f "$(dirname "$file")/.env" && "$(dirname "$file")" != "." ]]; then
+        environment="$(dirname "$file")/.env"
+    fi
+    if ! ADMIN_PASSWORD=compose-check-password docker compose --env-file "$environment" -f "$file" \
+        config --format json >"$scratch/services.json" || ! python3 - "$scratch/services.json" <<'PY_CHECK'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    services = json.load(handle)["services"]
+
+for service in services.values():
+    if "conanexileslegacy" not in service.get("image", "") and not any(
+        mount["target"] == "/conanexiles" for mount in service.get("volumes", [])
+    ):
+        continue
+    env = service.get("environment", {})
+    control_ports = {int(env.get("RCON_PORT", 25575)), int(env.get("METRICS_PORT", 9109))}
+    assert service.get("network_mode") != "host", "host networking bypasses port privacy"
+    for port in service.get("ports", []):
+        assert port["protocol"] != "tcp" or port["target"] not in control_ports, port
+PY_CHECK
+    then
+        private=0
+        printf '     %s has an invalid resolved RCON or metrics binding\n' "$file"
     fi
 done
-if [ "$rcon_published" = 0 ]; then
-    ok "RCON is not published by any shipped compose file"
+if [ "$private" = 1 ]; then
+    ok "shipped Compose templates keep game RCON and metrics unpublished"
 else
-    bad "a shipped compose file publishes RCON by default"
+    bad "a shipped Compose template exposes a private game listener"
 fi
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"

@@ -5,14 +5,68 @@ All notable changes to this project are documented here. Format loosely follows
 
 ## Unreleased
 
+### Deployment and runtime simplification
+
+- Put the common server, mod and backup settings first in the root Compose
+  file. The configuration reference covers advanced settings. Existing active
+  defaults, environment interpolation and volume paths are preserved.
+- Make day-to-day commands easier to find. Human-readable status separates
+  Workshop selection, transfers and activated PAKs. Offline `conand config`
+  preserves the supervisor's most recent status file.
+- Reuse SHA-256 proofs within one Workshop transaction when the same path,
+  manifest entry and file identity still match. Poll status at the existing
+  deadline with fewer diagnostics reads between publications.
+
+### Restore, security and release readiness
+
+- Hold lifecycle exclusion through offline restore, import, repair, Steam
+  mutations and cache cleanup. Resume interrupted world changes with
+  `conand restore --recover --yes` using the durable undo set.
+- Verify archive file sets and SHA-256 hashes before applying them. Allow a
+  missing local checksum sidecar only with the explicit opt-in, and keep
+  staging and default redacted bundle output private.
+- Preserve encrypted upload material across retries, reconcile ambiguous
+  remote commits, and retain recoverable backups when remote metadata is
+  missing or contradictory.
+- Scope privileged volume adoption to the mounted roots and keep ownership
+  records in private container state. Honor `SKIP_OWNERSHIP_FIX` on all
+  data mounts and verify the SteamCMD bootstrap hash before extraction.
+- Bound runtime log backpressure, shutdown work, RCON deadlines and metrics
+  request concurrency. Claim maintenance requests before decoding and
+  acknowledge the result in status.
+- Read `RCON_PASSWORD_FILE` and validate effective ports through startup and
+  `conand config validate`. Keep optional listeners private by default.
+- Require reviewed main source, exact candidate digest and short functional
+  acceptance evidence for promotion and latest retags.
+
+### Durable Workshop cache and exact activation
+
+- Retain verified Workshop PAKs independently of rollback generations. Seed
+  from surviving generations before pruning and report superseded objects
+  with `conand mods cache`. Repair a damaged record from a verified retained
+  generation only when its content and version evidence agree.
+- Block launch when startup cannot apply a configured selection. Preserve the
+  old modlist and report the requested and retained IDs. A failed automatic
+  refresh can relaunch the same verified manual selection.
+- Prepare scheduled Workshop deltas with their unchanged local files and
+  commit changed Steam metadata hints after verification and activation.
+
+### Startup, crash evidence and world safety
+
+- Preserve one bounded launch phase during retries, with a separate attempt
+  count and separate selection, transfer and activated PAK totals.
+- Capture pre-fatal dependency and thread evidence in crash reports, distinguish
+  A2S reachability from configured identity, and redact exported evidence.
+- Preserve committed SQLite WAL data during raw world imports and keep the
+  newly published backup through same-second retention.
+
 ### Explicit empty mod selection on startup
 
 - Restore the documented `MOD_IDS: ""` behavior in the staged Workshop startup
   path: clear the active modlist without a download, without requiring
   `MOD_ALLOW_EMPTY=true`, and without deleting retained mod generations.
 - Add a daemon startup regression test that clears a nonempty generation and
-  restores it from the cache. Unavailable nonempty selections retain their
-  existing failure policy.
+  restores it from the cache.
 
 ### Deployment: browsable project storage
 

@@ -179,3 +179,14 @@ def test_export_is_read_only_for_the_volumes(paths, make_settings, log):
     before = snapshot()
     export(make_settings(), paths, log, paths.root.parent / "diag.tar.gz")
     assert snapshot() == before
+
+
+def test_redact_evidence_handles_nested_crash_and_player_lines():
+    from cond.diagnostics import redact_evidence
+
+    result = redact_evidence({
+        "fatal": {"sample": "user 76561198000000001 token=testing-token"},
+        "last_lines": ["LogChat: private-text", "raw-value: test-fixture-secret", "AsyncLoading.cpp:3485"],
+    }, ("test-fixture-secret",))
+    assert result["fatal"]["sample"] == "user <player-id> token=<redacted>"
+    assert result["last_lines"] == ["<chat omitted>", "raw-value: <redacted>", "AsyncLoading.cpp:3485"]

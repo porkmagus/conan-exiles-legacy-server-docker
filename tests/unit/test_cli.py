@@ -34,6 +34,7 @@ def write_state(paths: Paths, **overrides) -> RuntimeState:
     state.state = State.READY.value
     state.health_ok = True
     state.health_checked_at = time.time()
+    state.updated_at = time.time()
     state.build = "100"
     for key, value in overrides.items():
         setattr(state, key, value)
@@ -92,6 +93,19 @@ def test_status_without_state_explains(env_paths, capsys):
     assert "no runtime state" in capsys.readouterr().out
 
 
+def test_status_distinguishes_workshop_item_transfer_and_pak_counts(env_paths, capsys):
+    startup = {"stage": "Wine / UE4", "launch_attempt": 3, "requested": 49, "local_verified": 44,
+               "transfer_total": 5, "transfer_done": 5, "transfer_state": "complete", "downloaded": 5,
+               "failed": 0, "activated_paks": 54, "items_total": 5, "items_done": 5}
+    write_state(env_paths, startup=startup)
+    assert cli.main(["status", "--no-query"]) == 0
+    output = capsys.readouterr().out
+    assert "launch attempt 3  transfers 5/5 (complete)" in output
+    assert "49 requested, 44 verified locally, 5 fetched, 0 failed, 54 active PAKs" in output
+    assert cli.main(["status", "--no-query", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["startup"] == startup
+
+
 def test_version(capsys):
     with pytest.raises(SystemExit) as caught:
         cli.main(["--version"])
@@ -107,6 +121,30 @@ def test_config_error_is_reported_without_a_traceback(env_paths, monkeypatch, ca
     code = cli.main(["config"])
     assert code == 78
     assert "ADMIN_PASSWORD is required" in capsys.readouterr().err
+
+
+def test_offline_config_apply_preserves_the_last_supervisor_status(env_paths, monkeypatch, capsys):
+    monkeypatch.setenv("ADMIN_PASSWORD", "admin-secret-1")
+    monkeypatch.setenv("SERVER_NAME", "Offline settings edit")
+    write_state(env_paths, state="stopped", generation="abc123")
+    status = env_paths.state_file.read_bytes()
+
+    assert cli.main(["config"]) == 0
+    assert json.loads(capsys.readouterr().out)["changes"]
+    assert env_paths.state_file.read_bytes() == status
+    assert "ServerName=Offline settings edit" in (env_paths.config_dir / "Engine.ini").read_text()
+
+
+def test_cli_help_lists_everyday_and_recovery_commands(capsys):
+    with pytest.raises(SystemExit) as error:
+        cli.main(["--help"])
+    assert error.value.code == 0
+    help_text = capsys.readouterr().out
+    everyday, all_commands = help_text.split("all commands:", 1)
+    for command in ("status", "doctor", "mods cache", "backups list", "restore --recover --yes", "crash-brake reset"):
+        assert command in everyday
+    for command in ("server", "recovery", "repair"):
+        assert command in all_commands
 
 
 def test_rcon_requires_a_password(env_paths, monkeypatch, capsys):
@@ -299,3 +337,12 @@ def test_remote_status_works_without_the_feature(ops_env, capsys):
 def test_recovery_plan_requires_configuration(ops_env, capsys):
     assert cli.main(["recovery", "plan", "20260101T120000Z-0123abcd"]) == 1
     assert "not configured" in capsys.readouterr().err
+
+
+def test_healthcheck_uses_advertised_health_and_maintenance_freshness(env_paths):
+    write_state(env_paths, health_checked_at=time.time() - 120, health_max_age=150)
+    assert cli.main(["healthcheck"]) == 0
+    write_state(env_paths, health_checked_at=time.time() - 40, health_max_age=30)
+    assert cli.main(["healthcheck"]) == 1
+    write_state(env_paths, state=State.UPDATING.value, updated_at=time.time() - 200, state_max_age=90)
+    assert cli.main(["healthcheck"]) == 1

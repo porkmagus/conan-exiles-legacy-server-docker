@@ -28,15 +28,13 @@ Design rules
   absolute paths, ``..``, symlinks, hardlinks, devices, duplicate or
   case-colliding names, entry-count/size limits and a compression-ratio bound.
 * **Imports are transactional.** A journal is written before the first byte is
-  replaced, the previous world is archived first, and a failure restores that
-  archive (or removes exactly the files this import created when there was no
-  previous world).
+  replaced, the previous world is archived first, and a durable undo set covers each
+  installed file and SQLite sidecar.
 """
 
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -44,31 +42,32 @@ import shutil
 import stat
 import tarfile
 import tempfile
-import time
 import uuid
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from . import APP_ID, BRANCH, __version__
-from .backup import BackupManager, snapshot_sqlite
+from .archive import BoundedTarInfo, check_zip_index
+from .backup import MAX_MANIFEST_BYTES, BackupManager, _sqlite_quick_check, _verify_payload, snapshot_sqlite
 from .envcfg import Settings
 from .errors import ConanError, RestoreError
-from .fsutil import file_lock, free_bytes, human_bytes, lock_is_held
-from .ini import IniDocument, write_text_atomic
+from .fsutil import file_lock, free_bytes, human_bytes, sha256_file
+from .ini import IniDocument, credential_key, write_text_atomic
 from .layout import STATE_DIR_NAME, STATE_DIR_NAMES
 from .log import Logger
 from .mods import Generation, ModFile, generation_id_for
 from .paths import Paths
+from .worldapply import LEGACY_JOURNAL, copy_to, offline
+from .worldapply import apply as apply_world
 
 BUNDLE_SCHEMA = 1
 BUNDLE_KIND = "conand-server-bundle"
 MANIFEST_NAME = "conand-bundle.json"
 SUMMARY_SCHEMA = 1
-JOURNAL_SCHEMA = 1
-IMPORT_JOURNAL = "portable-import.json"
 
 # Hard bounds. A real Legacy world is a few GiB at most; these are generous
 # enough for a large modded export and small enough that a bomb is refused.
@@ -78,7 +77,6 @@ MAX_RATIO = 250
 MAX_DEPTH = 12
 
 AUTOSAVE_RE = re.compile(r"^game_backup[_-]?\d*\.db$", re.IGNORECASE)
-SECRET_KEYS = ("AdminPassword", "RconPassword", "ServerPassword")
 _ID_RUN_RE = re.compile(r"\d{3,20}")
 _GENS_MARKER_RE = re.compile(
     r"[\\/](?:\.conand|conand)[\\/]mods[\\/]gens[\\/]([A-Za-z0-9_.-]+)[\\/]", re.IGNORECASE
@@ -381,10 +379,10 @@ def _check_member_budget(count: int, total: int, declared: int) -> None:
 def _extract_tar(archive: Path, destination: Path) -> int:
     total = 0
     seen: set[str] = set()
-    with tarfile.open(archive, "r:gz") as tar:
-        members = tar.getmembers()
-        _check_member_budget(len(members), sum(max(member.size, 0) for member in members), archive.stat().st_size)
-        for member in members:
+    compressed = archive.stat().st_size
+    with tarfile.open(archive, "r|*", stream=True, tarinfo=BoundedTarInfo) as tar:
+        for index, member in enumerate(tar, 1):
+            _check_member_budget(index, total + max(member.size, 0), compressed)
             name = _clean_member(member.name)
             if not name:
                 continue
@@ -413,28 +411,30 @@ def _extract_tar(archive: Path, destination: Path) -> int:
 def _extract_zip(archive: Path, destination: Path) -> int:
     total = 0
     seen: set[str] = set()
-    with zipfile.ZipFile(archive) as bundle:
-        infos = bundle.infolist()
-        _check_member_budget(len(infos), sum(max(info.file_size, 0) for info in infos), archive.stat().st_size)
-        for info in infos:
-            name = _clean_member(info.filename)
-            if not name:
-                continue
-            mode = (info.external_attr >> 16) & 0xFFFF
-            if stat.S_ISLNK(mode):
-                raise RestoreError(f"archive member is a symlink: {info.filename}")
-            lowered = name.casefold()
-            if lowered in seen:
-                raise RestoreError(f"archive has duplicate or case-colliding entry: {name}")
-            seen.add(lowered)
-            target = destination / name
-            if info.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with bundle.open(info) as source, open(target, "wb") as sink:
-                shutil.copyfileobj(source, sink, length=1024 * 1024)
-            total += info.file_size
+    with archive.open("rb") as handle:
+        check_zip_index(handle, MAX_MEMBERS)
+        with zipfile.ZipFile(handle) as bundle:
+            infos = bundle.infolist()
+            _check_member_budget(len(infos), sum(max(info.file_size, 0) for info in infos), archive.stat().st_size)
+            for info in infos:
+                name = _clean_member(info.filename)
+                if not name:
+                    continue
+                mode = (info.external_attr >> 16) & 0xFFFF
+                if stat.S_ISLNK(mode):
+                    raise RestoreError(f"archive member is a symlink: {info.filename}")
+                lowered = name.casefold()
+                if lowered in seen:
+                    raise RestoreError(f"archive has duplicate or case-colliding entry: {name}")
+                seen.add(lowered)
+                target = destination / name
+                if info.is_dir():
+                    target.mkdir(parents=True, exist_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(info) as source, open(target, "wb") as sink:
+                    shutil.copyfileobj(source, sink, length=1024 * 1024)
+                total += info.file_size
     return total
 
 
@@ -443,11 +443,11 @@ def extract_archive(archive: Path, destination: Path) -> int:
     archive = archive.expanduser()
     if not archive.is_file():
         raise ConanError(f"archive not found: {archive}")
-    if zipfile.is_zipfile(archive):
-        return _extract_zip(archive, destination)
     try:
+        if zipfile.is_zipfile(archive):
+            return _extract_zip(archive, destination)
         return _extract_tar(archive, destination)
-    except tarfile.TarError as error:
+    except (tarfile.TarError, zipfile.BadZipFile) as error:
         raise ConanError(f"{archive.name} is not a readable tar.gz or zip archive: {error}") from None
 
 
@@ -491,14 +491,6 @@ def _describe_files(layout: WorldLayout) -> tuple[list[dict[str, object]], int]:
     return entries, total
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def inspect_source(path: Path) -> dict[str, object]:
     """Read-only description of a directory or archive. Never writes."""
     with source_tree(path) as (root, kind):
@@ -540,6 +532,8 @@ def _ini_absolute_paths(config_dir: Path | None) -> list[str]:
             if "=" not in line or line.lstrip().startswith((";", "#", "[")):
                 continue
             key, _, value = line.partition("=")
+            if credential_key(key):
+                continue
             text = value.strip()
             if re.match(r"^[A-Za-z]:[\\/]", text) or (text.startswith("/") and len(text) > 1 and " " not in text):
                 findings.append(f"{ini.name} [{key.strip()}] = {text}")
@@ -609,8 +603,7 @@ def _redact_ini(source: Path, destination: Path) -> list[str]:
     omitted: list[str] = []
     document = IniDocument.from_path(source)
     section = ""
-    secrets: list[tuple[str, str]] = []
-    for line in document.lines:
+    for index, line in enumerate(document.lines):
         stripped = line.strip()
         if stripped.startswith("[") and stripped.endswith("]"):
             section = stripped[1:-1].strip()
@@ -619,12 +612,10 @@ def _redact_ini(source: Path, destination: Path) -> list[str]:
             continue
         key, _, value = line.partition("=")
         name = key.strip()
-        if name in SECRET_KEYS:
+        if credential_key(name):
             if value.strip():
                 omitted.append(f"{source.name} [{section}] {name}")
-            secrets.append((section, name))
-    for section_name, key in secrets:
-        document.set(section_name, key, "")
+            document.lines[index] = f"{key}="
     write_text_atomic(destination, document.render(), mode=0o600)
     return omitted
 
@@ -658,7 +649,8 @@ def export_bundle(
     output = output.expanduser()
     work = paths.backups / f".export-{uuid.uuid4().hex}"
     payload = work / "payload"
-    payload.mkdir(parents=True, exist_ok=True)
+    work.mkdir(parents=True, mode=0o700)
+    payload.mkdir()
     entries: list[dict[str, object]] = []
     omitted: list[str] = []
     try:
@@ -749,13 +741,16 @@ def export_bundle(
             os.chmod(destination, 0o600)
             written = destination
         else:
-            shutil.copyfile(temporary, output)
-            os.chmod(output, 0o600)
+            with tempfile.TemporaryDirectory(prefix=".bundle-", dir=output.parent) as staging:
+                outgoing = Path(staging) / "bundle.tar.gz"
+                copy_to(temporary, outgoing)
+                with outgoing.open("rb") as handle:
+                    os.fsync(handle.fileno())
+                os.replace(outgoing, output)
             written = output
-        digest = _sha256(written)
+        digest = sha256_file(written)
         sidecar = written.with_suffix(written.suffix + ".sha256")
-        sidecar.write_text(f"{digest}  {written.name}\n", encoding="utf-8")
-        os.chmod(sidecar, 0o600)
+        write_text_atomic(sidecar, f"{digest}  {written.name}\n", mode=0o600)
         log.info(
             "server bundle written",
             archive=written.name,
@@ -783,7 +778,7 @@ def export_bundle(
 def _bundle_entry(path: Path, root: Path, *, kind: str) -> dict[str, object]:
     return {
         "path": str(path.relative_to(root)),
-        "sha256": _sha256(path),
+        "sha256": sha256_file(path),
         "size": path.stat().st_size,
         "kind": kind,
     }
@@ -813,7 +808,7 @@ def _write_bundle_archive(payload: Path, target: Path) -> None:
 # importing
 # --------------------------------------------------------------------------
 def inspect_bundle(archive: Path) -> dict[str, object]:
-    """Read a bundle's manifest and validate its members without extracting."""
+    """Extract and verify a bundle in disposable storage."""
     archive = archive.expanduser()
     if not archive.is_file():
         raise ConanError(f"archive not found: {archive}")
@@ -825,14 +820,7 @@ def inspect_bundle(archive: Path) -> dict[str, object]:
                 hint="use `conand migrate inspect` for a raw server export",
             )
         manifest = _read_bundle_manifest(manifest_path)
-        verified = 0
-        for entry in manifest.get("files", []):
-            path = root / str(entry["path"])
-            if not path.is_file():
-                raise ConanError(f"bundle is missing {entry['path']}")
-            if path.stat().st_size != int(entry["size"]):
-                raise ConanError(f"bundle size mismatch for {entry['path']}")
-            verified += 1
+        _verify_bundle_tree(root, manifest)
         return {
             "schema": SUMMARY_SCHEMA,
             "kind": "bundle",
@@ -842,7 +830,7 @@ def inspect_bundle(archive: Path) -> dict[str, object]:
             "build": manifest.get("build"),
             "branch": manifest.get("branch"),
             "mod_ids": manifest.get("mod_ids", []),
-            "files": verified,
+            "files": len(manifest["files"]),
             "bytes": sum(int(entry["size"]) for entry in manifest.get("files", [])),
             "secrets_included": bool((manifest.get("secrets") or {}).get("included")),
             "omitted_keys": (manifest.get("secrets") or {}).get("omitted_keys", []),
@@ -852,16 +840,42 @@ def inspect_bundle(archive: Path) -> dict[str, object]:
 
 def _read_bundle_manifest(path: Path) -> dict:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as error:
-        raise ConanError(f"bundle manifest is unreadable: {error}") from None
-    if int(data.get("schema", 0)) != BUNDLE_SCHEMA:
-        raise ConanError(f"unsupported bundle schema {data.get('schema')!r}")
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_MANIFEST_BYTES + 1)
+        if len(raw) > MAX_MANIFEST_BYTES:
+            raise ConanError("bundle manifest exceeds size limit")
+        data = json.loads(raw)
+    except (OSError, ValueError, RecursionError):
+        raise ConanError("bundle manifest is unreadable") from None
+    if not isinstance(data, dict) or data.get("schema") != BUNDLE_SCHEMA:
+        raise ConanError("unsupported bundle schema")
     if data.get("kind") != BUNDLE_KIND:
         raise ConanError(f"{path.name} is not a {BUNDLE_KIND}")
     if not isinstance(data.get("files"), list):
         raise ConanError("bundle manifest has no file list")
     return data
+
+
+def _verify_bundle_tree(root: Path, manifest: dict) -> None:
+    observed: dict[str, tuple[int, str]] = {}
+    seen: set[str] = set()
+    total = count = 0
+    for path in root.rglob("*"):
+        count += 1
+        _check_member_budget(count, total, 0)
+        name = path.relative_to(root).as_posix()
+        if path.is_symlink() or name.casefold() in seen:
+            raise RestoreError(f"bundle contains a link or duplicate path: {name}")
+        seen.add(name.casefold())
+        if path.is_dir() or name == MANIFEST_NAME:
+            continue
+        if not path.is_file():
+            raise RestoreError(f"bundle member is not a regular file: {name}")
+        size = path.stat().st_size
+        total += size
+        _check_member_budget(count, total, 0)
+        observed[name] = (size, sha256_file(path))
+    _verify_payload(manifest["files"], observed)
 
 
 def import_source(
@@ -873,6 +887,7 @@ def import_source(
     apply: bool = False,
     attest_legacy: bool = False,
     target_saved: Path | None = None,
+    after_apply: Callable[[], None] | None = None,
 ) -> ImportResult:
     """Import a foreign layout or a bundle. ``apply=False`` plans only."""
     with source_tree(path) as (root, kind):
@@ -880,6 +895,7 @@ def import_source(
         manifest_path = root / MANIFEST_NAME
         if manifest_path.is_file():
             bundle_manifest = _read_bundle_manifest(manifest_path)
+            _verify_bundle_tree(root, bundle_manifest)
             layout = _layout_from_bundle(root, bundle_manifest)
             source_type = "bundle"
         else:
@@ -920,7 +936,10 @@ def import_source(
             result.steps.append("archive extracted into a temporary directory")
         if not apply:
             return result
-        _apply_import(layout, bundle_manifest, settings, paths, log, result, target_saved=target_saved)
+        with offline(paths, "import a world"):
+            _apply_import(layout, bundle_manifest, settings, paths, log, result, target_saved=target_saved)
+            if after_apply is not None:
+                after_apply()
         result.applied = True
         return result
 
@@ -962,113 +981,66 @@ def _apply_import(
     *,
     target_saved: Path | None,
 ) -> None:
-    lifecycle = paths.locks_dir / "lifecycle.lock"
-    if lock_is_held(lifecycle):
-        raise RestoreError(
-            "the server is running",
-            hint="stop the container before importing a world",
-        )
     target = target_saved or paths.saved_dir
     required = int(result.bytes * 1.2) + 64 * 1024 * 1024
     if free_bytes(paths.root) < required:
         raise RestoreError(
             f"not enough free space: need {human_bytes(required)}, have {human_bytes(free_bytes(paths.root))}"
         )
-    with file_lock(paths.locks_dir / "portable.lock", timeout=600):
+    jobs: dict[Path, Callable[[Path], None] | None] = {}
+    databases = []
+    for database in layout.databases:
+        destination = target / database.name
+        for suffix in ("-wal", "-shm", "-journal"):
+            jobs[destination.with_name(destination.name + suffix)] = None
+        jobs[destination] = partial(_install_file, database, sqlite_snapshot=bundle_manifest is None)
+        databases.append(destination)
+    if layout.config_dir is not None:
+        for ini in sorted(layout.config_dir.glob("*.ini")):
+            jobs[paths.config_dir / ini.name] = partial(_install_file, ini)
+        for finding in _ini_absolute_paths(layout.config_dir):
+            result.warnings.append(f"absolute path in config may need adjusting: {finding}")
+    result.mods_restored = _restore_mods(layout, bundle_manifest, paths, jobs, result)
+
+    def verify() -> None:
+        for database in databases:
+            _sqlite_quick_check(database, RestoreError, immutable=True)
+
+    with file_lock(paths.locks_dir / "backup.lock", timeout=1800):
         manager = BackupManager(settings, paths, log)
-        safety: Path | None = None
-        if target.is_dir() and any(target.glob("*.db")):
+        safety = None
+        if manager.has_world():
             log.info("import: writing a pre-import safety archive")
-            archive = manager.create(reason="pre-import")
+            archive = manager._create_locked("pre-import", None)
             if archive is None:
                 raise RestoreError("could not write a pre-import safety archive; aborting")
             safety = archive.path
             result.safety_archive = str(safety)
             result.steps.append(f"safety archive: {safety.name}")
 
-        journal = _ImportJournal(paths, target)
-        created: list[str] = []
-        written: list[str] = []
-        journal.write("staged", safety=str(safety) if safety else None, created=created, written=written)
-        try:
-            with file_lock(paths.locks_dir / "backup.lock", timeout=1800):
-                journal.write(
-                    "applying",
-                    safety=str(safety) if safety else None,
-                    created=created,
-                    written=written,
-                )
-                _copy_world(layout, target, created, written)
-                _copy_config(layout, paths, created, written, result)
-                mods_restored = _restore_mods(layout, bundle_manifest, paths, created, written, result)
-                result.mods_restored = mods_restored
-                _verify_databases(target)
-            journal.write("applied", safety=str(safety) if safety else None, created=created, written=written)
-            journal.clear()
-        except BaseException as error:
-            journal.write(
-                "failed",
-                safety=str(safety) if safety else None,
-                created=created,
-                written=written,
-                error=str(error),
-            )
-            _rollback(manager, paths, log, safety, created, written)
-            journal.clear()
-            raise
-        result.files = len(written)
-        result.needs_install = not paths.exe.is_file()
-        result.steps.append(f"applied {len(written)} file(s) into {target}")
-        if result.needs_install:
-            result.steps.append("the Legacy depot is missing: run `conand install --force` before starting")
-        if result.mods_restored:
-            result.steps.append("mods restored from bundled paks")
-        elif layout.mod_ids:
-            result.steps.append("run `conand mods apply` to re-download the recorded mod ids")
-
-
-def _copy_world(layout: WorldLayout, target: Path, created: list[str], written: list[str]) -> None:
-    target.mkdir(parents=True, exist_ok=True)
-    for database in layout.databases:
-        destination = target / database.name
-        _install_file(database, destination, created, written)
-        # A torn sidecar from the source host is never copied; the snapshot
-        # itself is self-contained after the quick_check below.
-        for suffix in ("-wal", "-shm"):
-            with contextlib.suppress(FileNotFoundError):
-                destination.with_name(destination.name + suffix).unlink()
-
-
-def _copy_config(
-    layout: WorldLayout,
-    paths: Paths,
-    created: list[str],
-    written: list[str],
-    result: ImportResult,
-) -> None:
-    if layout.config_dir is None:
-        return
-    paths.config_dir.mkdir(parents=True, exist_ok=True)
-    for ini in sorted(layout.config_dir.glob("*.ini")):
-        destination = paths.config_dir / ini.name
-        _install_file(ini, destination, created, written)
-    absolute = _ini_absolute_paths(paths.config_dir)
-    for finding in absolute:
-        result.warnings.append(f"absolute path in config may need adjusting: {finding}")
+        apply_world(paths, jobs, safety=safety, verify=verify)
+    result.files = sum(action is not None for action in jobs.values())
+    result.needs_install = not paths.exe.is_file()
+    result.steps.append(f"applied {result.files} file(s) into {target}")
+    if result.needs_install:
+        result.steps.append("the Legacy depot is missing: run `conand install --force` before starting")
+    if result.mods_restored:
+        result.steps.append("mods restored from bundled paks")
+    elif layout.mod_ids:
+        result.steps.append("run `conand mods apply` to re-download the recorded mod ids")
 
 
 def _restore_mods(
     layout: WorldLayout,
     bundle_manifest: dict | None,
     paths: Paths,
-    created: list[str],
-    written: list[str],
+    jobs: dict[Path, Callable[[Path], None] | None],
     result: ImportResult,
 ) -> list[str]:
     restored: list[str] = []
     root = layout.saved_dir.parent
     paks_root = root / "Mods" / "paks"
-    if paks_root.is_dir():
+    if bundle_manifest is not None and paks_root.is_dir():
         for directory in sorted(paks_root.iterdir()):
             if not directory.is_dir():
                 continue
@@ -1085,11 +1057,11 @@ def _restore_mods(
                 if not source.is_file():
                     raise ConanError(f"bundle is missing mod pak {source.relative_to(root)}")
                 destination = paths.gens_dir / generation.generation_id / str(item.mod_id) / item.relative_path
-                _install_file(source, destination, created, written)
-                if _sha256(destination) != item.sha256:
-                    raise ConanError(f"bundled mod pak {item.relative_path} does not match its recorded hash")
-            _write_generation_manifest(paths, generation, created, written)
-            _activate_generation(paths, generation, created, written)
+                jobs[destination] = partial(_stage_pak, source, item)
+            _write_generation_manifest(paths, generation, jobs)
+            target = paths.gens_dir / generation.generation_id
+            lines = [f"Z:{target / str(item.mod_id) / item.relative_path}" for item in generation.files]
+            jobs[paths.modlist] = partial(_stage_text, "".join(f"{line}\n" for line in lines))
             restored.append(generation.generation_id)
         return restored
 
@@ -1097,9 +1069,7 @@ def _restore_mods(
         text = layout.modlist.read_text(encoding="utf-8", errors="replace")
         rewritten, warnings = rewrite_modlist(text, paths)
         result.warnings.extend(warnings)
-        destination = paths.modlist
-        paths.mods_dir.mkdir(parents=True, exist_ok=True)
-        _install_text(destination, rewritten, created, written)
+        jobs[paths.modlist] = partial(_stage_text, rewritten)
         result.steps.append("modlist.txt copied (absolute entries were reported, not silently rewritten)")
     for entry in (bundle_manifest or {}).get("files", []):
         if str(entry.get("kind")) == "generation":
@@ -1108,7 +1078,7 @@ def _restore_mods(
                 continue
             generation = _generation_from_manifest(source.parent.name, source)
             if generation is not None:
-                _write_generation_manifest(paths, generation, created, written)
+                _write_generation_manifest(paths, generation, jobs)
     return restored
 
 
@@ -1139,7 +1109,10 @@ def _generation_from_manifest(generation_id: str, manifest: Path) -> Generation 
     if not files:
         return None
     expected = generation_id_for(files)
-    if expected != generation_id and expected != str(data.get("generation")):
+    if expected != generation_id or any(
+        item.mod_id <= 0 or not item.relative_path.lower().endswith(".pak")
+        or _clean_member(item.relative_path) != item.relative_path for item in files
+    ):
         # A manifest whose content does not hash to its directory is not a
         # generation this runtime produced; refuse to activate it.
         return None
@@ -1151,17 +1124,12 @@ def _generation_from_manifest(generation_id: str, manifest: Path) -> Generation 
     )
 
 
-def _write_generation_manifest(paths: Paths, generation: Generation, created: list[str], written: list[str]) -> None:
+def _write_generation_manifest(
+    paths: Paths, generation: Generation, jobs: dict[Path, Callable[[Path], None] | None]
+) -> None:
     destination = paths.gens_dir / generation.generation_id / "manifest.json"
     body = json.dumps(generation.as_dict(), indent=2, sort_keys=True) + "\n"
-    _install_text(destination, body, created, written)
-
-
-def _activate_generation(paths: Paths, generation: Generation, created: list[str], written: list[str]) -> None:
-    target = paths.gens_dir / generation.generation_id
-    lines = [f"Z:{target / str(item.mod_id) / item.relative_path}" for item in generation.files]
-    paths.mods_dir.mkdir(parents=True, exist_ok=True)
-    _install_text(paths.modlist, "".join(f"{line}\n" for line in lines), created, written)
+    jobs[destination] = partial(_stage_text, body)
 
 
 def rewrite_modlist(text: str, paths: Paths) -> tuple[str, list[str]]:
@@ -1186,121 +1154,37 @@ def rewrite_modlist(text: str, paths: Paths) -> tuple[str, list[str]]:
     return "".join(f"{line}\n" for line in lines), warnings
 
 
-def _install_text(destination: Path, body: str, created: list[str], written: list[str]) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if not destination.exists():
-        created.append(str(destination))
-    write_text_atomic(destination, body, mode=0o640)
-    written.append(str(destination))
+def _stage_text(body: str, destination: Path) -> None:
+    destination.write_text(body, encoding="utf-8")
 
 
-def _install_file(source: Path, destination: Path, created: list[str], written: list[str]) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    if not destination.exists():
-        created.append(str(destination))
-    temporary = destination.with_name(f".import-{destination.name}")
-    shutil.copyfile(source, temporary)
-    os.chmod(temporary, 0o640)
-    with open(temporary, "rb") as handle:
-        os.fsync(handle.fileno())
-    os.replace(temporary, destination)
-    written.append(str(destination))
+def _stage_pak(source: Path, item: ModFile, destination: Path) -> None:
+    shutil.copyfile(source, destination)
+    if destination.stat().st_size != item.size or sha256_file(destination) != item.sha256:
+        raise RestoreError(f"bundled mod pak {item.relative_path} does not match its recorded hash")
 
 
-def _verify_databases(target: Path) -> None:
-    for database in sorted(target.glob("*.db")):
-        if AUTOSAVE_RE.match(database.name):
-            continue
-        _quick_check(database)
-
-
-def _quick_check(path: Path) -> None:
-    import sqlite3
-
-    try:
-        connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=15)
-    except sqlite3.Error as error:
-        raise RestoreError(f"cannot open {path.name}: {error}") from None
-    try:
-        row = connection.execute("PRAGMA quick_check").fetchone()
-    except sqlite3.Error as error:
-        raise RestoreError(f"integrity check failed for {path.name}: {error}") from None
-    finally:
-        connection.close()
-    if not row or row[0] != "ok":
-        raise RestoreError(f"integrity check failed for {path.name}: {row[0] if row else 'no result'}")
-
-
-def _rollback(
-    manager: BackupManager,
-    paths: Paths,
-    log: Logger,
-    safety: Path | None,
-    created: list[str],
-    written: list[str],
-) -> None:
-    """Undo a failed import: restore the safety archive, else remove our files."""
-    if safety is not None and safety.exists():
-        log.warn("import failed; restoring the pre-import archive", archive=safety.name)
-        manager.restore(safety, allow_unverified=False, safety_copy=False)
-        return
-    log.warn("import failed with no previous world; removing the files it created", files=len(created))
-    for name in reversed(created):
-        path = Path(name)
-        with contextlib.suppress(FileNotFoundError, OSError):
-            path.unlink()
-    # Empty directories the import created are harmless but noisy.
-    for name in reversed(written):
-        parent = Path(name).parent
-        with contextlib.suppress(OSError):
-            if parent.is_dir() and not any(parent.iterdir()):
-                parent.rmdir()
-    _ = paths  # kept for symmetry with the restore path
-
-
-class _ImportJournal:
-    """Records enough to reconcile an interrupted import on the next run."""
-
-    def __init__(self, paths: Paths, target: Path) -> None:
-        self.path = paths.state_dir / IMPORT_JOURNAL
-        self.target = target
-
-    def write(self, phase: str, **fields: object) -> None:
-        payload = {
-            "schema": JOURNAL_SCHEMA,
-            "phase": phase,
-            "target": str(self.target),
-            "updated_at": time.time(),
-            **fields,
-        }
-        with contextlib.suppress(OSError):
-            write_text_atomic(self.path, json.dumps(payload, indent=2, sort_keys=True) + "\n", mode=0o600)
-
-    def clear(self) -> None:
-        with contextlib.suppress(FileNotFoundError, OSError):
-            self.path.unlink()
+def _install_file(source: Path, destination: Path, *, sqlite_snapshot: bool = False) -> None:
+    if sqlite_snapshot:
+        if snapshot_sqlite(source, destination) == "file-copy":
+            _sqlite_quick_check(destination, RestoreError, immutable=True)
+    else:
+        shutil.copyfile(source, destination)
 
 
 def recover_interrupted_import(paths: Paths, log: Logger) -> dict[str, object] | None:
-    """Report (and clear) a journal left by a crashed import.
-
-    The import itself rolled back before re-raising, so a journal here means
-    the process died mid-write. The world may be inconsistent; the caller is
-    told which safety archive to restore instead of guessing.
-    """
-    if not paths.state_dir.is_dir():
-        return None
-    journal = paths.state_dir / IMPORT_JOURNAL
+    """Report a legacy import journal without discarding recovery evidence."""
+    journal = paths.state_dir / LEGACY_JOURNAL
     if not journal.is_file():
         return None
     try:
         payload = json.loads(journal.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         payload = {"phase": "unreadable"}
-    log.warn("an interrupted import was found", phase=payload.get("phase"))
-    with contextlib.suppress(OSError):
-        journal.unlink()
-    return dict(payload) if isinstance(payload, dict) else {"phase": "unknown"}
+    if not isinstance(payload, dict):
+        payload = {"phase": "unknown"}
+    log.warn("an older interrupted import needs manual recovery", phase=payload.get("phase"))
+    return payload
 
 
 # --------------------------------------------------------------------------

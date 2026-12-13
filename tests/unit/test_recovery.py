@@ -382,3 +382,18 @@ def test_encrypted_queue_round_trip_fails_closed_on_the_wrong_key(tmp_path, make
     result = restore(settings, target, log, store, cipher, info.backup_id, apply=True, skip_mods=True)
     assert read_world(target) == ["original"]
     assert result["encrypted"] is True
+
+
+def test_remote_restore_install_refuses_before_touching_depot(source, tmp_path, make_settings, log):
+    from cond.fsutil import file_lock
+
+    info, store, _client, _settings = source
+    target = paths_at(tmp_path, "excluded")
+    steam = FakeSteam(target, installed=None, available="123456")
+    with file_lock(target.locks_dir / "lifecycle.lock", timeout=0):
+        with pytest.raises(RestoreError, match="another offline operation"):
+            restore(make_settings(), target, log, store, None, info.backup_id, apply=True, install=True, steam=steam)
+        assert not target.manifest.exists()
+        assert not target.marker.exists()
+        assert not target.remote_work.exists()
+        assert not target.exe.exists()

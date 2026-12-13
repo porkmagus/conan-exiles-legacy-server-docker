@@ -207,7 +207,7 @@ def test_failed_integrity_check_leaves_the_world_untouched(paths: Paths, make_se
     before = (paths.saved_dir / "game.db").read_bytes()
     archive = paths.backups / "conanexiles-20260101T000001Z-bad.tar.gz"
     manifest = {"schema": 1, "created_at": "2026-01-01T00:00:01Z", "reason": "bad", "files": [
-        {"path": "Saved/game.db", "sha256": "x", "size": 7}
+        {"path": "Saved/game.db", "sha256": hashlib.sha256(b"garbage").hexdigest(), "size": 7}
     ]}
     with tarfile.open(archive, "w:gz") as tar:
         data = json.dumps(manifest).encode()
@@ -297,6 +297,53 @@ def test_two_backups_in_the_same_second_get_distinct_ids(paths, make_settings, l
     assert first.backup_id.startswith("20260101T120000Z-")
 
 
+def test_same_second_backup_survives_retention_at_publication(paths, make_settings, log, monkeypatch):
+    from datetime import datetime
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 1, 1, 12, tzinfo=tz)
+
+    monkeypatch.setattr(backup_module, "datetime", FrozenDatetime)
+    make_db(paths.saved_dir / "game.db")
+    mgr = manager(paths, make_settings(backup_retention=1), log)
+    write_archive = mgr._write_archive
+
+    def write_with_tied_mtime(payload: Path, target: Path) -> None:
+        write_archive(payload, target)
+        os.utime(target, (1, 1))
+
+    monkeypatch.setattr(mgr, "_write_archive", write_with_tied_mtime)
+    ids = set()
+    previous = None
+    for _ in range(3):
+        info = mgr.create(reason="manual")
+        assert info is not None
+        assert mgr.archives() == [info.path]
+        assert mgr.verify(info.path).backup_id == info.backup_id
+        if previous is not None:
+            assert not previous.exists()
+            assert not previous.with_suffix(previous.suffix + ".sha256").exists()
+        ids.add(info.backup_id)
+        previous = info.path
+    assert len(ids) == 3
+
+
+def test_prune_orders_same_second_backups_by_write_time(paths, make_settings, log):
+    older = paths.backups / "conanexiles-20260101T120000Z-shutdown.tar.gz"
+    newer = paths.backups / "conanexiles-20260101T120000Z-manual-1.tar.gz"
+    older.write_bytes(b"older")
+    newer.write_bytes(b"newer")
+    os.utime(older, (1, 1))
+    os.utime(newer, (3, 3))
+
+    mgr = manager(paths, make_settings(backup_retention=1), log)
+    assert mgr.archives() == [newer, older]
+    mgr.prune()
+    assert mgr.archives() == [newer]
+
+
 # --------------------------------------------------------------------------
 # Agent D: fault injection at the atomic transitions
 # --------------------------------------------------------------------------
@@ -308,7 +355,7 @@ def work_left(paths: Paths) -> list[str]:
 
 def build_archive(paths: Paths, world: Path | None, members: dict[str, bytes], manifest: object | None = None) -> Path:
     """Write a well-checksummed archive with explicit members and a sidecar."""
-    entries = [{"path": name, "sha256": "x", "size": len(data)} for name, data in members.items()]
+    entries = [{"path": name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)} for name, data in members.items()]
     payload = manifest if manifest is not None else {
         "schema": 1, "created_at": "2026-01-01T00:00:00Z", "reason": "manual", "files": entries,
     }
@@ -354,14 +401,14 @@ def test_fsync_failure_while_writing_the_archive_is_clean(paths: Paths, make_set
 
 def test_sidecar_write_failure_leaves_no_half_finalized_backup(paths: Paths, make_settings, log, monkeypatch):
     make_db(paths.saved_dir / "game.db")
-    real = Path.write_text
+    real = backup_module.write_text_atomic
 
     def flaky(self, data, **kwargs):
         if self.name.endswith(".sha256"):
             raise OSError(errno.ENOSPC, "No space left on device")
         return real(self, data, **kwargs)
 
-    monkeypatch.setattr(Path, "write_text", flaky)
+    monkeypatch.setattr(backup_module, "write_text_atomic", flaky)
     with pytest.raises(BackupError, match="space"):
         manager(paths, make_settings(), log).create()
     assert backups_left(paths) == []
@@ -441,7 +488,7 @@ def test_a_manifest_first_archive_still_restores(paths: Paths, make_settings, lo
     make_db(payload, "restored")
     blob = payload.read_bytes()
     manifest = {"schema": 1, "created_at": "2026-01-01T00:00:00Z", "reason": "manual",
-                "files": [{"path": "Saved/game.db", "sha256": "x", "size": len(blob)}]}
+                "files": [{"path": "Saved/game.db", "sha256": hashlib.sha256(blob).hexdigest(), "size": len(blob)}]}
     archive = paths.backups / "conanexiles-20260101T000002Z-manual.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         raw = json.dumps(manifest).encode()
@@ -465,7 +512,7 @@ def test_a_bad_member_late_in_the_archive_never_touches_the_world(paths: Paths, 
     blob = payload.read_bytes()
     payload.unlink()
     manifest = {"schema": 1, "created_at": "2026-01-01T00:00:00Z", "reason": "manual",
-                "files": [{"path": "Saved/game.db", "sha256": "x", "size": len(blob)}]}
+                "files": [{"path": "Saved/game.db", "sha256": hashlib.sha256(blob).hexdigest(), "size": len(blob)}]}
     archive = paths.backups / "conanexiles-20260101T000003Z-manual.tar.gz"
     with tarfile.open(archive, "w:gz") as tar:
         raw = json.dumps(manifest).encode()
@@ -538,3 +585,195 @@ def test_prune_never_deletes_a_pending_upload(paths: Paths, make_settings, log):
     names = backups_left(paths)
     assert newest.name in names, "the last-known-good archive must survive"
     assert oldest.name in names, "an archive with a pending upload must survive"
+
+
+@pytest.mark.parametrize("boundary", ["staging", "apply-ready", "first-db", "committed"])
+def test_sigkill_during_restore_has_deterministic_recovery(
+    paths: Paths, make_settings, log, boundary: str, monkeypatch,
+):
+    """A killed process skips every in-process cleanup and releases its flock."""
+    import signal
+    import subprocess
+    import sys
+
+    from cond import cli
+    from cond.daemon import Daemon
+    from cond.worldapply import JOURNAL
+
+    config = paths.config_dir / "ServerSettings.ini"
+    world = paths.saved_dir / "game.db"
+    for tag in ("incoming", "previous"):
+        world.unlink(missing_ok=True)
+        make_db(world, tag)
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(f"[ServerSettings]\nWelcome={tag}\n", encoding="utf-8")
+        if tag == "incoming":
+            archive = manager(paths, make_settings(), log).create()
+            assert archive is not None
+
+    for name, value in (
+        ("CONAND_ROOT", paths.root), ("CONAND_WINE", paths.wine),
+        ("CONAND_BACKUPS", paths.backups), ("CONAND_RUN", paths.run),
+    ):
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setenv("ADMIN_PASSWORD", "fixture-admin-24")
+    monkeypatch.setenv("PYTHONPATH", str(Path(backup_module.__file__).parents[1]))
+    child = subprocess.run(
+        [
+            sys.executable, "-c", """
+import os
+import signal
+import sys
+from cond import cli, worldapply
+
+boundary = sys.argv[1]
+write_json, replace = worldapply._write_json, worldapply._replace
+
+def kill():
+    os.kill(os.getpid(), signal.SIGKILL)
+
+def write(path, data):
+    write_json(path, data)
+    if path.name == worldapply.JOURNAL and (
+        (boundary == "staging" and data["phase"] == "staging")
+        or (boundary == "apply-ready" and data["phase"] == "applying")
+        or (boundary == "committed" and data["phase"] == "committed")
+    ):
+        kill()
+
+def swap(source, destination):
+    replace(source, destination)
+    if boundary == "first-db" and destination.name == "game.db":
+        kill()
+
+worldapply._write_json = write
+worldapply._replace = swap
+sys.exit(cli.main(["restore", sys.argv[2], "--yes"]))
+""",
+            boundary, str(archive.path),
+        ],
+        capture_output=True, timeout=45,
+    )
+    assert child.returncode == -signal.SIGKILL, child.stderr
+    journal = paths.state_dir / JOURNAL
+    assert journal.is_file()
+    if boundary == "first-db":
+        assert rows(world) == ["incoming"]
+        assert "Welcome=previous" in config.read_text()
+    daemon = Daemon(make_settings(), paths, log, run_forever=False)
+    monkeypatch.setattr(daemon, "_install_signal_handlers", lambda: None)
+    assert daemon.serve() != 0
+    assert daemon.child is None
+    with pytest.raises(RestoreError, match="needs recovery"):
+        manager(paths, make_settings(), log).create()
+    assert cli.main(["restore", "--recover", "--yes"]) == 0
+    assert cli.main(["restore", "--recover", "--yes"]) == 0
+    assert not journal.exists()
+    expected = "incoming" if boundary == "committed" else "previous"
+    assert rows(world) == [expected]
+    assert f"Welcome={expected}" in config.read_text()
+    with sqlite3.connect(world) as connection:
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+    assert not list(paths.state_dir.glob("world-undo-*"))
+
+
+def test_valid_outer_checksum_cannot_mask_changed_member(paths: Paths, make_settings, log):
+    make_db(paths.saved_dir / "game.db", "previous")
+    artifact = paths.backups / "incoming.db"
+    make_db(artifact, "different")
+    body = artifact.read_bytes()
+    archive = build_archive(paths, None, {"Saved/game.db": body}, manifest={
+        "schema": 1, "files": [{"path": "Saved/game.db", "size": len(body), "sha256": "0" * 64}],
+    })
+    mgr = manager(paths, make_settings(), log)
+    with pytest.raises(BackupError, match="content checksum mismatch"):
+        mgr.verify(archive)
+    with pytest.raises(RestoreError, match="content checksum mismatch"):
+        mgr.restore(archive, allow_unverified=True)
+    assert rows(paths.saved_dir / "game.db") == ["previous"]
+
+
+def test_restore_cli_only_allows_missing_sidecar_with_confirmation(paths, make_settings, log, monkeypatch, capsys):
+    from cond import cli
+
+    for name, value in (
+        ("CONAND_ROOT", paths.root), ("CONAND_WINE", paths.wine),
+        ("CONAND_BACKUPS", paths.backups), ("CONAND_RUN", paths.run),
+    ):
+        monkeypatch.setenv(name, str(value))
+    monkeypatch.setenv("ADMIN_PASSWORD", "fixture-admin-24")
+    world = paths.saved_dir / "game.db"
+    make_db(world, "archive")
+    info = manager(paths, make_settings(), log).create()
+    assert info is not None
+    sidecar = info.path.with_suffix(info.path.suffix + ".sha256")
+    sidecar.unlink()
+    make_db(world, "new")
+    assert cli.main(["restore", str(info.path), "--yes"]) != 0
+    assert cli.main(["restore", str(info.path), "--allow-unverified"]) == 0
+    assert '"checksum_verified": false' in capsys.readouterr().out
+    assert rows(world) == ["archive", "new"]
+    sidecar.write_text("0" * 64, encoding="utf-8")
+    assert cli.main(["restore", str(info.path), "--allow-unverified", "--yes"]) != 0
+    sidecar.unlink()
+    assert cli.main(["restore", str(info.path), "--allow-unverified", "--yes"]) == 0
+    assert rows(world) == ["archive"]
+
+
+def test_restore_keeps_lifecycle_lock_through_apply(paths, make_settings, log, monkeypatch):
+    from cond.daemon import Daemon
+    from cond.worldapply import offline
+
+    world = paths.saved_dir / "game.db"
+    make_db(world, "archive")
+    mgr = manager(paths, make_settings(), log)
+    info = mgr.create()
+    assert info is not None
+    make_db(world, "current")
+    apply = mgr._apply
+    daemon = Daemon(make_settings(), paths, log, run_forever=False)
+    monkeypatch.setattr(daemon, "_install_signal_handlers", lambda: None)
+
+    def overlap(*args):
+        assert daemon.serve() != 0
+        assert daemon.child is None
+        with (
+            pytest.raises(RestoreError, match="another offline operation"),
+            offline(paths, "perform another mutation"),
+        ):
+            pytest.fail("a second operation acquired the volume")
+        apply(*args)
+
+    monkeypatch.setattr(mgr, "_apply", overlap)
+    mgr.restore(info.path)
+    assert rows(world) == ["archive"]
+    with offline(paths, "run another operation", recovery=True):
+        pass
+
+
+def test_journal_fsync_failure_never_replaces_the_world(paths, make_settings, log, monkeypatch):
+    from cond import worldapply
+
+    db = paths.saved_dir / "game.db"
+    make_db(db, "incoming")
+    mgr = manager(paths, make_settings(), log)
+    archive = mgr.create()
+    assert archive is not None
+    make_db(db, "previous")
+    sync = worldapply.fsync_directory
+    calls = 0
+
+    def fail_before_replace(directory):
+        nonlocal calls
+        if directory == paths.state_dir:
+            calls += 1
+            if calls == 3:
+                raise OSError(errno.ENOSPC, "simulated journal fsync failure")
+        sync(directory)
+
+    monkeypatch.setattr(worldapply, "fsync_directory", fail_before_replace)
+    with pytest.raises(RestoreError, match="simulated journal fsync failure"):
+        mgr.restore(archive.path)
+    assert calls >= 3
+    assert rows(db) == ["incoming", "previous"]
+    assert not (paths.state_dir / worldapply.JOURNAL).exists()

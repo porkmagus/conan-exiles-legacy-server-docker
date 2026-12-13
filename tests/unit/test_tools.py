@@ -75,10 +75,12 @@ def test_ci_resolves_the_baseline_instead_of_pinning_a_tag() -> None:
     assert not pinned, f"ci.yml pins a published tag: {pinned}"
 
 
-def test_the_reported_version_matches_the_current_release_line() -> None:
-    """`conand --version` must not disagree with the tag operators pull."""
+def test_the_readme_links_to_published_images_and_labels_the_source_version() -> None:
+    """A draft branch identifies its source runtime independently of the registry."""
     version = (ROOT / "src" / "cond" / "__init__.py").read_text(encoding="utf-8")
     match = re.search(r'__version__ = "(\d+\.\d+\.\d+)"', version)
     assert match is not None
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    assert f"published-{match.group(1)}-" in readme, "README badge and code version drifted"
+    assert f"source_runtime-{match.group(1)}-" in readme, "README badge and code version drifted"
+    assert "github.com/porkmagus/conanexileslegacy/pkgs/container/conanexileslegacy" in readme
+    assert not re.search(r"/badge/published-\d", readme), "published tags are listed by the registry"

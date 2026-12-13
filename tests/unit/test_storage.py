@@ -124,3 +124,27 @@ def test_status_on_an_empty_tree_is_zero_not_an_error(paths, make_settings, log)
     assert payload["backups"]["archives"] == 0
     assert payload["staging"]["entries"] == 0
     assert payload["generations"]["count"] == 0
+
+
+def test_cleanup_preserves_last_recoverable_workshop_bytes(paths, make_settings, log, fake_steam):
+    from cond.envcfg import ModSelection
+    from cond.modcache import WorkshopStore
+    from cond.mods import ModManager
+
+    settings = make_settings(keep_generations=3)
+    manager = ModManager(settings, paths, fake_steam, log)
+    older = manager.sync(ModSelection(managed=True, ids=(111,)))
+    active = manager.sync(ModSelection(managed=True, ids=(222,)))
+    assert older is not None and active is not None
+    age(older.directory, STAGING_GRACE_SECONDS + 60)
+    record = WorkshopStore(paths, log).lookup(111)
+    assert record is not None
+    cached, item = record
+    (cached.directory / "111" / item.files[0].relative_path).unlink()
+
+    settings.keep_generations = 1
+    dry = cleanup(settings, paths, log)
+    assert not any(entry["path"] == str(older.directory) for entry in dry["candidates"])
+    cleanup(settings, paths, log, apply=True)
+    assert older.directory.exists()
+    assert active.directory.exists()

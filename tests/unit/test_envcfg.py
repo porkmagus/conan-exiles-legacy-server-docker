@@ -366,3 +366,18 @@ def test_a_degenerate_brake_window_warns_without_failing():
 def test_invalid_crash_brake_values_are_configuration_errors(name, value):
     with pytest.raises(ConfigError):
         load_settings(env(**{name: value}))
+
+
+def test_rcon_password_file_is_the_configured_password(tmp_path):
+    secret = tmp_path / "rcon.txt"
+    secret.write_text("fixture-rcon-file \n", encoding="utf-8")
+    base = {"ADMIN_PASSWORD": "fixture-admin-value", "RCON_ENABLED": "true", "RCON_PASSWORD_FILE": str(secret)}
+    settings = load_settings({**base, "RCON_PASSWORD": ""})
+    assert settings.is_set("RCON_PASSWORD")
+    assert settings.rcon_password == "fixture-rcon-file"
+    with pytest.raises(ConfigError, match="either RCON_PASSWORD or RCON_PASSWORD_FILE"):
+        load_settings({**base, "RCON_PASSWORD": "other-fixture-value"})
+    secret.write_text("fixture-rcon-file\nsecond-line\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="single line") as failure:
+        load_settings(base)
+    assert "fixture-rcon-file" not in str(failure.value)

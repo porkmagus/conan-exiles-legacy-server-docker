@@ -18,8 +18,9 @@ What this module adds:
 
 from __future__ import annotations
 
-import contextlib
 import os
+import shutil
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,12 +29,14 @@ from .backup import BackupManager
 from .encryption import AgeCipher
 from .envcfg import ModSelection, Settings
 from .errors import EncryptionError, RestoreError
-from .fsutil import free_bytes, human_bytes
+from .fsutil import file_lock, free_bytes, human_bytes, sha256_file
 from .log import Logger
 from .mods import ModManager
 from .paths import Paths
-from .remote import S3Store, sha256_file
+from .remote import RemoteManifest, S3Store
+from .remotequeue import RemoteQueue
 from .steam import SteamClient
+from .worldapply import offline
 
 #: Extra room for the extracted tree and the pre-restore safety copy.
 SPACE_FACTOR = 3
@@ -167,9 +170,36 @@ def restore(
         payload["will_modify"] = False
         return payload
 
+    with offline(paths, "restore a remote backup"):
+        queue = RemoteQueue(paths.remote_queue, log)
+        try:
+            with file_lock(queue.transfer_lock, timeout=1.0):
+                manifest = store.read_manifest(backup_id)
+                if manifest is None or manifest.as_dict() != recovery.manifest:
+                    raise RestoreError("the remote manifest changed after preflight")
+                return _restore_offline(
+                    settings, paths, log, store, cipher, manifest, recovery, install, skip_mods, manager, steam,
+                )
+        except TimeoutError:
+            raise RestoreError(
+                "the offsite transfer or backup lock is busy", hint="wait for the current transfer and retry restore",
+            ) from None
+
+
+def _restore_offline(
+    settings: Settings,
+    paths: Paths,
+    log: Logger,
+    store: S3Store,
+    cipher: AgeCipher | None,
+    manifest: RemoteManifest,
+    recovery: RecoveryPlan,
+    install: bool,
+    skip_mods: bool,
+    manager: BackupManager | None,
+    steam: SteamClient | None,
+) -> dict[str, Any]:
     manager = manager or BackupManager(settings, paths, log)
-    manifest = store.read_manifest(backup_id)
-    assert manifest is not None
 
     if manifest.encrypted:
         if cipher is None or not cipher.enabled:
@@ -186,10 +216,8 @@ def restore(
 
     _check_space(paths, manifest.stored_size, manifest.archive_size)
 
-    work = paths.remote_work
-    work.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with contextlib.suppress(OSError):
-        os.chmod(work, 0o700)
+    paths.remote_work.mkdir(parents=True, exist_ok=True, mode=0o700)
+    work = Path(tempfile.mkdtemp(prefix="restore-", dir=paths.remote_work))
     suffix = ".age" if manifest.encrypted else ""
     download = work / f"{manifest.backup_id}-{manifest.archive_name}{suffix}"
     archive = work / manifest.archive_name
@@ -243,7 +271,7 @@ def restore(
             installed = True
 
         log.info("remote restore: applying", backup=manifest.backup_id)
-        manager.restore(archive)
+        manager._restore_offline(archive)
 
         mods = _rehydrate_mods(settings, paths, log, manifest.mod_ids, skip_mods=skip_mods, steam=steam)
         safety = _newest_archive(paths, "pre-restore")
@@ -260,11 +288,7 @@ def restore(
         )
         return result
     finally:
-        for path in {download, archive, sidecar}:
-            with contextlib.suppress(OSError):
-                path.unlink()
-        with contextlib.suppress(OSError):
-            work.rmdir()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def _check_space(paths: Paths, stored_size: int, archive_size: int) -> None:
