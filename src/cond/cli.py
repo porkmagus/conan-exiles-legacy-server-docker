@@ -1876,8 +1876,9 @@ def _await_reset_ack(paths: Paths, request_id: str, timeout: float) -> tuple[boo
     while True:
         state = read_state(paths)
         brake = (state.brake if state is not None else None) or {}
-        if brake.get("last_reset_request") == request_id:
-            return True, str(brake.get("reset_outcome") or "")
+        outcome = brake.get("reset_outcome")
+        if brake.get("last_reset_request") == request_id and isinstance(outcome, str) and outcome:
+            return True, outcome
         if time.monotonic() >= deadline:
             return False, None
         time.sleep(0.25)

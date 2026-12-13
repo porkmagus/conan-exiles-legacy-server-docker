@@ -448,7 +448,6 @@ class Daemon:
         # Operator reset requests already handled in this process. Coalescing is
         # by request id so two CLI invocations cannot launch two games.
         self._handled_requests: deque[str] = deque(maxlen=64)
-        self._reset_request_id: str | None = None
         self._reset_outcome: str | None = None
         self.remote_queue: RemoteQueue | None = None
         self.remote_uploader: RemoteUploader | None = remote_uploader
@@ -2501,7 +2500,6 @@ class Daemon:
         if request_id in self._handled_requests:
             return "duplicate request ignored"
         self._handled_requests.append(request_id)
-        self._reset_request_id = request_id
         crashes = len(self.brake.current().crashes)
         self.log.info(
             "operator reset requested for the crash-loop brake",
@@ -2509,7 +2507,9 @@ class Daemon:
             crashes=crashes,
             reason=reason,
         )
-        self.brake.reset(reason or "operator reset", request_id=request_id)
+        # Publish the new request ID only when its launch outcome is known.
+        # Resume can write several status snapshots before starting the child.
+        self.brake.reset(reason or "operator reset")
         self.crash_loop_locked = False
         self.crashes = []
         outcome = self._resume_after_reset()
