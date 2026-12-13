@@ -730,3 +730,17 @@ def test_wrong_query_identity_is_reachable_but_not_ready(prepared, make_settings
         assert state.players is None
     finally:
         stop(daemon, thread, paths=prepared)
+
+
+def test_crash_brake_resume_cannot_bypass_new_selection(prepared, make_settings, log, fake_steam):
+    configured = ModSelection(managed=True, ids=(222,), source="manual")
+    daemon = build_daemon(prepared, make_settings(mods=configured), log, fake_steam)
+    retained = daemon.mod_manager.sync(ModSelection(managed=True, ids=(111,), source="manual"))
+    assert retained is not None
+    fake_steam.workshop_files[222] = []
+    assert "not resumed" in daemon._resume_after_reset()
+    state = read_state(prepared)
+    assert state.mods_state["requested_ids"] == [222]
+    assert state.mods_state["ids"] == [111]
+    assert daemon.child is None
+    assert prepared.modlist.read_text().splitlines() == retained.modlist_lines()

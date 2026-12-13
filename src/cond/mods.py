@@ -531,7 +531,7 @@ def _place_verified(source: Path, target: Path, entry: ModFile, *, durable: bool
         tmp = Path(name)
         os.close(fd)
         digest = _copy_with_digest(source, tmp)
-        if digest != entry.sha256:
+        if digest != entry.sha256 or tmp.stat().st_size != entry.size:
             raise ModsError(
                 f"staged bytes for {entry.mod_id}/{entry.relative_path} changed after they were verified",
                 hint="the active modlist is untouched; retry the sync",
@@ -883,6 +883,10 @@ class ModManager:
                 "no managed mod selection to plan",
                 hint="set MOD_IDS or MOD_COLLECTION_ID first",
             )
+        if selection.empty and (selection.source == "manual" or self.settings.mod_allow_empty):
+            self._verify_pin(())
+            return build_plan(self.active_generation(), (), source=selection.source,
+                              collection_id=selection.collection_id)
         staged_plan = self.stage(selection)
         try:
             failure = (

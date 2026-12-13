@@ -440,11 +440,7 @@ class SteamClient:
                 reason = self._download_one(mod_id, install_dir, verify=verify)
                 if reason is not None:
                     failed[mod_id] = reason
-            still_missing = self._missing_items(tuple(failed) if failed else tuple(missing), install_dir)
-            for mod_id in failed:
-                if mod_id not in still_missing:
-                    failed.pop(mod_id, None)
-            missing = [mod_id for mod_id in missing if mod_id in failed or mod_id in still_missing]
+            missing = self._missing_items(tuple(missing), install_dir)
             if not missing:
                 return
             detail = "; ".join(f"{mod_id}: {failed.get(mod_id, 'no .pak produced')}" for mod_id in missing)

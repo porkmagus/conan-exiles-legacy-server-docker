@@ -1702,6 +1702,8 @@ class Daemon:
     def _prepare_mods(self, *, require_ready: bool = False) -> Generation | None:
         selection = self.settings.mods
         if not selection.managed:
+            preserved = self.mod_manager.active_generation()
+            self._publish(generation=preserved.generation_id if preserved else None, mods_state=None)
             # Keep the stage counter honest: no managed list means these stages
             # did not run, and the log says so instead of skipping a number.
             self.progress.stage("Workshop", "no managed mod list | MOD_IDS unset")
@@ -2525,10 +2527,18 @@ class Daemon:
         if not self._can_launch_existing():
             return "not resumed: the install is not verified (run `conand update --force`)"
         try:
+            self.progress.begin(LAUNCH_STAGES + 2)
+            self._apply_config()
+            self._prepare_mods()
+            if self.stop_requested:
+                self.progress.stop()
+                return "not resumed: a shutdown is in progress"
             self._launch()
-        except ProcessError as error:
-            self.progress.fail(error.message)
-            return f"not resumed: launch failed ({error.message})"
+        except (ConanError, OSError) as error:
+            reason = error.message if isinstance(error, ConanError) else str(error)
+            self.progress.fail(reason)
+            self._enter(State.DEGRADED, f"resume failed: {reason}")
+            return f"not resumed: launch preparation failed ({reason})"
         return "accepted: the game is starting"
 
     def _health_check(self) -> None:
