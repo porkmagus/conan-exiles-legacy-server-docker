@@ -1,8 +1,14 @@
 name: CI
 
 on:
+  # A branch that has a pull request is already covered by `pull_request`; the
+  # `push` trigger here exists for the post-merge guarantee on `main` and for a
+  # branch pushed with no PR yet. Keeping both unrestricted ran every job twice
+  # for the same tree -- 14 runners for one commit -- and the two runs could not
+  # even cancel each other, because the concurrency group is per-ref
+  # (`refs/heads/x` vs `refs/pull/N/merge`).
   push:
-    branches: [main, "feat/**", "fix/**"]
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -26,7 +32,7 @@ jobs:
 
       - uses: actions/setup-python@v6
         with:
-          python-version: "3.12"
+          python-version: "3.14"
 
       - name: Install linters
         run: python -m pip install --disable-pip-version-check ruff pyyaml
@@ -101,19 +107,18 @@ jobs:
           fi
 
   unit:
-    name: Unit tests (Python ${{ matrix.python-version }})
+    # One interpreter, on purpose: the container ships Python 3.14 (a root-owned
+    # venv on the 26.04 base) and nothing has run 3.12 for a while. A second leg
+    # that no image contains is a slow gate, not a safety net.
+    name: Unit tests (Python 3.14)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.12", "3.14"]
     steps:
       - uses: actions/checkout@v6
 
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.14"
 
       - name: Install test dependencies
         run: |
@@ -130,17 +135,17 @@ jobs:
             python -VV
             python -c "import sys; print('prefix', sys.prefix)"
             python -m pip freeze | sort
-          } | tee "python-${{ matrix.python-version }}.txt"
+          } | tee "python-3.14.txt"
 
       - name: Run tests
         run: python -m pytest -q
 
-      - name: Upload the matrix report
+      - name: Upload the interpreter report
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: python-${{ matrix.python-version }}
-          path: python-${{ matrix.python-version }}.txt
+          name: python-3.14
+          path: python-3.14.txt
           retention-days: 90
 
   remote-s3:
